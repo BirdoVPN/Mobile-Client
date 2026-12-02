@@ -185,6 +185,61 @@ class BirdoVpnServiceTest {
         )
     }
 
+    /**
+     * Review of #675, I2: the count below sees only a NAMED mark. A third
+     * positional argument (`VpnState.Error(m, k, true)`) would slip past it,
+     * so every Error the service builds is read argument by argument: a third
+     * one must be named `unanswered`.
+     */
+    @Test
+    fun `MR-2595 no Error in the service is marked by position`() {
+        val open = "VpnState.Error("
+        var from = 0
+        var seen = 0
+        while (true) {
+            val at = serviceSource.indexOf(open, from)
+            if (at < 0) break
+            seen++
+            val args = mutableListOf(StringBuilder())
+            var i = at + open.length
+            var depth = 1
+            var inString = false
+            while (i < serviceSource.length && depth > 0) {
+                val c = serviceSource[i]
+                if (inString) {
+                    if (c == '\\') {
+                        args.last().append(c).append(serviceSource[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (c == '"') inString = false
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '(' -> depth++
+                        ')' -> depth--
+                        ',' -> if (depth == 1) {
+                            args += StringBuilder()
+                            i++
+                            continue
+                        }
+                    }
+                }
+                if (depth > 0) args.last().append(c)
+                i++
+            }
+            val list = args.map { it.toString().trim() }.filter { it.isNotEmpty() }
+            if (list.size >= 3) {
+                assertTrue(
+                    "an Error in BirdoVpnService.kt has a third argument that is not named unanswered: $list",
+                    list[2].startsWith("unanswered"),
+                )
+            }
+            from = i
+        }
+        assertTrue("no VpnState.Error found in BirdoVpnService.kt: the scan is vacuous", seen >= 8)
+    }
+
     @Test
     fun `MR-2595 nothing else in the service marks an Error unanswered`() {
         val marks = Regex("""\bunanswered\s*=(?!=)""").findAll(serviceSource).count()

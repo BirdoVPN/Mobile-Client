@@ -2551,10 +2551,19 @@ class VpnManagerTest {
         assertNull(vpnManager.relayRetryNotice.value)
     }
 
+    // ── MR-2595 review of #675 (vpn-94), M1: the block and the retry ──────
+    //
+    // Kill switch ON: the service arms the block before it publishes the
+    // verdict, and the retry's fail-closed teardown keeps it to the next
+    // tunnel. Kill switch OFF: the service has already taken the tunnel down
+    // (the user chose fail-open), so a block forced at the retry's teardown
+    // protects nothing, and a retry refused before its START used to leave it
+    // up with no tunnel (a switch, a system start). The retry forces nothing,
+    // as on Desktop (#470, cover_the_gap only for a live session) and iOS.
+
     @Test
-    fun `MR-2595 the retry holds the block from the no-answer to the next tunnel, even with the kill switch off`() = runTest {
+    fun `MR-2595 with the kill switch on, the block is held from the no-answer to the next tunnel`() = runTest {
         vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
-        every { prefs.killSwitchEnabled } returns false
         keepLastServer()
         coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
         listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
@@ -2565,18 +2574,509 @@ class VpnManagerTest {
 
             serverNeverAnswers()
 
-            // Between the two tunnels: one fail-closed teardown, the block forced
-            // up as for the Stealth fallback; no STOP, no release.
+            // Between the two tunnels: one fail-closed teardown that keeps the
+            // kill switch's block; no STOP, no release.
             assertEquals(
                 listOf(BirdoVpnService.ACTION_SWITCH_TEARDOWN, BirdoVpnService.ACTION_START),
                 dispatchedActions.drop(firstStart + 1),
             )
-            assertTrue(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertTrue(booleanExtras.toString(), (BirdoVpnService.EXTRA_KILL_SWITCH to true) in booleanExtras)
             // The server that did not answer gives its peer back before the next is asked for.
             coVerify(exactly = 1) { repository.disconnectVpn("key-123") }
             coVerify(exactly = 1) { repository.connectVpn("sto", any()) }
         } finally {
             quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 with the kill switch off, the retry forces no block, there being no tunnel left to protect`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
+        try {
+            vpnManager.quickConnect()
+
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.connectVpn("sto", any()) }
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertTrue(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to false) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 with the kill switch off, a system start whose retry is refused leaves nothing blocked`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        // The retry's /connect is refused inside its 200: a terminal REFUSED.
+        coEvery { repository.connectVpn("fra-2", any()) } returns ApiResult.Success(makeConnectResponse(success = false))
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("fra-2", "DE", "Frankfurt", 40))
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // Nothing armed a block the refused system start would have kept
+            // (a HEADLESS start never releases one: A1-003).
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 with the kill switch off, a switch from a live Stealth session whose retry is refused leaves nothing blocked`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.connectVpn("ber", any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.connectVpn("muc", any()) } returns ApiResult.Success(makeConnectResponse(success = false))
+        // Only the retry reads the list.
+        listed(relay("ber", "DE", "Berlin", 10), relay("muc", "DE", "Munich", 30), relay("ams", "NL", "Amsterdam", 0))
+        try {
+            vpnManager.connect("fra")
+            serverAnswers()
+            // A Stealth session is never rebuilt in place: the switch takes the teardown path.
+            every { BirdoVpnService.stealthActive } returns true
+
+            vpnManager.connect("ber")
+            coVerify(exactly = 1) { repository.connectVpn("ber", any()) }
+
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.connectVpn("muc", any()) }
+            coVerify(exactly = 0) { repository.connectVpn("ams", any()) }
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // A switch keeps a block it finds (A1-003): none may have been forced up for it.
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 with the kill switch on, a connect from idle whose retry fails too releases the block it put up`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
+        try {
+            vpnManager.quickConnect()
+            // The service armed the block before it published the no-answer.
+            every { BirdoVpnService.killSwitchActive } returns true
+
+            serverNeverAnswers()
+            coVerify(exactly = 1) { repository.connectVpn("sto", any()) }
+            assertFalse("held through the retry", BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+
+            serverNeverAnswers()
+
+            // A1-003: a dial from an unprotected state takes down the block it put up.
+            assertTrue(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+            assertEquals(SessionCopy.NO_TUNNEL, (vpnManager.state.value as? VpnState.Error)?.message)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 with the kill switch on, a system start whose retry fails keeps the block`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("fra-2", "DE", "Frankfurt", 40))
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+            every { BirdoVpnService.killSwitchActive } returns true
+
+            serverNeverAnswers()
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+            // A1-003: a system start keeps the block, and its wish, while it heals.
+            assertFalse(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+            verify(exactly = 0) { prefs.sessionShouldBeUp = false }
+        } finally {
+            quiesce()
+        }
+    }
+
+    // ── MR-2595 review of #675, L1: the one move is spent on a server chosen ──
+
+    @Test
+    fun `MR-2595 the one move is not spent when no list comes, so the next no-answer still gets it`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.getServers(true) } returnsMany listOf(
+            ApiResult.Error("Service unavailable", 503),
+            ApiResult.Success(listOf(relay("fra", "DE", "Frankfurt", 10), relay("fra-2", "DE", "Frankfurt", 40))),
+        )
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+
+            // No list: the original error stands, and the system start heals by re-dialling.
+            serverNeverAnswers()
+            coVerify(exactly = 0) { repository.connectVpn("fra-2", any()) }
+            advanceTimeBy(10_000)
+            coVerify(exactly = 2) { repository.connectVpn("fra", any()) }
+
+            // The re-dial gets no answer either: the move is still there for it (iOS: taken only with a choice).
+            serverNeverAnswers()
+
+            coVerify(exactly = 2) { repository.getServers(true) }
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 offline, a no-answer fetches nothing and moves nothing`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
+        try {
+            vpnManager.quickConnect()
+            onlineFlow.value = false
+
+            serverNeverAnswers()
+            advanceTimeBy(30 * 60_000L)
+
+            coVerify(exactly = 0) { repository.getServers(true) }
+            coVerify(exactly = 1) { repository.connectVpn(any(), any()) }
+            assertEquals(SessionCopy.NO_TUNNEL, (vpnManager.state.value as? VpnState.Error)?.message)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 behind a sign-in page a no-answer spends nothing, and the re-dial once through gets the retry`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("fra-2", "DE", "Frankfurt", 40))
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+            captiveFlow.value = true
+
+            serverNeverAnswers()
+
+            coVerify(exactly = 0) { repository.getServers(true) }
+            assertTrue(vpnManager.state.value.toString(), vpnManager.state.value is VpnState.Reconnecting)
+
+            // Signed in to the Wi-Fi: the system start re-dials, and its no-answer gets the one retry.
+            captiveFlow.value = false
+            advanceTimeBy(10_000)
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.getServers(true) }
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a fresh list that answers with an error means no retry, and the original error stands`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.getServers(false) } returns
+            ApiResult.Success(listOf(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20)))
+        coEvery { repository.getServers(true) } returns ApiResult.Error("Service unavailable", 503)
+        try {
+            vpnManager.quickConnect()
+
+            serverNeverAnswers()
+            advanceTimeBy(30 * 60_000L)
+
+            coVerify(exactly = 1) { repository.getServers(true) }
+            coVerify(exactly = 1) { repository.connectVpn(any(), any()) }
+            val error = vpnManager.state.value as? VpnState.Error
+            assertEquals(SessionCopy.NO_TUNNEL, error?.message)
+            assertEquals(FailureKind.NEVER_ESTABLISHED, error?.kind)
+        } finally {
+            quiesce()
+        }
+    }
+
+    // ── MR-2595 review of #675, L4: a cancelled retry is not counted ──────
+
+    @Test
+    fun `MR-2595 a retry a Disconnect cancels during its dial is neither counted nor saved`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        val logs = mutableListOf<String>()
+        mockkStatic(android.util.Log::class)
+        every { android.util.Log.i(any(), any()) } answers { logs += secondArg<String>(); 0 }
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        // The first retry's /connect is still out when the user disconnects.
+        val held = CompletableDeferred<ApiResult<ConnectResponse>>()
+        var stoCalls = 0
+        coEvery { repository.connectVpn("sto", any()) } coAnswers {
+            if (stoCalls++ == 0) held.await() else ApiResult.Success(makeConnectResponse())
+        }
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
+        val landed = recordLandings()
+        try {
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            coVerify(exactly = 1) { repository.connectVpn("sto", any()) }
+            assertEquals(SessionCopy.RELAY_RETRY_ANYWHERE, vpnManager.relayRetryNotice.value)
+
+            vpnManager.disconnect()
+            assertNull(vpnManager.relayRetryNotice.value)
+
+            // A new connect, whose retry connects.
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            serverAnswers()
+
+            assertEquals(
+                listOf("[RelayRetry] the retry after no handshake connected (this run: 1 attempted, 1 connected)"),
+                logs.filter { it.startsWith("[RelayRetry] the retry") },
+            )
+            assertEquals(listOf("sto" to SelectionOrigin.AUTOMATIC), landed.map { it.server.id to it.origin })
+        } finally {
+            held.complete(ApiResult.Error("late"))
+            quiesce()
+        }
+    }
+
+    // ── MR-2595 review of #675, L3: the counts survive a release build ────
+
+    @Test
+    fun `MR-2595 the retry's counts also reach the crash-report trail, never a server`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        // Release builds strip android.util.Log (proguard-rules.pro); the
+        // breadcrumb trail is what an opted-in report carries.
+        val trails = recordPublishedErrors()
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        val home = relay("id-marker-home", "QX", "Homecityx", 10)
+            .copy(name = "Name-marker-home", country = "Countrymarkerx", hostname = "host-marker-home", ipAddress = "198.51.100.7")
+        val next = relay("id-marker-next", "QX", "Nextcityx", 70)
+            .copy(name = "Name-marker-next", country = "Countrymarkerx", hostname = "host-marker-next", ipAddress = "198.51.100.8")
+        listed(home, next)
+        try {
+            vpnManager.connect(home.id)
+            serverNeverAnswers()
+            serverAnswers()
+
+            assertEquals(
+                listOf(
+                    "[RelayRetry] no handshake: automatic retry 1 of 1 on another server (user pick, same-country)",
+                    "[RelayRetry] the retry after no handshake connected (this run: 1 attempted, 1 connected)",
+                ),
+                trails.filter { it.startsWith("[RelayRetry]") },
+            )
+            for (line in trails) {
+                for (s in listOf(home, next)) {
+                    for (field in listOf(s.id, s.name, s.city, s.country, s.countryCode, s.hostname, s.ipAddress)) {
+                        assertFalse("$line names $field", line.lowercase().contains(field.lowercase()))
+                    }
+                }
+            }
+        } finally {
+            quiesce()
+        }
+    }
+
+    // ── MR-2595 review of #675: the cases its tests did not reach ─────────
+
+    @Test
+    fun `MR-2595 a #652 move whose relay never answers is not retried again`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(
+            relay("nyc", "US", "New York", 10),
+            relay("lax", "US", "Los Angeles", 20),
+            relay("chi", "US", "Chicago", 30),
+        )
+        try {
+            vpnManager.connect("nyc")
+            // The session is up, then its server goes offline: #652 moves it once.
+            upThenServerGoesOffline()
+            coVerify(exactly = 1) { repository.connectVpn("lax", any()) }
+
+            // The move's relay never answers: the one move is spent, and the session was up.
+            serverNeverAnswers()
+            advanceTimeBy(5 * 60_000L)
+
+            coVerify(exactly = 0) { repository.connectVpn("chi", any()) }
+            coVerify(exactly = 1) { repository.getServers(true) }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a retry that landed gives the move back for a server that later goes offline`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        val first = listOf(
+            relay("fra", "DE", "Frankfurt", 10),
+            relay("sto", "SE", "Stockholm", 20),
+            relay("ams", "NL", "Amsterdam", 30),
+        )
+        val later = listOf(
+            relay("fra", "DE", "Frankfurt", 10, isOnline = false),
+            relay("sto", "SE", "Stockholm", 20),
+            relay("ams", "NL", "Amsterdam", 30),
+        )
+        serversAre(first, first, later)
+        try {
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            coVerify(exactly = 1) { repository.connectVpn("sto", any()) }
+
+            // The retry lands; later its server goes offline: #652 moves it, once.
+            upThenServerGoesOffline()
+
+            coVerify(exactly = 1) { repository.connectVpn("ams", any()) }
+            assertTrue("still the client's pick", lastAutoPicked)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a system start whose retry fails re-dials its own server, never another`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        listed(
+            relay("fra", "DE", "Frankfurt", 10),
+            relay("fra-2", "DE", "Frankfurt", 20),
+            relay("ber", "DE", "Berlin", 30),
+        )
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+
+            serverNeverAnswers()
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+            // The retry gets no answer either: the supervisor heals, on the server it started with.
+            serverNeverAnswers()
+            advanceTimeBy(10_000)
+            coVerify(exactly = 2) { repository.connectVpn("fra", any()) }
+            serverNeverAnswers()
+            advanceTimeBy(30_000)
+
+            coVerify(exactly = 1) { repository.connectVpn("fra-2", any()) }
+            coVerify(exactly = 0) { repository.connectVpn("ber", any()) }
+            coVerify(exactly = 1) { repository.getServers(true) }
+            assertEquals("fra", lastServer)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a user's pick deleted meanwhile is retried inside the country its cached entry gave`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        every { repository.lastKnownServer("fra") } returns relay("fra", "DE", "Frankfurt", 10)
+        // Frankfurt is gone from the fresh list.
+        listed(relay("ber", "DE", "Berlin", 50), relay("ams", "NL", "Amsterdam", 0))
+        try {
+            vpnManager.connect("fra")
+
+            serverNeverAnswers()
+
+            coVerify(exactly = 1) { repository.connectVpn("ber", any()) }
+            coVerify(exactly = 0) { repository.connectVpn("ams", any()) }
+            // Where it was is read before the refresh replaces the cache.
+            coVerifyOrder {
+                repository.lastKnownServer("fra")
+                repository.getServers(true)
+            }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a newer dial during the retry ends it, and lands as its own`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.connectVpn("ams", any()) } returns ApiResult.Success(makeConnectResponse())
+        val held = CompletableDeferred<ApiResult<ConnectResponse>>()
+        coEvery { repository.connectVpn("sto", any()) } coAnswers { held.await() }
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20), relay("ams", "NL", "Amsterdam", 30))
+        val landed = recordLandings()
+        try {
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            assertNotNull(vpnManager.relayRetryNotice.value)
+
+            // The user taps Amsterdam while the retry's /connect is out.
+            vpnManager.connect("ams")
+            assertNull(vpnManager.relayRetryNotice.value)
+            serverAnswers()
+
+            assertTrue("the retry never lands", landed.isEmpty())
+            assertEquals("ams", lastServer)
+            assertFalse("Amsterdam is the user's", lastAutoPicked)
+        } finally {
+            held.complete(ApiResult.Error("late"))
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2595 a sign-out or an account deletion during the retry ends it`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        val held = CompletableDeferred<ApiResult<ConnectResponse>>()
+        coEvery { repository.connectVpn("sto", any()) } coAnswers { held.await() }
+        listed(relay("fra", "DE", "Frankfurt", 10), relay("sto", "SE", "Stockholm", 20))
+        val landed = recordLandings()
+        try {
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            assertNotNull(vpnManager.relayRetryNotice.value)
+            vpnManager.disconnectForSignOut()
+            assertNull(vpnManager.relayRetryNotice.value)
+
+            vpnManager.quickConnect()
+            serverNeverAnswers()
+            assertNotNull(vpnManager.relayRetryNotice.value)
+            vpnManager.onAccountDeleted()
+            assertNull(vpnManager.relayRetryNotice.value)
+
+            // Whatever answers late, nothing lands and nothing is saved.
+            held.complete(ApiResult.Success(makeConnectResponse()))
+            advanceTimeBy(70_000)
+            assertTrue(landed.isEmpty())
+            assertEquals("fra", lastServer)
+        } finally {
+            if (!held.isCompleted) held.complete(ApiResult.Error("late"))
         }
     }
 
