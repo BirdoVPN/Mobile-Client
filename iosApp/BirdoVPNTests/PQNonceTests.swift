@@ -44,7 +44,7 @@ final class PQNonceTests: XCTestCase {
         XCTAssertEqual(canonical.count, 44)
         XCTAssertNil(BirdoPQNonce.decode(String(canonical.dropLast())), "unpadded")
         XCTAssertNil(BirdoPQNonce.decode(canonical + "\n"), "a trailing newline")
-        XCTAssertNil(BirdoPQNonce.decode(" " + canonical.dropFirst()), "a space")
+        XCTAssertNil(BirdoPQNonce.decode(" " + String(canonical.dropFirst())), "a space")
         let urlSafe = Data(repeating: 0xfb, count: 32).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
         XCTAssertNil(BirdoPQNonce.decode(urlSafe), "URL-safe alphabet")

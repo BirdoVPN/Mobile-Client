@@ -305,8 +305,10 @@ extension PQDecapsulationPlan: CredentialRedacting {
         switch self {
         case .classical:
             return [("plan", "classical")]
-        case .derive(let ciphertext, _):
-            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker)]
+        case .derive(let ciphertext, _, let confirmTag):
+            // MR-2597: the key-confirmation tag, present or absent, never as bytes.
+            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker),
+                    ("confirmTag", confirmTag == nil ? "absent" : Redaction.marker)]
         }
     }
 }
