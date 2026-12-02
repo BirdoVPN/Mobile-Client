@@ -476,7 +476,7 @@ class BirdoShieldAvailabilityTest {
     @Test
     fun `MR-2373 Android's session gate may live in memory because the tunnel runs in the app's process`() {
         val manifest = source("app/src/main/AndroidManifest.xml")
-        val service = Regex("""<service[^>]*android:name="\.service\.BirdoVpnService"[^>]*>""").find(manifest)
+        val service = Regex("""<service\s[^>]*android:name="\.service\.BirdoVpnService"[^>]*>""").find(manifest)
         assertTrue("BirdoVpnService is not declared where this test looks", service != null)
         assertFalse("BirdoVpnService must run in the app's process", "android:process" in service!!.value)
     }
