@@ -298,9 +298,11 @@ class VpnManager @Inject constructor(
     private var relayRetryTarget: String? = null
 
     /**
-     * MR-2595: the one retry after an unanswered first handshake is choosing
-     * or dialling its relay ([retryOnAnotherRelay]). Like [fallbackInFlight],
-     * it forces the block across its teardown and keeps attestation out.
+     * MR-2595: the one retry after an unanswered first handshake has taken
+     * the failure over and is choosing or dialling its relay
+     * ([retryOnAnotherRelay]): no second take-over meanwhile, and no Play
+     * Integrity attestation for its dial. Unlike [fallbackInFlight] it forces
+     * NO block (review of #675, M1; [teardownLiveSession]).
      */
     private var relayRetryInFlight = false
 
@@ -311,7 +313,11 @@ class VpnManager @Inject constructor(
      */
     private var relayRetryLanding: RelayRetryLanding? = null
 
-    /** MR-2595: this process's retries after no handshake, made and connected. Counts for the log only. */
+    /**
+     * MR-2595: this process's retries after no handshake that ended, and those
+     * that connected: counts for the log only. A retry a Disconnect or a newer
+     * dial cancels is not counted (review of #675, L4; Desktop's L4).
+     */
     private var relayRetriesMade = 0
     private var relayRetriesConnected = 0
 
@@ -1164,9 +1170,13 @@ class VpnManager @Inject constructor(
      * physical interface in cleartext, in one burst, for a user who believes
      * they are protected and did not ask for any of it.
      *
-     * relayRetryInFlight forces it for the same reason (MR-2595): the retry
-     * on another relay is the app's own decision too, over a tunnel that never
-     * answered, and nothing goes out in the clear between it and the next.
+     * The relay retry after an unanswered first handshake (MR-2595) does NOT
+     * force it (review of #675, M1). There is no live tunnel and no backlog
+     * by then: the service published the verdict after arming the block (kill
+     * switch on, so it is held anyway) or after taking the tunnel down (kill
+     * switch off, the user's fail-open choice). A forced block there protected
+     * nothing, and one whose retry was refused before its START outlived it
+     * with no tunnel. Desktop (#470) and iOS force none either.
      *
      * @return false when a newer action superseded the dial during the wait.
      */
@@ -1174,7 +1184,7 @@ class VpnManager @Inject constructor(
         if (prior !is VpnState.Connected && !prior.isConnectingPhase && prior !is VpnState.Reconnecting) {
             return true
         }
-        switchTeardown(forceBlock = reapplyInProgress || fallbackInFlight || relayRetryInFlight)
+        switchTeardown(forceBlock = reapplyInProgress || fallbackInFlight)
         // Wait (bounded) for the service to confirm the old tunnel is down so
         // wg-go is torn down before we register + bring up the new one. The
         // blocking interface stays up throughout this wait (and the /connect
@@ -1774,12 +1784,17 @@ class VpnManager @Inject constructor(
         if (!error.unanswered) return false
         if (!session.wantUp || session.established) return false
         if (activeMultiHop != null || rebuildHold != null) return false
-        if (relayRetryBudget.spent || dialJob?.isActive == true) return false
+        // Review of #675, L1: offline or behind a sign-in page the "no answer"
+        // may be the network's, and no list can come: the error stands, and
+        // the one move is left for a no-answer the network can carry.
+        if (!online || captivePortal) return false
+        if (relayRetryBudget.spent || relayRetryInFlight || dialJob?.isActive == true) return false
         val failedId = _connectedServerId.value ?: return false
         // Who chose it, as the dial that reached it recorded (MR-2492); the
         // safe side if the record names another server.
         val origin = if (prefs.lastServerId == failedId) lastServerOrigin() else SelectionOrigin.USER
-        relayRetryBudget.take()
+        // Taken over, not yet spent: the one move goes only on a server chosen.
+        relayRetryInFlight = true
         val gen = intentGeneration
         // The connect is not over: Connecting while a fresh list is fetched,
         // not the Error the retry may yet replace.
@@ -1792,12 +1807,25 @@ class VpnManager @Inject constructor(
 
     /**
      * MR-2595: choose the relay from a fresh list and dial it, once, under the
-     * rule of the pick it replaces ([retryAfterNoAnswer]). The block is held
-     * from the verdict to the next tunnel: the service armed it with the
-     * kill switch on, and the retry's teardown forces it up either way
-     * ([teardownLiveSession]), as for the Stealth fallback.
+     * rule of the pick it replaces ([retryAfterNoAnswer]). With the kill
+     * switch on, the block the service armed before its verdict is held from
+     * there to the next tunnel (the retry's teardown keeps it). With it off,
+     * the service took the tunnel down for the user's fail-open choice, and
+     * the retry forces nothing ([teardownLiveSession], review of #675, M1).
      */
     private suspend fun retryOnAnotherRelay(
+        gen: Long,
+        error: VpnState.Error,
+        failedId: String,
+        origin: SelectionOrigin,
+    ): ApiResult<ConnectResponse> = try {
+        chooseAndDial(gen, error, failedId, origin)
+    } finally {
+        // Also when a Disconnect or a newer dial cancels it.
+        relayRetryInFlight = false
+    }
+
+    private suspend fun chooseAndDial(
         gen: Long,
         error: VpnState.Error,
         failedId: String,
@@ -1810,48 +1838,60 @@ class VpnManager @Inject constructor(
         // A Disconnect, a sign-out or a newer dial owns the state now.
         if (superseded(gen) || !session.wantUp) return ApiResult.Error(SUPERSEDED)
         val servers = (listed as? ApiResult.Success)?.data
+        // Review of #675, L1: the one move is spent on a server chosen, and
+        // only then (iOS RelayRetry.plan; #652's plan here too).
         val choice = servers?.let { RelayRetry.next(failedId, it, origin, lastKnown) }
+            ?.takeIf { relayRetryBudget.take() }
         // Counts only: who chose, whether it retries and how far, never which relay.
-        android.util.Log.i("VpnManager", RelayRetry.noAnswerLine(choice, origin, listed = servers != null))
+        logRelayRetry(RelayRetry.noAnswerLine(choice, origin, listed = servers != null))
         if (choice == null) {
             // Nothing qualifies, or no list in time: the original error stands.
             publishError(error.message, error.kind)
             return ApiResult.Error(error.message)
         }
-        relayRetriesMade++
         relayRetryLanding = RelayRetryLanding(choice.server, origin)
         _relayRetryNotice.value = SessionCopy.relayRetry(origin, choice.reach)
-        relayRetryInFlight = true
         // One fresh connect, direct (or over Stealth Mode when the user turned
         // it on), never a live rebuild, saved only once it answers.
-        return try {
-            dialSingle(
-                choice.server.id,
-                null,
-                gen,
-                VpnState.Connecting,
-                origin,
-                allowLiveRebuild = false,
-                rememberAsLast = false,
-            )
-        } finally {
-            relayRetryInFlight = false
-        }
+        return dialSingle(
+            choice.server.id,
+            null,
+            gen,
+            VpnState.Connecting,
+            origin,
+            allowLiveRebuild = false,
+            rememberAsLast = false,
+        )
     }
 
-    /** MR-2595: the retry's own connect ended, in a session or in its error: say how, in counts. */
+    /**
+     * MR-2595: the retry's own connect ended, in a session or in its error:
+     * say how, in counts. Counted here and only here, so a retry a Disconnect
+     * or a newer dial cancels is not (review of #675, L4).
+     */
     private fun settleRelayRetry(connected: Boolean) {
         endRelayRetry()
+        relayRetriesMade++
         if (connected) relayRetriesConnected++
-        android.util.Log.i(
-            "VpnManager",
-            RelayRetry.noAnswerOutcomeLine(connected, relayRetriesMade, relayRetriesConnected),
-        )
+        logRelayRetry(RelayRetry.noAnswerOutcomeLine(connected, relayRetriesMade, relayRetriesConnected))
+    }
+
+    /**
+     * MR-2595: a counts-only line of the retry. Release builds strip
+     * android.util.Log (proguard-rules.pro), so it also goes on the
+     * crash-report breadcrumb trail, which leaves the device only with a
+     * report the user opted in to (review of #675, L3). It never names a
+     * server ([RelayRetry.noAnswerLine]).
+     */
+    private fun logRelayRetry(line: String) {
+        android.util.Log.i("VpnManager", line)
+        FaultReporter.trail(FaultReporter.PATH_CONNECT, line)
     }
 
     /** MR-2595: no retry is under way any more (it ended, or a Disconnect or a newer start ended it). */
     private fun endRelayRetry() {
         relayRetryLanding = null
+        relayRetryInFlight = false
         _relayRetryNotice.value = null
     }
 
