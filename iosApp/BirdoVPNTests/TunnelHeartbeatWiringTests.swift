@@ -150,6 +150,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
         let setKey = slice(vm, from: "private func setActiveKeyId(_ keyId: String?) {", to: "\n    }\n")
         XCTAssertTrue(setKey.contains("routeKeyId = keyId"))
         XCTAssertTrue(setKey.contains("defaults.removeObject(forKey: Self.lastRouteDefaultsKey)"))
+        XCTAssertTrue(setKey.contains("routeWaitSince = nil"), "a new session inherits the old one's wait (review D1)")
         XCTAssertTrue(vm.contains("connectedServerId = activeMultiHop?.entry.id ?? selectedServer?.id\n"
                                   + "            keepHeartbeatRoute()"), "the route is not kept at .connected")
         let keep = slice(vm, from: "private func keepHeartbeatRoute() {", to: "\n    }\n")
@@ -157,11 +158,20 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
                       "a cold host overwrites the kept route with its guess")
         let know = slice(vm, from: "private func heartbeatRouteKnowledge(for keyId: String) -> HeartbeatRouteKnowledge {",
                          to: "\n    }\n")
-        for step in ["if routeKeyId == keyId { return .known }", "guard !servers.isEmpty else { return .pending }",
-                     "route.match(in: servers)", "selectionOrigin = origin",
+        for step in ["if routeKeyId == keyId { return .known }", "route.match(in: servers)", "selectionOrigin = origin",
                      "activeMultiHop = MultiHopSession(entry: entry, exit: exit,"] {
             XCTAssertTrue(know.contains(step), "the kept route is not put back: \(step)")
         }
+        // Review D1: an empty list is waited for only until its load fails or
+        // `listWait` has passed (HeartbeatRouting.waitingForList, run by
+        // HeartbeatRouteTests), and the host asks for it once meanwhile.
+        let wait = slice(know, from: "guard !servers.isEmpty else {", to: "\n        }\n")
+        for step in ["if routeWaitSince == nil {", "routeWaitSince = now", "if !isLoadingServers { loadServers() }",
+                     "return HeartbeatRouting.waitingForList(since: routeWaitSince ?? now, now: now,",
+                     "loadFailed: serversError != nil && !isLoadingServers)"] {
+            XCTAssertTrue(wait.contains(step), "a list that cannot load is waited for forever: \(step)")
+        }
+        XCTAssertFalse(wait.contains("return .pending"), "an empty list is waited for without a limit")
         for dial in ["connect(", "rebuildAfterReap", "moveOffDrainedServer"] {
             XCTAssertFalse(know.contains(dial), "matching the route dials: \(dial)")
         }
