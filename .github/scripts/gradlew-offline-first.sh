@@ -18,11 +18,22 @@
 # warm build that has everything makes no request at all.
 #
 # WHEN IT GOES ONLINE. Only when the offline build failed AND its "What went
-# wrong" section says so: it mentions offline mode, or it is the plugin
-# resolver's catch-all "could not resolve plugin artifact" (a marker missing
-# from the cache, reported that way under --offline too). Then the same
-# command runs again online, as before this script, with gradle.properties'
-# 8 tries. Any other failure (a compile error, a failing test, lint) is
+# wrong" section names one of these, and nothing looser:
+#  - Gradle's own offline-mode answer, "No cached version ... available for
+#    offline mode" (module, version listing or artifact);
+#  - the plugin resolver's catch-all "could not resolve plugin artifact" (a
+#    marker missing from the cache, reported that way under --offline too);
+#  - AGP's missing-SDK-package errors, "Failed to find Platform SDK with
+#    path", "Failed to find target with hash string" and "Failed to find
+#    Build Tools revision": AGP 9.4.1 turns its SDK auto-install off under
+#    --offline (SdkLibDataFactory(!offlineMode && enableSdkDownload)), and
+#    those errors never say "offline". Online, AGP installs the package.
+# Not the bare word "offline": lint and AAPT2 quote the failing source line or
+# resource name inside the section, and this app has offline_banner,
+# server_offline and the like.
+# On a match the same command runs again online, as before this script, with
+# gradle.properties' 8 tries. Any other failure (a compile error, a failing
+# test, lint) is
 # returned as it is, from the offline build: no second run, so a flaky test
 # gets no second chance and a red build costs no extra minutes. A pull request
 # that adds or bumps a dependency, or a run whose restored cache lacks
@@ -61,8 +72,8 @@ fi
 # Every "* What went wrong:" section, up to its "* Try:".
 wrong=$(awk '/^\* What went wrong:/ { on = 1 } /^\* Try:/ { on = 0 } on' "$log")
 rm -f "$log"
-if grep -qiE 'offline|could not resolve plugin artifact' <<<"$wrong"; then
-  echo "::notice::gradlew-offline-first: the offline build lacked something the restored cache does not hold; running the same command online"
+if grep -qE 'No cached version.* available for offline mode|could not resolve plugin artifact|Failed to find (Platform SDK with path|target with hash string|Build Tools revision)' <<<"$wrong"; then
+  echo "::notice::gradlew-offline-first: the offline build lacked something it cannot get offline (a dependency the restored cache does not hold, or an SDK package); running the same command online"
   exec ./gradlew "$@"
 fi
 echo "gradlew-offline-first: the offline build failed for another reason (exit $status); not running it again"

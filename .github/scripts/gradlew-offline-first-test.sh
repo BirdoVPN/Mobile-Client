@@ -15,13 +15,19 @@ check() { # <description> <command...>
   if "$@"; then echo "ok    $what"; else echo "FAIL  $what"; fails=$((fails + 1)); fi
 }
 
-# The stub: --offline answers with $OFFLINE_OUT / $OFFLINE_RC, a run without
-# it with $ONLINE_RC. Each call's arguments go to calls.log, one line each.
+# The stub: --offline prints $OFFLINE_OUT on stdout and $OFFLINE_ERR on
+# stderr (real Gradle prints its "FAILURE: ... * What went wrong:" block on
+# stderr) and exits $OFFLINE_RC; a run without it exits $ONLINE_RC. Each
+# call's arguments go to calls.log, one line each, and to calls.log.args with
+# every argument bracketed, so a lost quote shows.
 cat >"$work/gradlew" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$CALLS"
+line=""; for a in "$@"; do line="$line[$a]"; done
+echo "$line" >>"$CALLS.args"
 if [ "${1:-}" = --offline ]; then
   printf '%s\n' "$OFFLINE_OUT"
+  [ -n "${OFFLINE_ERR:-}" ] && printf '%s\n' "$OFFLINE_ERR" >&2
   exit "$OFFLINE_RC"
 fi
 echo "online build"
@@ -29,20 +35,23 @@ exit "$ONLINE_RC"
 STUB
 chmod +x "$work/gradlew"
 
-run_case() { # <cache: yes|no> <offline rc> <offline output> <online rc>
-  rm -rf "$work/home" "$work/calls.log"
+run_case() { # <cache: yes|no> <offline rc> <offline stdout> <online rc> [offline stderr]
+  rm -rf "$work/home" "$work/calls.log" "$work/calls.log.args"
   mkdir -p "$work/home"
   [ "$1" = yes ] && mkdir -p "$work/home/caches/modules-2"
   : >"$work/calls.log"
   (
     cd "$work" &&
       GRADLE_USER_HOME="$work/home" RUNNER_TEMP="$work" CALLS="$work/calls.log" \
-        OFFLINE_RC="$2" OFFLINE_OUT="$3" ONLINE_RC="$4" \
-        bash "$script" testDebugUnitTest --no-daemon >"$work/out.log" 2>&1
+        OFFLINE_RC="$2" OFFLINE_OUT="$3" ONLINE_RC="$4" OFFLINE_ERR="${5:-}" \
+        bash "$script" "${ARGS[@]}" >"$work/out.log" 2>&1
   )
   rc=$?
   calls=$(cat "$work/calls.log")
 }
+ARGS=(testDebugUnitTest --no-daemon)
+went_online() { [ "$(wc -l <"$work/calls.log")" -eq 2 ]; }
+stayed_offline() { [ "$(wc -l <"$work/calls.log")" -eq 1 ] && [ "$rc" -ne 0 ]; }
 
 failure() { # <what went wrong text>
   printf 'FAILURE: Build failed with an exception.\n\n* What went wrong:\n%s\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n' "$1"
@@ -95,6 +104,50 @@ check "a compile error: no online run" \
 run_case yes 1 "$(failure "Execution failed for task ':app:compileDebugKotlin'.")" 0
 check "the offline build's output still reaches the log" \
   eval 'grep -q "Execution failed for task" "$work/out.log"'
+
+# Review fold (vpn-9d on #687: M1, L1, L2). Each case below fails against the
+# version it guards: the old bare-word trigger, a dropped 2>&1, an unquoted
+# "$@".
+
+# M1: AGP 9.4.1 does not install SDK packages under --offline, and its errors
+# never say "offline". Online, AGP installs the package, so these go online.
+run_case yes 1 "$(failure "A problem occurred configuring project ':app'.
+> Failed to find Platform SDK with path: platforms;android-38")" 0
+check "AGP: compileSdk platform missing from the runner: goes online" went_online
+
+run_case yes 1 "$(failure "A problem occurred configuring project ':app'.
+> Failed to find target with hash string 'android-38' in: /usr/local/lib/android/sdk")" 0
+check "AGP: target hash string missing: goes online" went_online
+
+run_case yes 1 "$(failure "A problem occurred configuring project ':app'.
+> Failed to find Build Tools revision 36.1.0")" 0
+check "AGP: build-tools revision missing: goes online" went_online
+
+# L1: lint (warningsAsErrors) puts its first failure, source line included,
+# inside the section, and this app has offline_banner, server_offline, ...
+run_case yes 1 "$(failure "Execution failed for task ':app:lintDebug'.
+> Lint found errors in the project; aborting build.
+
+  Lint found 1 error. First failure:
+
+  /w/app/src/main/res/values/strings.xml:212: Error: The resource R.string.offline_banner appears to be unused [UnusedResources]
+      <string name=\"offline_banner\">You are offline</string>")" 0
+check "lint error quoting offline_banner inside the section: no online run" stayed_offline
+
+# L2: real Gradle prints the failure block on STDERR. Without the script's
+# 2>&1 the section never reaches the parsed log and no fallback ever fires.
+run_case yes 1 "> Task :app:syncRobolectricAndroidAll FAILED" 0 "$(failure "Execution failed for task ':app:syncRobolectricAndroidAll'.
+> Could not resolve all files for configuration ':app:robolectricAndroidAll'.
+   > Could not download x.jar (g:a:1): No cached version available for offline mode")"
+check "failure section on stderr, as Gradle prints it: still goes online" went_online
+
+# L2: arguments with a space and a glob character reach Gradle unchanged, on
+# the offline call and on the online one.
+ARGS=(':app:x' '-Pa=b c' '-Pglob=*')
+run_case yes 1 "$(failure "> No cached version of a:b:1 available for offline mode.")" 0
+ARGS=(testDebugUnitTest --no-daemon)
+check "quoting kept on the offline and the online call" \
+  eval '[ "$(cat "$work/calls.log.args")" = "$(printf "%s\n%s" "[--offline][:app:x][-Pa=b c][-Pglob=*]" "[:app:x][-Pa=b c][-Pglob=*]")" ]'
 
 if [ "$fails" -ne 0 ]; then
   echo "::error::gradlew-offline-first-test: $fails check(s) failed"
