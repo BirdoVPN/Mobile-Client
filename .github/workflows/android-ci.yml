@@ -20,19 +20,26 @@ name: Android CI
 # branch gets the same checks as one into main. Pushes run only for main, so a
 # PR branch never runs everything twice.
 #
-# `edited` is included so that RETARGETING a pull request (changing its base)
-# re-runs everything against the new base: the change classification and the
-# required results were computed against the old one. Every edited event runs
-# the full workflow, title and body edits included, on purpose. Skipping them
-# would not be free: a job skipped by `if:` still posts a check run, a skipped
+# No `edited`. It fires on every title and body edit as well as on a base
+# change, and each one ran the full workflow (emulator, CodeQL and QEMU
+# included) at an unchanged head, cancelling a run still in flight: #675's run
+# 46974872623 (2026-12-02 21:29Z, head 8f2f603f) was a body edit that then
+# went red on two infrastructure flakes. It cannot be narrowed to base changes
+# at job level: a job skipped by `if:` still posts a check run, a skipped
 # required check counts as PASSING, and the newest check run of a name is the
-# one branch protection reads -- so an edit after a red run would turn it
-# green. Same-PR runs share one concurrency group, so an edit replaces an
-# in-flight run instead of adding one.
+# one branch protection reads, so a skipped edit run after a red run would turn
+# it green. And a base change needs no run of its own here. main merges by
+# squash only and deletes the merged branch, so a stacked PR that GitHub
+# retargets to main does not contain main's new squash commit; protection is
+# strict, so it cannot merge until it is brought up to date, and that
+# update's `synchronize` run tests it against the new base. A retarget to any
+# other branch gates nothing. The one case left is a hand retarget to main of
+# a PR whose head already contains main's tip: close and reopen it (or push)
+# to re-run the checks against main.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
