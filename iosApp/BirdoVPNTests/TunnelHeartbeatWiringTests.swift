@@ -47,12 +47,14 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
         let yml = try source("project.yml")
         let tunnel = slice(yml, from: "\n  PacketTunnel:", to: "\n    settings:")
         for file in ["HeartbeatWire.swift", "TunnelHeartbeatPolicy.swift", "RelayRetry.swift", "QuickSelect.swift",
-                     "ConnectionPhase.swift", "TunnelProof.swift", "TunnelBreakerStore.swift"] {
+                     "ConnectionPhase.swift", "TunnelProof.swift", "TunnelBreakerStore.swift",
+                     "HeartbeatRecords.swift"] {
             XCTAssertTrue(tunnel.contains("- path: iosApp/Services/\(file)\n"), "the extension does not compile \(file)")
         }
         let tests = slice(yml, from: "\n  BirdoVPNTests:", to: "\n  BirdoVPNUITests:")
-        XCTAssertTrue(tests.contains("- path: iosApp/Services/TunnelHeartbeatPolicy.swift\n"),
-                      "TunnelHeartbeatPolicyTests would not run the real decision")
+        for file in ["TunnelHeartbeatPolicy.swift", "HeartbeatRoute.swift", "HeartbeatRecords.swift"] {
+            XCTAssertTrue(tests.contains("- path: iosApp/Services/\(file)\n"), "the tests would not run the real \(file)")
+        }
 
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let folder = root.appendingPathComponent("PacketTunnel")
@@ -165,15 +167,22 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
         }
         let beat = slice(vm, from: "private func sendHeartbeat() async {", to: "\n    }\n")
         let act = slice(vm, from: "private func actOnTunnelHeartbeat() {", to: "\n    }\n")
-        for (name, path) in [("sendHeartbeat", beat), ("actOnTunnelHeartbeat", act)] {
-            guard let known = path.range(of: "heartbeatRouteKnowledge(for: keyId)"),
-                  let carried = path.range(of: "HeartbeatRouting.carry("),
-                  let admitted = path.range(of: "heartbeatRebuildBudget.admit(routed, now: now)") else {
+        // In order: the route, the carry, (for a hand-off) the gate's step, and
+        // only then the budget, so a wait never spends it.
+        let orders: [(String, String, [String])] = [
+            ("sendHeartbeat", beat, ["heartbeatRouteKnowledge(for: keyId)", "HeartbeatRouting.carry(",
+                                     "heartbeatRebuildBudget.admit(routed, now: now)"]),
+            ("actOnTunnelHeartbeat", act, ["heartbeatRouteKnowledge(for: handOff.keyId)", "HeartbeatRouting.carry(",
+                                           "HeartbeatHandOffGate.step(", "heartbeatRebuildBudget.admit(decided, now: now)"]),
+        ]
+        for (name, path, steps) in orders {
+            let found = steps.map { path.range(of: $0) }
+            guard found.allSatisfy({ $0 != nil }) else {
                 XCTFail("\(name) carries out a rebuild or a move without the session's route")
                 continue
             }
-            XCTAssertLessThan(known.lowerBound, carried.lowerBound, name)
-            XCTAssertLessThan(carried.lowerBound, admitted.lowerBound, "\(name): the budget is spent on a wait")
+            let starts = found.compactMap { $0?.lowerBound }
+            XCTAssertEqual(starts, starts.sorted(), "\(name): out of order, so the budget can be spent on a wait")
         }
     }
 
@@ -201,25 +210,37 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
         let reset = slice(vm, from: "func resetForLogout() {", to: "\n    }\n")
         XCTAssertTrue(reset.contains("TunnelBreakerStore.shared.clearHeartbeatRecords()"),
                       "sign-out leaves this session's heartbeat records behind")
+        // The records' logic is `HeartbeatRecords` (run in memory by
+        // HeartbeatRecordsTests); the store hands it its keychain items, and
+        // every record call goes through it under the store's lock.
         let store = try source("iosApp/Services/TunnelBreakerStore.swift")
-        let clearAll = slice(store, from: "func clearHeartbeatRecords() {", to: "\n    }\n")
-        XCTAssertTrue(clearAll.contains("delete(account: Self.heartbeatHandOffAccount)"))
-        XCTAssertTrue(clearAll.contains("delete(account: Self.heartbeatLastOkAccount)"))
-        let set = slice(store, from: "func setHeartbeatHandOff(_ handOff: HeartbeatHandOff) {", to: "\n    }\n")
-        XCTAssertTrue(set.contains("replace(account: Self.heartbeatHandOffAccount, data: data, label: Self.label(of: handOff))"),
-                      "the hand-off is written as a delete and an add again")
-        let clear = slice(store, from: "func clearHeartbeatHandOff(_ handOff: HeartbeatHandOff) {", to: "\n    }\n")
-        XCTAssertTrue(clear.contains("delete(account: Self.heartbeatHandOffAccount, label: Self.label(of: handOff))"),
-                      "the host's clear can delete a newer hand-off")
-        let replace = slice(store, from: "private func replace(account: String, data: Data, label: String) {",
+        XCTAssertTrue(store.contains("HeartbeatRecords(slots: KeychainHeartbeatSlots(store: self))"),
+                      "the store keeps a second copy of the records' logic")
+        for (method, call) in [("func setHeartbeatHandOff(_ handOff: HeartbeatHandOff) {", "heartbeatRecords.setHandOff(handOff)"),
+                               ("func clearHeartbeatHandOff(_ handOff: HeartbeatHandOff) {", "heartbeatRecords.clearHandOff(handOff)"),
+                               ("func setHeartbeatLastOk(_ at: Date, keyId: String) {", "heartbeatRecords.setLastOk(at, keyId: keyId)"),
+                               ("func clearHeartbeatRecords() {", "heartbeatRecords.clearAll()")] {
+            let body = slice(store, from: method, to: "\n    }\n")
+            XCTAssertTrue(body.contains("lock.lock()") && body.contains(call), "\(method) bypasses the records")
+        }
+        let slots = slice(store, from: "private struct KeychainHeartbeatSlots: HeartbeatSlots {", to: "\n}\n")
+        for mapped in ["store.read(account: account)", "store.replace(account: account, data: data, label: label)",
+                       "store.delete(account: account)", "store.delete(account: account, label: label)"] {
+            XCTAssertTrue(slots.contains(mapped), "the keychain slots do not map \(mapped)")
+        }
+        // The one-step write and the label compare are the keychain's own.
+        let replace = slice(store, from: "fileprivate func replace(account: String, data: Data, label: String) {",
                             to: "\n    }\n")
         guard let update = replace.range(of: "SecItemUpdate("), let add = replace.range(of: "SecItemAdd(") else {
             return XCTFail("the one-step write is gone")
         }
         XCTAssertLessThan(update.lowerBound, add.lowerBound)
         XCTAssertFalse(replace.contains("SecItemDelete("), "the one-step write deletes first")
-        let labelled = slice(store, from: "private func delete(account: String, label: String) {", to: "\n    }\n")
+        let labelled = slice(store, from: "fileprivate func delete(account: String, label: String) {", to: "\n    }\n")
         XCTAssertTrue(labelled.contains("kSecAttrLabel as String: label,"), "the delete does not compare the label")
+        let records = try source("iosApp/Services/HeartbeatRecords.swift")
+        XCTAssertTrue(records.contains("slots.replace(account: Self.handOffAccount, data: data, label: Self.label(of: handOff))"))
+        XCTAssertTrue(records.contains("slots.delete(account: Self.handOffAccount, label: Self.label(of: handOff))"))
     }
 
     // MARK: - No teardown where the policy redials
@@ -300,11 +321,15 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
                       "the hand-off is not acted on first")
 
         let act = slice(vm, from: "private func actOnTunnelHeartbeat() {", to: "\n    }\n")
-        XCTAssertTrue(act.contains("guard let keyId = activeKeyId, handOff.keyId == keyId else {"),
+        // The gate is `HeartbeatHandOffGate` (run by HeartbeatRouteTests), fed
+        // sendHeartbeat's own state; a drop deletes, a wait keeps.
+        XCTAssertTrue(act.contains("HeartbeatHandOffGate.admit(handOffKeyId: handOff.keyId, activeKeyId: activeKeyId,"),
                       "a verdict about another session could act")
+        XCTAssertTrue(act.contains("isConnected: isConnected,")
+                      && act.contains("busy: isRebuildingLive || isTearingDownForRedial)"), "not sendHeartbeat's gate")
+        XCTAssertTrue(act.contains("case .drop:\n            store.clearHeartbeatHandOff(handOff)\n            return"))
+        XCTAssertTrue(act.contains("case .wait:\n            return"), "a hand-off that must wait is dropped")
         XCTAssertTrue(act.contains("store.clearHeartbeatHandOff(handOff)"))
-        XCTAssertTrue(act.contains("guard isConnected, !isRebuildingLive, !isTearingDownForRedial else { return }"),
-                      "not sendHeartbeat's gate")
         XCTAssertTrue(act.contains("heartbeatRebuildBudget.admit("), "a reap is rebuilt without the budget")
         XCTAssertTrue(act.contains("handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil)"))
         let beat = slice(vm, from: "private func sendHeartbeat() async {", to: "\n    }\n")
