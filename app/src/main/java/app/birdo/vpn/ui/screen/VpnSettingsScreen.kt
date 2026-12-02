@@ -64,8 +64,9 @@ internal data class BirdoShieldRowState(
      * row says "Applies when you next connect". Either the gate came ON after
      * the session was dialled without it (the row reads the user's ON; the
      * session does not filter yet), or it went OFF while the session, dialled
-     * under it, still filters (owner 2026-11-25: the row stays, reading ON and
-     * not switchable, until that session ends).
+     * under it, still filters (owner 2026-11-25: the row stays until that
+     * session ends; owner L1 2026-12-02: it reads OFF and is greyed, so the
+     * switch always shows what the NEXT connect gets).
      */
     val appliesWhenNextConnected: Boolean = false,
 )
@@ -92,8 +93,9 @@ internal data class BirdoShieldRowState(
  *   2026-11-20), so a row that reads ON over a session dialled with the gate
  *   off says "Applies when you next connect". A gate turned OFF mid-session
  *   (owner 2026-11-25) keeps the row while that session still filters: it
- *   reads ON, cannot be switched, and says the same note; after the next
- *   connect it is hidden, as the 2026-11-13 rule says.
+ *   reads OFF, is greyed, and says the same note (owner L1, 2026-12-02: the
+ *   switch shows what the next connect gets); after the next connect it is
+ *   hidden, as the 2026-11-13 rule says.
  */
 internal fun birdoShieldRowState(
     dnsFilteringEnabled: Boolean,
@@ -108,11 +110,14 @@ internal fun birdoShieldRowState(
     val overridden = !unavailable && customDnsEnabled
     val checked = dnsFilteringEnabled && !unavailable && !overridden
     // MR-2373, owner 2026-11-25: the server turned the gate OFF, but the
-    // connected session was dialled under it and still filters.
+    // connected session was dialled under it and still filters. The row stays,
+    // with the note, until that session ends. Owner L1 (2026-12-02): it reads
+    // OFF and greyed, the NEXT connect's state; the running session is not
+    // reconfigured.
     val stillFiltering = dnsFilteringAvailable == false && sessionShieldGate == true &&
         dnsFilteringEnabled && !customDnsEnabled
     return BirdoShieldRowState(
-        checked = checked || stillFiltering,
+        checked = checked,
         enabled = !unavailable && !overridden,
         unavailable = unavailable,
         visible = !unavailable || stillFiltering,

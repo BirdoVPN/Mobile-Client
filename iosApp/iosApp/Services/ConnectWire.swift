@@ -171,7 +171,7 @@ struct VPNConnectionConfig: Decodable {
     /// `getConnectConfig`/`getMultiHopConfig` like `pqUploadedKey`, never read
     /// from the wire. A gate the server flips while connected does not re-dial
     /// (owner 2026-11-20); the BirdoShield row compares the session's value
-    /// with the current gate (`BirdoShieldGate.row(preference:available:sessionGate:)`).
+    /// with the current gate (`BirdoShieldGate.row(preference:available:customDns:sessionGate:)`).
     var dialedShieldGate: Bool? = nil
 
     /// The warn-only version floor advisory, when this build is below it.

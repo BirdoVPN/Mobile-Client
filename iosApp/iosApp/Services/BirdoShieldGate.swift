@@ -226,7 +226,8 @@ enum BirdoShieldGate {
         /// came ON after the session was dialled without it (the row reads the
         /// user's ON; the session does not filter yet), or it went OFF while the
         /// session, dialled under it, still filters (owner 2026-11-25: the row
-        /// stays, reading ON and not switchable, until that session ends).
+        /// stays until that session ends; owner L1 2026-12-02: it reads OFF and
+        /// is greyed, so the switch always shows what the NEXT connect gets).
         var appliesWhenNextConnected: Bool = false
     }
 
@@ -251,37 +252,83 @@ enum BirdoShieldGate {
     /// the row read OFF, but `preference` is left untouched in UserDefaults, so
     /// the user's own choice comes back by itself when the gate does.
     ///
+    /// - Parameter customDns: the user's Custom DNS switch (`UserDefaults` key
+    ///   `custom_dns`). With it on, `TunnelDns.resolve` replaces the server's
+    ///   resolver in the tunnel, so no session filters whatever the gate says,
+    ///   and the note has nothing to promise in either direction (review of
+    ///   #674, L3; Android's A1-024 term). The row's own Custom DNS override
+    ///   (reading OFF with a reason, as Android does) is the separate iOS
+    ///   A1-024 port.
     /// - Parameter sessionGate: MR-2373: the fleet gate the CONNECTED session
     ///   was dialled under (`VPNConnectionConfig.dialedShieldGate`), or `nil`
     ///   with no connected session. A gate the server turns on mid-session does
     ///   not re-dial (owner 2026-11-20), so a row that reads ON over a session
     ///   dialled with the gate off says `nextConnectNotice`. A gate turned OFF
     ///   mid-session (owner 2026-11-25) keeps the row while that session still
-    ///   filters: it reads ON, cannot be switched, and says the same note;
-    ///   after the next connect it is hidden, as the 2026-11-13 rule says.
+    ///   filters: it reads OFF, is greyed, and says the same note (owner L1,
+    ///   2026-12-02: the switch shows what the next connect gets); after the
+    ///   next connect it is hidden, as the 2026-11-13 rule says.
     static func row(preference: Bool, available: Bool?, customDns: Bool = false, sessionGate: Bool? = nil) -> Row {
-        // SPEC STUB (review of #674, L3): `customDns` is accepted and not yet
-        // read, so the new tests compile and fail on their assertions. The fix
-        // commit replaces this.
         let unavailable = available != true
         let isOn = preference && !unavailable
         // MR-2373, owner 2026-11-25: the server turned the gate OFF, but the
-        // connected session was dialled under it and still filters.
-        let stillFiltering = available == false && sessionGate == true && preference
+        // connected session was dialled under it and still filters. The row
+        // stays, with the note, until that session ends. Owner L1 (2026-12-02):
+        // it reads OFF and greyed, the NEXT connect's state; the running
+        // session is not reconfigured.
+        let stillFiltering = available == false && sessionGate == true && preference && !customDns
         return Row(
-            isOn: isOn || stillFiltering,
+            isOn: isOn,
             isEnabled: !unavailable,
             isVisible: !unavailable || stillFiltering,
-            appliesWhenNextConnected: (isOn && sessionGate == false) || stillFiltering
+            appliesWhenNextConnected: (isOn && !customDns && sessionGate == false) || stillFiltering
         )
     }
 
-    /// SPEC STUB (review of #674, M1): today's behaviour, nothing persisted.
-    /// The fix commit replaces this.
+    /// MR-2373, review of #674 M1: the BirdoShield gate the live session was
+    /// dialled under, kept across an app relaunch.
+    ///
+    /// The tunnel extension outlives the app (which is why `last_key_id` is
+    /// persisted), so after iOS ends a backgrounded app the user can open it
+    /// again under the SAME session. Held only in memory, the gate came back as
+    /// unknown, and the row lost its note in both directions. The record is
+    /// bound to that session's server key: it is read back only for the key the
+    /// app restored, so another session, or another account's, never reads it,
+    /// and the app forgets it when the session or its handle ends.
+    ///
+    /// Not a secret: the key id is the same handle `last_key_id` stores, and the
+    /// gate is a boolean the server publishes to every client.
     enum SessionGateRecord {
         static let defaultsKey = "session_shield_gate"
-        static func save(gate: Bool?, keyId: String?, defaults: UserDefaults = .standard) {}
-        static func restore(keyId: String?, defaults: UserDefaults = .standard) -> Bool? { nil }
-        static func clear(defaults: UserDefaults = .standard) {}
+
+        private struct Stored: Codable {
+            let keyId: String
+            let gate: Bool
+        }
+
+        /// Keep `gate` for the session `keyId` names. A gate without a key
+        /// cannot be bound to a session, so `nil` in either forgets the record.
+        static func save(gate: Bool?, keyId: String?, defaults: UserDefaults = .standard) {
+            guard let gate, let keyId, !keyId.isEmpty,
+                  let data = try? JSONEncoder().encode(Stored(keyId: keyId, gate: gate)) else {
+                clear(defaults: defaults)
+                return
+            }
+            defaults.set(data, forKey: defaultsKey)
+        }
+
+        /// The gate kept for the session `keyId` names, or `nil` (unknown) for
+        /// any other key, no key, or a record that does not decode.
+        static func restore(keyId: String?, defaults: UserDefaults = .standard) -> Bool? {
+            guard let keyId, !keyId.isEmpty,
+                  let data = defaults.data(forKey: defaultsKey),
+                  let stored = try? JSONDecoder().decode(Stored.self, from: data),
+                  stored.keyId == keyId else { return nil }
+            return stored.gate
+        }
+
+        static func clear(defaults: UserDefaults = .standard) {
+            defaults.removeObject(forKey: defaultsKey)
+        }
     }
 }
