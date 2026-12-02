@@ -6,9 +6,10 @@ import Foundation
 /// killed between any two keychain calls: it holds no background task, and
 /// jetsam does not wait. So the ORDER of the two writes decides what a kill
 /// leaves behind.
-///   - Refresh token first (this): a kill in between leaves the PRIOR access
-///     token with the NEW refresh token. The prior access token's next 401
-///     refreshes with the new one, and nothing is lost.
+///   - Refresh token first (this): after a refresh rotation, a kill in between
+///     leaves the PRIOR access token with the NEW refresh token; its next 401
+///     refreshes with the new one, and nothing is lost. A sign-in removes the
+///     prior access token first, so a kill leaves one account's tokens only.
 ///   - Access token first (every build since #114): a kill in between left the
 ///     NEW access token with the PRIOR refresh token. After a refresh rotation
 ///     that refresh token is already spent. It was presented once the new
@@ -19,12 +20,14 @@ import Foundation
 ///
 /// Each token is replaced in ONE step (`TokenPairStore.replaceHostData`: an
 /// update where the item exists, an add where it does not), so a write that
-/// fails leaves its item as it was, and no token is ever deleted to make room.
-/// What a failure leaves:
-///   - the refresh write fails: nothing changed, the prior pair is intact;
-///   - the access write fails: the stored access token is still the prior one
-///     (or none), and the rest depends on what the new pair replaced
-///     (`Replaced`).
+/// fails leaves its item as it was. What a failure leaves (`Outcome`):
+///   - a sign-in (`.anotherSession`): the prior pair, put back next to the
+///     prior refresh token only, or what of it could be;
+///   - a refresh rotation (`.consumedRefreshToken`): if the refresh write
+///     fails, the stored refresh token is the one the server just spent, so
+///     it is deleted where the keychain allows (#671 review, item 1), and
+///     `SessionTokenVault` keeps the new pair in memory and fences the spent
+///     one; if the access write fails, the new refresh token stays.
 /// Never the new access token with any refresh token but the new one.
 ///
 /// Android stores its pair in one synchronous commit; Desktop writes the

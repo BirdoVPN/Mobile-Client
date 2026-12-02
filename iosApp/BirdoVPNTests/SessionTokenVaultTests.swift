@@ -376,12 +376,62 @@ final class SessionTokenVaultTests: XCTestCase {
     /// Nothing is written, and it is the late revoke's.
     func testARotationAfterASignOutWhoseWipeFailedIsEndedAndNeverWritten() {
         let keychain = signedIn()
+        keychain.deletesFail = true   // the wipe could not delete
         let vault = SessionTokenVault(fence: MemoryFence())
         XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0,
                                           sessionEnded: true, in: keychain),
                        .ended)
         XCTAssertEqual(keychain.pair, .init(access: a0, refresh: r0), "a rotation wrote into a signed-out session")
         XCTAssertTrue(keychain.writes.isEmpty)
+    }
+
+    /// Delta fedf5abc LOW-1: the presented token that wipe left is the one the
+    /// server just spent. It is fenced (and deleted where the keychain allows):
+    /// the next cold start must not count it live, and no refresh may ever
+    /// present it.
+    func testASpentTokenAFailedWipeLeftIsFenced() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        keychain.deletesFail = true
+        let vault = SessionTokenVault(fence: fence)
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0,
+                                          sessionEnded: true, in: keychain),
+                       .ended)
+        XCTAssertTrue(fence.isSet, "the spent token the wipe left is not fenced")
+        XCTAssertNil(vault.refreshToken(in: keychain))
+        let relaunched = SessionTokenVault(fence: fence)
+        XCTAssertTrue(relaunched.storedRefreshTokenIsSpent, "a cold start would count the spent token live")
+        XCTAssertNil(relaunched.refreshToken(in: keychain))
+
+        // Where the keychain does allow the delete, the spent token goes too.
+        let deletable = signedIn()
+        let deletableFence = MemoryFence()
+        XCTAssertEqual(SessionTokenVault(fence: deletableFence)
+                        .saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0,
+                                      sessionEnded: true, in: deletable),
+                       .ended)
+        XCTAssertNil(deletable.pair.refresh)
+        XCTAssertTrue(deletable.writes.isEmpty)
+    }
+
+    /// Delta fedf5abc LOW-2: in the refresh-only state (the keychain holds
+    /// (A0, R1), the pair (A1, R1) is kept in memory) a persist writes the
+    /// access token only. It never rewrites R1, and on a refused write never
+    /// deletes it: R1 is the one durable copy of a valid token.
+    func testAPersistInTheRefreshOnlyStateNeverRewritesTheStoredRefreshToken() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        let vault = SessionTokenVault(fence: fence)
+        keychain.fails = { item, _ in item == .accessToken }
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0, in: keychain),
+                       .keptInMemory)
+        XCTAssertEqual(keychain.pair, .init(access: a0, refresh: r1))
+
+        // Now the keychain refuses the refresh token and takes the access token.
+        keychain.fails = { item, _ in item == .refreshToken }
+        XCTAssertTrue(vault.persistPending(in: keychain), "the pair kept in memory was not stored")
+        XCTAssertEqual(keychain.pair, .init(access: a1, refresh: r1), "the valid refresh token was rewritten or lost")
+        XCTAssertFalse(fence.isSet)
     }
 
     /// A sign-out and then a sign-in: the stored session is the new one, so
