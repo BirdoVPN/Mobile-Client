@@ -31,13 +31,8 @@ enum BirdoPQNonce {
     /// The nonce bytes, or nil when the value is absent, or anything but the
     /// canonical Base64 of exactly 32 bytes.
     static func decode(_ base64: String?) -> Data? {
-        // FAIL-BEFORE scaffold (MR-2597): the MR-745 bound, 1...64 bytes.
-        guard let base64, !base64.isEmpty, base64.utf8.count <= BirdoPQBase64.paddedLength(of: 64),
-              let nonce = Data(base64Encoded: base64),
-              (1...64).contains(nonce.count) else {
-            return nil
-        }
-        return nonce
+        guard let base64 else { return nil }
+        return BirdoPQBase64.decodeExactly(bytes, from: base64)
     }
 }
 
@@ -71,8 +66,7 @@ enum BirdoPQKeyConfirmTag {
         case .notAString:
             return .notATag
         case .text(let text):
-            // FAIL-BEFORE scaffold (MR-2597): any Base64 is a tag, anything else none.
-            guard let tag = Data(base64Encoded: text) else { return .absent }
+            guard let tag = BirdoPQBase64.decodeExactly(bytes, from: text) else { return .notATag }
             return .tag(tag)
         }
     }

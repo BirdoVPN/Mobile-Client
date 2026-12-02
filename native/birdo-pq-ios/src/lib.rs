@@ -246,8 +246,7 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     // MR-2597 (MR-2417 review L1): exactly the 32 bytes the server mints. MR-745
     // bounded it to 1..=64; an empty one used to be accepted, which derived the
     // PSK with no per-connect separation.
-    // FAIL-BEFORE scaffold (MR-2597): the pre-MR-2597 bound, 1..=64 bytes.
-    if nonce_len == 0 || nonce_len > 64 {
+    if nonce_len != BIRDO_PQ_NONCE_LEN {
         return BirdoPqStatus::BadNonce as i32;
     }
 
@@ -327,11 +326,7 @@ fn derive_psk_into(
     let confirmed = match confirm_tag {
         // An older server sends no tag: derived unchecked, as before.
         None => true,
-        // FAIL-BEFORE scaffold (MR-2597): the tag is computed and ignored.
-        Some(theirs) => {
-            let _ = confirm_tag_matches(&ss_bytes, nonce, theirs);
-            true
-        }
+        Some(theirs) => confirm_tag_matches(&ss_bytes, nonce, theirs),
     };
     let status = if confirmed {
         if hkdf_to_psk(&ss_bytes, nonce, psk.as_mut_slice()) {

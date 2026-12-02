@@ -73,8 +73,12 @@ internal object BirdoPqWire {
 
     /** [text] as canonical, padded standard Base64 of exactly 32 bytes, or null. */
     fun decode32(text: String): ByteArray? {
-        // FAIL-BEFORE scaffold (MR-2597): any Base64 the JVM takes, any length.
-        return runCatching { java.util.Base64.getMimeDecoder().decode(text) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        if (!BASE64_OF_32.matches(text)) return null
+        // Cannot throw: the alphabet and the padding were checked above.
+        val raw = java.util.Base64.getDecoder().decode(text)
+        // Canonical only: the last character's two spare bits must be zero.
+        if (raw.size != 32 || java.util.Base64.getEncoder().encodeToString(raw) != text) return null
+        return raw
     }
 
     /** Why [text] is not Base64 of 32 bytes: lengths only, never the text. */
@@ -106,8 +110,7 @@ internal object BirdoPqWire {
      * an empty or malformed string) is not a tag.
      */
     fun confirmTag(field: JsonElement?): ConfirmTag = when {
-        // FAIL-BEFORE scaffold (MR-2597): a value that is not a string is no tag.
-        field == null || field is JsonNull || !(field is JsonPrimitive && field.isString) -> ConfirmTag.Absent
+        field == null || field is JsonNull -> ConfirmTag.Absent
         field is JsonPrimitive && field.isString -> {
             val bytes = decode32(field.content)
             if (bytes != null) {
@@ -537,8 +540,7 @@ object BirdoPqManager {
         // read as Desktop reads it (BirdoPqWire). The text is checked before it
         // is decoded, so a large one never is. With the tag stripped, a nonce of
         // "BirdoPQ-v1-KeyConfirm" || N0 would make the PSK the published tag.
-        // FAIL-BEFORE scaffold (MR-2597): the pre-MR-2597 bound, 1..64 bytes.
-        if (nonceB64.length > 4 * ((64 + 2) / 3)) {
+        if (nonceB64.length != BirdoPqWire.BASE64_CHARS_OF_32) {
             FaultReporter.report(
                 FaultReporter.PATH_QUANTUM,
                 "pq_nonce_out_of_bounds",
@@ -548,7 +550,7 @@ object BirdoPqManager {
             return FAILED
         }
         val nonce = BirdoPqWire.decode32(nonceB64)
-        if (nonce == null || nonce.isEmpty() || nonce.size > 2 * NONCE_BYTES) {
+        if (nonce == null || nonce.size != NONCE_BYTES) {
             FaultReporter.report(
                 FaultReporter.PATH_QUANTUM,
                 "pq_nonce_malformed",
@@ -606,9 +608,10 @@ object BirdoPqManager {
                 is BirdoPqWire.ConfirmTag.Absent -> null
                 is BirdoPqWire.ConfirmTag.Present -> field.bytes
                 is BirdoPqWire.ConfirmTag.NotATag -> {
+                    // Its own code: fault codes are unique (one throttle bucket each).
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
-                        "pq_key_mismatch",
+                        "pq_key_confirm_not_a_tag",
                         "${field.reason}; key confirmation impossible, connect aborted (MR-2597)",
                     )
                     return RosenpassNative.Derivation.KeyMismatch
@@ -619,8 +622,7 @@ object BirdoPqManager {
             }
 
             val derivation = try {
-                // FAIL-BEFORE scaffold (MR-2597): the tag never reaches the check.
-                RosenpassNative.deriveSharedPsk(keypair.secretKey, ciphertext, nonce, confirmTag?.let { null })
+                RosenpassNative.deriveSharedPsk(keypair.secretKey, ciphertext, nonce, confirmTag)
             } catch (e: Throwable) {
                 FaultReporter.report(
                     FaultReporter.PATH_QUANTUM,

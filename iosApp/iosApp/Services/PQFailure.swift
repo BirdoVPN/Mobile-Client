@@ -89,10 +89,13 @@ enum PQDecapsulationPlan: Equatable, Sendable {
         // MR-2597: last, as Desktop reads it after the nonce. A field that
         // cannot be a tag is a mismatch: the two sides do not speak the same
         // BirdoPQ. It is never the no-tag path, which would skip the check.
-        // FAIL-BEFORE scaffold (MR-2597): the tag is read and never checked.
         switch BirdoPQKeyConfirmTag.decode(confirmTag) {
-        case .absent, .tag, .notATag:
+        case .absent:
             return .derive(ciphertext: ciphertext, nonce: nonce, confirmTag: nil)
+        case .tag(let tag):
+            return .derive(ciphertext: ciphertext, nonce: nonce, confirmTag: tag)
+        case .notATag:
+            throw PQFailure.keyMismatch
         }
     }
 }

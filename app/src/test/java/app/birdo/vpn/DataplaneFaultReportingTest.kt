@@ -1062,8 +1062,10 @@ class DataplaneFaultReportingTest {
                 // MR-2117 / MR-703: a decapsulation with no pair from this
                 // connect's upload (nothing is stored to fall back to).
                 "pq_keypair_not_the_uploaded_one",
-                // MR-2597: a key-confirmation tag that does not match, or is no tag.
+                // MR-2597: a key-confirmation tag that does not match, and one
+                // that is not a tag at all.
                 "pq_key_mismatch",
+                "pq_key_confirm_not_a_tag",
             ),
         )
     }

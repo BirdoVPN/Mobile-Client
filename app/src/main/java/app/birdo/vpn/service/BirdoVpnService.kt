@@ -2066,12 +2066,24 @@ class BirdoVpnService : VpnService() {
                     _quantumActiveFlow.value = false
                     // BirdoPqManager reports the specific cause; this is the
                     // refusal count.
-                    // FAIL-BEFORE scaffold (MR-2597): one code for every refusal.
-                    FaultReporter.report(
-                        FaultReporter.PATH_QUANTUM,
-                        "connect_refused_pq_exchange_failed",
-                        "Refused to connect: the PQ key exchange failed and a classical fallback would downgrade protection",
-                    )
+                    if (exchange == PqExchange.KeyMismatch) {
+                        // MR-2597: the server's key-confirmation tag does not
+                        // match this client's key. A HARD refusal: the PSK was
+                        // never derived, and the server's classical
+                        // presharedKey is never read in its place.
+                        // QUANTUM_FAILED is terminal, so nothing re-dials it.
+                        FaultReporter.report(
+                            FaultReporter.PATH_QUANTUM,
+                            "connect_refused_pq_key_mismatch",
+                            "Refused to connect: the server's post-quantum key-confirmation tag does not match this client's key",
+                        )
+                    } else {
+                        FaultReporter.report(
+                            FaultReporter.PATH_QUANTUM,
+                            "connect_refused_pq_exchange_failed",
+                            "Refused to connect: the PQ key exchange failed and a classical fallback would downgrade protection",
+                        )
+                    }
                     failSetup(gen, SessionCopy.QUANTUM_FAILED, FailureKind.QUANTUM_FAILED)
                     return
                 }

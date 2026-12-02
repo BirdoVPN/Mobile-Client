@@ -123,11 +123,14 @@ enum PQKeyConfirmTagField: Equatable, Sendable, CustomStringConvertible, CustomD
 
     /// Never fails: a value that is not a string is `.notAString`.
     init<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) {
-        // FAIL-BEFORE scaffold (MR-2597): a value that is not a string is no tag.
-        if let text = try? container.decodeIfPresent(String.self, forKey: key) {
+        guard container.contains(key), (try? container.decodeNil(forKey: key)) == false else {
+            self = .absent
+            return
+        }
+        if let text = try? container.decode(String.self, forKey: key) {
             self = .text(text)
         } else {
-            self = .absent
+            self = .notAString
         }
     }
 

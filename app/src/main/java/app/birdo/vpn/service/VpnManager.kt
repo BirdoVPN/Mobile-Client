@@ -1507,7 +1507,9 @@ class VpnManager @Inject constructor(
         quantumEnabled = quantumEnabled,
         rosenpassPublicKey = rosenpassPublicKey,
         rosenpassEndpoint = rosenpassEndpoint,
-        // FAIL-BEFORE scaffold (MR-2597): the tag is dropped here.
+        // MR-2597: dropped here, a Multi-Hop dial would take the no-tag path
+        // and skip the key confirmation.
+        pqKeyConfirmTag = pqKeyConfirmTag,
     )
 
     /**

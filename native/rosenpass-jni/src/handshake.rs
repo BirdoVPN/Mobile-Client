@@ -224,8 +224,7 @@ pub fn derive_psk(
     server_nonce: &[u8],
     server_confirm_tag: Option<&[u8]>,
 ) -> Result<Zeroizing<Vec<u8>>, JniErr> {
-    // FAIL-BEFORE scaffold (MR-2597): the pre-MR-2597 bound, 1..=64 bytes.
-    if server_nonce.is_empty() || server_nonce.len() > 64 {
+    if server_nonce.len() != NONCE_LEN {
         return Err(JniErr::BadNonce(server_nonce.len()));
     }
     decapsulate_to_psk(
@@ -272,11 +271,7 @@ fn decapsulate_to_psk(
     let confirmed = match server_confirm_tag {
         // An older server sends no tag: derived unchecked, as before.
         None => true,
-        // FAIL-BEFORE scaffold (MR-2597): the tag is computed and ignored.
-        Some(theirs) => {
-            let _ = confirm_tag_matches(&ss_bytes, server_nonce, theirs);
-            true
-        }
+        Some(theirs) => confirm_tag_matches(&ss_bytes, server_nonce, theirs),
     };
     let psk = if confirmed {
         Ok(hkdf_to_psk(&ss_bytes, server_nonce))
