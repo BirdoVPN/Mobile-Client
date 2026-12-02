@@ -145,6 +145,15 @@ final class SessionTokenVault: @unchecked Sendable {
                 // revoke on a guess. Otherwise the renewed session has ended,
                 // even if the wipe could not delete its token.
                 if case .failed = current { return .replaced }
+                if case .found = current {
+                    // Delta fedf5abc LOW-1: the wipe could not delete the
+                    // presented token, and the server has just spent it.
+                    // Fenced (and deleted where the keychain allows), so no
+                    // cold start counts it live and no refresh presents it.
+                    store.deleteHostData(.refreshToken)
+                    if !isFenced { fence.set() }
+                    fenced = true
+                }
                 return .ended
             }
             switch current {
@@ -190,8 +199,17 @@ final class SessionTokenVault: @unchecked Sendable {
     }
 
     private func keep(_ pair: Pair, in store: any TokenPairStore) -> RotationSave {
-        let outcome = TokenPairWrite.write(accessToken: pair.access, refreshToken: pair.refresh,
+        let outcome: TokenPairWrite.Outcome
+        if store.hostLookup(.refreshToken) == .found(pair.refresh) {
+            // Delta fedf5abc LOW-2, the refresh-only state: the new refresh
+            // token is already stored. Only the access token is left to write;
+            // the refresh token is never rewritten, and so never deleted on a
+            // refused write: it is the one durable copy of a valid token.
+            outcome = store.replaceHostData(pair.access, for: .accessToken) ? .stored : .refreshOnly
+        } else {
+            outcome = TokenPairWrite.write(accessToken: pair.access, refreshToken: pair.refresh,
                                            replacing: .consumedRefreshToken, in: store)
+        }
         // Only a NEW refresh token that reads back makes the stored one unspent.
         let refreshStored = outcome != .notStored && store.hostLookup(.refreshToken) == .found(pair.refresh)
         if refreshStored { unfence() }
