@@ -32,7 +32,8 @@ final class HeartbeatRouteTests: XCTestCase {
     /// The table: a rebuild or a move waits for the route, or ends without
     /// one; a keep or an ending never depends on it.
     func testARebuildOrAMoveWaitsForTheRouteAndNeverGuessesIt() {
-        let routes: [HeartbeatRouteKnowledge] = [.known, .pending, .unlisted(pair: false), .unlisted(pair: true), .unknown]
+        let routes: [HeartbeatRouteKnowledge] = [.known, .pending, .unlisted(pair: false), .unlisted(pair: true), .unknown,
+                                                 .unavailable]
         for route in routes {
             XCTAssertEqual(carry(.keep(nodeOffline: false, grace: nil), route), .keep(nodeOffline: false, grace: nil))
             XCTAssertEqual(carry(.end(.evicted), route), .end(.evicted))
@@ -115,5 +116,85 @@ final class HeartbeatRouteTests: XCTestCase {
             let keys = Set(((try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]).keys)
             XCTAssertTrue(keys.isSubset(of: allowed), "\(keys.subtracting(allowed))")
         }
+    }
+
+    // MARK: - The host's gate on a hand-off (HeartbeatHandOffGate)
+
+    /// Admission: a hand-off about another session (or none) is deleted and
+    /// never acted on; one about this session waits while it is not up or the
+    /// host's own disconnect, switch or rebuild owns it, and is never dropped
+    /// for that.
+    func testAHandOffIsDroppedOnlyForAnotherSession() {
+        typealias Gate = HeartbeatHandOffGate
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-b", isConnected: true, busy: false), .drop)
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: nil, isConnected: true, busy: false), .drop)
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: nil, isConnected: false, busy: true), .drop)
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-a", isConnected: false, busy: false), .wait,
+                       "a cold start, before the status is seeded")
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-a", isConnected: true, busy: true), .wait,
+                       "the host's own rebuild or teardown owns the session")
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-a", isConnected: false, busy: true), .wait)
+        XCTAssertEqual(Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-a", isConnected: true, busy: false), .proceed)
+    }
+
+    /// The step after the route: wait for the route; let the breaker's
+    /// fail-open stop an ENDED session first (it then says the ending); carry
+    /// out a rebuild or a move past a trip, clearing it.
+    func testTheStepWaitsForTheRouteAndLetsTheFailOpenSayAnEnding() {
+        typealias Gate = HeartbeatHandOffGate
+        XCTAssertEqual(Gate.step(routed: nil, tripped: false), .wait)
+        XCTAssertEqual(Gate.step(routed: nil, tripped: true), .wait)
+        XCTAssertEqual(Gate.step(routed: .rebuild, tripped: false), .act(.rebuild, clearTrip: false))
+        XCTAssertEqual(Gate.step(routed: .moveServer, tripped: false), .act(.moveServer, clearTrip: false))
+        XCTAssertEqual(Gate.step(routed: .rebuild, tripped: true), .act(.rebuild, clearTrip: true))
+        XCTAssertEqual(Gate.step(routed: .moveServer, tripped: true), .act(.moveServer, clearTrip: true))
+        XCTAssertEqual(Gate.step(routed: .end(.evicted), tripped: false), .act(.end(.evicted), clearTrip: false),
+                       "a lapsed trip: the live session is ended by the host")
+        XCTAssertEqual(Gate.step(routed: .end(.evicted), tripped: true), .wait,
+                       "the fail-open stops it first, then says the ending")
+    }
+
+    /// A cold host, end to end through the pure steps: the hand-off waits
+    /// until the server list is loaded, then the kept route decides, and an
+    /// unknown route ends rather than dial.
+    func testAColdHostWaitsForTheListThenFollowsTheKeptRoute() {
+        typealias Gate = HeartbeatHandOffGate
+        let admitted = Gate.admit(handOffKeyId: "key-a", activeKeyId: "key-a", isConnected: true, busy: false)
+        XCTAssertEqual(admitted, .proceed)
+        let move = HeartbeatHandOff.Verdict.moveServer.hostOutcome(multiHop: false)
+        XCTAssertEqual(Gate.step(routed: carry(move, .pending), tripped: false), .wait, "dialled before the list loaded")
+        XCTAssertEqual(Gate.step(routed: carry(move, .known), tripped: false), .act(.moveServer, clearTrip: false))
+        XCTAssertEqual(Gate.step(routed: carry(.rebuild, .unknown), tripped: false),
+                       .act(.end(.revoked), clearTrip: false), "a guessed route was dialled")
+        XCTAssertEqual(Gate.step(routed: carry(.rebuild, .unlisted(pair: true)), tripped: false),
+                       .act(.end(.multiHopRouteOffline), clearTrip: false), "a pair became a single hop")
+    }
+
+    // MARK: - Review D1: a server list that cannot load
+
+    /// A cold host waits for the server list only until its load fails or
+    /// `listWait` (25 s) has passed. Through a dead tunnel the list never
+    /// comes; waiting kept the device blocked until the extension's breaker
+    /// tripped 3.5-7 min later. Then the rebuild or the move ends the session
+    /// at once with the extension's own sentence, and still dials nothing.
+    func testAListThatCannotLoadIsNotWaitedForLong() {
+        let since = Date(timeIntervalSince1970: 1_793_000_000)
+        XCTAssertEqual(HeartbeatRouting.listWait, 25)
+        XCTAssertEqual(HeartbeatRouting.waitingForList(since: since, now: since, loadFailed: false), .pending)
+        XCTAssertEqual(HeartbeatRouting.waitingForList(since: since, now: since.addingTimeInterval(24), loadFailed: false),
+                       .pending)
+        XCTAssertEqual(HeartbeatRouting.waitingForList(since: since, now: since.addingTimeInterval(25), loadFailed: false),
+                       .unavailable, "a list that never comes is waited for past 25 s")
+        XCTAssertEqual(HeartbeatRouting.waitingForList(since: since, now: since.addingTimeInterval(1), loadFailed: true),
+                       .unavailable, "a failed load is waited for")
+        XCTAssertEqual(carry(.rebuild, .unavailable), .end(.connectionLost))
+        XCTAssertEqual(carry(.moveServer, .unavailable), .end(.connectionLost))
+        XCTAssertEqual(HeartbeatEnding.connectionLost,
+                       HeartbeatEnding(message: "The VPN connection stopped responding.", offersPlans: false))
+        // Through the gate: the hand-off ends the session (no trip yet), or the
+        // breaker's fail-open says it first (a trip already holds).
+        XCTAssertEqual(HeartbeatHandOffGate.step(routed: carry(.rebuild, .unavailable), tripped: false),
+                       .act(.end(.connectionLost), clearTrip: false))
+        XCTAssertEqual(HeartbeatHandOffGate.step(routed: carry(.moveServer, .unavailable), tripped: true), .wait)
     }
 }

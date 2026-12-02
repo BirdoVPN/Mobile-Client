@@ -58,9 +58,37 @@ enum HeartbeatRouteKnowledge: Equatable, Sendable {
     case unlisted(pair: Bool)
     /// Nothing kept and not dialled here (a session an older build dialled).
     case unknown
+    /// Review D1: a route is kept, but the server list to match it against
+    /// cannot be had: its load failed, or it has not come within
+    /// `HeartbeatRouting.listWait`. On main that is the usual cold hand-off:
+    /// the list rides a tunnel whose node has already dropped the peer, so
+    /// waiting on it only kept the device blocked until the extension's
+    /// breaker tripped, 3.5-7 min later.
+    case unavailable
+}
+
+extension HeartbeatEnding {
+    /// Review D1: a rebuild or a move the host could not carry out because the
+    /// session's route could not be matched (the server list would not load
+    /// through the dead tunnel). The extension's own sentence for a tunnel
+    /// that stopped carrying traffic, not a new one.
+    static let connectionLost = HeartbeatEnding(message: "The VPN connection stopped responding.", offersPlans: false)
 }
 
 enum HeartbeatRouting {
+    /// How long a kept route waits for the server list before the session is
+    /// ended instead (review D1): a cold launch loads the list within seconds
+    /// through a working tunnel; through a dead one it never comes.
+    static let listWait: TimeInterval = 25
+
+    /// What a host that keeps a route but has no server list knows: still
+    /// `pending`, or `unavailable` once the list failed to load or has taken
+    /// `listWait` since the host first waited for it.
+    static func waitingForList(since: Date, now: Date, loadFailed: Bool) -> HeartbeatRouteKnowledge {
+        if loadFailed || now.timeIntervalSince(since) >= listWait { return .unavailable }
+        return .pending
+    }
+
     /// `outcome` as the host can carry it out on the route it knows; nil means
     /// wait (the next beat, or the next pass over a hand-off, asks again).
     /// Only a rebuild or a move needs the route; a keep or an ending never
@@ -73,6 +101,7 @@ enum HeartbeatRouting {
     /// | unlisted, single hop | end: this server went offline | move, from the kept server and pick |
     /// | unlisted, pair | end: a Multi-Hop server went offline | the same |
     /// | unknown | end: revoked | end: this server went offline |
+    /// | unavailable (no list, D1) | end: the VPN connection stopped responding | the same |
     static func carry(_ outcome: HeartbeatOutcome, knowing route: HeartbeatRouteKnowledge) -> HeartbeatOutcome? {
         switch outcome {
         case .keep, .end:
@@ -90,6 +119,49 @@ enum HeartbeatRouting {
             return outcome == .rebuild ? .end(.serverOffline) : .moveServer
         case .unknown:
             return outcome == .rebuild ? .end(.revoked) : .end(.serverOffline)
+        case .unavailable:
+            return .end(.connectionLost)
         }
+    }
+}
+
+/// What the host does with the extension's hand-off on one pass
+/// (`VpnViewModel.actOnTunnelHeartbeat`), as two pure steps so
+/// HeartbeatRouteTests runs the gate itself rather than its text.
+enum HeartbeatHandOffGate {
+    enum Admission: Equatable, Sendable {
+        /// About another session, or none: delete it, never act on it.
+        case drop
+        /// Kept for a later pass: the session is not up (a cold start seeds the
+        /// status a moment later), or the host's own disconnect, switch or
+        /// rebuild owns it (`sendHeartbeat`'s gate).
+        case wait
+        /// The live session it is about, free to act on.
+        case proceed
+    }
+
+    static func admit(handOffKeyId: String, activeKeyId: String?, isConnected: Bool, busy: Bool) -> Admission {
+        guard let activeKeyId, activeKeyId == handOffKeyId else { return .drop }
+        guard isConnected, !busy else { return .wait }
+        return .proceed
+    }
+
+    enum Step: Equatable, Sendable {
+        /// Kept: the route is not back yet, or a trip's fail-open stops the
+        /// session first and then says the ending (`checkCircuitBreaker`).
+        case wait
+        /// Carry `outcome` out (through the rebuild budget). `clearTrip`: a
+        /// rebuild or a move goes ahead past a trip on the same session, since
+        /// the extension's data-plane check tripped on the very key the server
+        /// released, and a fresh key is the recovery that trip waits for.
+        case act(HeartbeatOutcome, clearTrip: Bool)
+    }
+
+    /// `routed` is `HeartbeatRouting.carry`'s answer for the verdict (nil: the
+    /// route is not back yet); `tripped`: the circuit breaker holds.
+    static func step(routed: HeartbeatOutcome?, tripped: Bool) -> Step {
+        guard let routed else { return .wait }
+        if tripped, case .end = routed { return .wait }
+        return .act(routed, clearTrip: tripped)
     }
 }

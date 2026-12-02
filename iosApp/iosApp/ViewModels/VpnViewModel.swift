@@ -368,6 +368,9 @@ final class VpnViewModel: ObservableObject {
     /// server list once it has loaded (`heartbeatRouteKnowledge`).
     private var keptRoute: HeartbeatRoute?
     private static let lastRouteDefaultsKey = "last_heartbeat_route"
+    /// Review D1: when this process first waited for the server list to match
+    /// `keptRoute` against (`HeartbeatRouting.waitingForList`).
+    private var routeWaitSince: Date?
 
     /// REBUILD (Mobile-Client #159): an in-place live rebuild is in flight.
     /// Re-entrancy guard for `rebuildLive`; also suppresses the generic
@@ -1403,23 +1406,30 @@ final class VpnViewModel: ObservableObject {
     private func actOnTunnelHeartbeat() {
         let store = TunnelBreakerStore.shared
         guard let handOff = store.heartbeatHandOff else { return }
-        guard let keyId = activeKeyId, handOff.keyId == keyId else {
+        // The gate (`HeartbeatHandOffGate`, run by HeartbeatRouteTests).
+        switch HeartbeatHandOffGate.admit(handOffKeyId: handOff.keyId, activeKeyId: activeKeyId,
+                                          isConnected: isConnected,
+                                          busy: isRebuildingLive || isTearingDownForRedial) {
+        case .drop:
             store.clearHeartbeatHandOff(handOff)
             return
+        case .wait:
+            return
+        case .proceed:
+            break
         }
-        guard isConnected, !isRebuildingLive, !isTearingDownForRedial else { return }
         let now = Date()
         // MR-2524 review F1: the session's route first, as in `sendHeartbeat`.
         // A rebuild or a move waits while a host started cold matches the
         // route it kept, and without one it ends: never a guessed route.
-        let route = heartbeatRouteKnowledge(for: keyId)
-        guard let routed = HeartbeatRouting.carry(
-            handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil), knowing: route) else { return }
-        let tripped = TunnelCircuitBreaker.isTripped(store.record, now: now)
-        if tripped, case .end = routed { return }
+        let route = heartbeatRouteKnowledge(for: handOff.keyId)
+        let routed = HeartbeatRouting.carry(
+            handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil), knowing: route)
+        guard case .act(let decided, let clearTrip) = HeartbeatHandOffGate.step(
+            routed: routed, tripped: TunnelCircuitBreaker.isTripped(store.record, now: now)) else { return }
         store.clearHeartbeatHandOff(handOff)
-        if tripped { clearCircuitBreaker() }
-        let outcome = heartbeatRebuildBudget.admit(routed, now: now)
+        if clearTrip { clearCircuitBreaker() }
+        let outcome = heartbeatRebuildBudget.admit(decided, now: now)
         let step: String
         switch outcome {
         case .keep: step = "keep"
@@ -2456,6 +2466,7 @@ final class VpnViewModel: ObservableObject {
         // restored to), so the route in memory is that session's.
         routeKeyId = keyId
         keptRoute = nil
+        routeWaitSince = nil
         let defaults = UserDefaults.standard
         if let keyId {
             defaults.set(keyId, forKey: Self.lastKeyIdDefaultsKey)
@@ -2490,7 +2501,19 @@ final class VpnViewModel: ObservableObject {
     private func heartbeatRouteKnowledge(for keyId: String) -> HeartbeatRouteKnowledge {
         if routeKeyId == keyId { return .known }
         guard let route = keptRoute, route.keyId == keyId else { return .unknown }
-        guard !servers.isEmpty else { return .pending }
+        guard !servers.isEmpty else {
+            // Review D1: ask for the list once, and stop waiting for it when
+            // its load fails or it has not come within `listWait`: through a
+            // dead tunnel it never comes, and waiting kept the device blocked
+            // until the extension's breaker tripped minutes later.
+            let now = Date()
+            if routeWaitSince == nil {
+                routeWaitSince = now
+                if !isLoadingServers { loadServers() }
+            }
+            return HeartbeatRouting.waitingForList(since: routeWaitSince ?? now, now: now,
+                                                   loadFailed: serversError != nil && !isLoadingServers)
+        }
         let origin: SelectionOrigin = route.automatic ? .automatic : .user
         switch route.match(in: servers) {
         case .single(let server):

@@ -31,8 +31,6 @@ final class TunnelBreakerStore: @unchecked Sendable {
     private static let service = "app.birdo.vpn.shared"
     private static let recordAccount = "breaker_record"
     private static let onDemandAccount = "on_demand_armed"
-    private static let heartbeatHandOffAccount = "heartbeat_handoff"
-    private static let heartbeatLastOkAccount = "heartbeat_last_ok"
 
     /// Serialises the read-modify-write in `recordFailure`. The extension calls
     /// it from the heartbeat Task; the host reads from the main actor.
@@ -107,8 +105,13 @@ final class TunnelBreakerStore: @unchecked Sendable {
     /// Absent or unreadable reads as nil: nothing handed over, which is how the
     /// host behaved before the hand-off existed.
     var heartbeatHandOff: HeartbeatHandOff? {
-        guard let data = read(account: Self.heartbeatHandOffAccount) else { return nil }
-        return try? JSONDecoder().decode(HeartbeatHandOff.self, from: data)
+        heartbeatRecords.handOff
+    }
+
+    /// The records' logic is `HeartbeatRecords` (HeartbeatRecordsTests runs
+    /// it on slots in memory); these slots are this store's keychain items.
+    private var heartbeatRecords: HeartbeatRecords {
+        HeartbeatRecords(slots: KeychainHeartbeatSlots(store: self))
     }
 
     /// Review F4: written in ONE step (`replace`), so a reader never finds the
@@ -117,9 +120,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
     func setHeartbeatHandOff(_ handOff: HeartbeatHandOff) {
         lock.lock()
         defer { lock.unlock() }
-        if let data = try? JSONEncoder().encode(handOff) {
-            replace(account: Self.heartbeatHandOffAccount, data: data, label: Self.label(of: handOff))
-        }
+        heartbeatRecords.setHandOff(handOff)
     }
 
     /// Delete `handOff` once the host has dealt with it, unless the extension
@@ -130,11 +131,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
     func clearHeartbeatHandOff(_ handOff: HeartbeatHandOff) {
         lock.lock()
         defer { lock.unlock() }
-        delete(account: Self.heartbeatHandOffAccount, label: Self.label(of: handOff))
-    }
-
-    private static func label(of handOff: HeartbeatHandOff) -> String {
-        "\(handOff.verdict.rawValue)@\(handOff.decidedAt)"
+        heartbeatRecords.clearHandOff(handOff)
     }
 
     /// The last good beat of `keyId` (review F2): written by the extension at
@@ -142,18 +139,13 @@ final class TunnelBreakerStore: @unchecked Sendable {
     /// instance and by a host started cold, so neither restarts the reap clock.
     /// A record about another key reads as nil.
     func heartbeatLastOk(for keyId: String) -> Date? {
-        guard let data = read(account: Self.heartbeatLastOkAccount),
-              let record = try? JSONDecoder().decode(HeartbeatLastOk.self, from: data),
-              record.keyId == keyId else { return nil }
-        return Date(timeIntervalSince1970: record.at)
+        heartbeatRecords.lastOk(for: keyId)
     }
 
     func setHeartbeatLastOk(_ at: Date, keyId: String) {
         lock.lock()
         defer { lock.unlock() }
-        if let data = try? JSONEncoder().encode(HeartbeatLastOk(keyId: keyId, at: at.timeIntervalSince1970)) {
-            replace(account: Self.heartbeatLastOkAccount, data: data, label: "last_ok")
-        }
+        heartbeatRecords.setLastOk(at, keyId: keyId)
     }
 
     /// Review F3: both heartbeat records name this session's key (D-13 scrubs
@@ -162,13 +154,12 @@ final class TunnelBreakerStore: @unchecked Sendable {
     func clearHeartbeatRecords() {
         lock.lock()
         defer { lock.unlock() }
-        delete(account: Self.heartbeatHandOffAccount)
-        delete(account: Self.heartbeatLastOkAccount)
+        heartbeatRecords.clearAll()
     }
 
     // MARK: - Keychain primitives
 
-    private func read(account: String) -> Data? {
+    fileprivate func read(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -199,7 +190,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    private func delete(account: String) {
+    fileprivate func delete(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -214,7 +205,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
     /// none yet. Unlike `write` (delete, then add), no reader in either process
     /// can find the slot empty, and no delete of the old value can land on the
     /// new one.
-    private func replace(account: String, data: Data, label: String) {
+    fileprivate func replace(account: String, data: Data, label: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -237,7 +228,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
 
     /// Delete the item only while it still carries `label`: the keychain does
     /// the comparison, across both processes.
-    private func delete(account: String, label: String) {
+    fileprivate func delete(account: String, label: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -248,4 +239,15 @@ final class TunnelBreakerStore: @unchecked Sendable {
         ]
         SecItemDelete(query as CFDictionary)
     }
+}
+
+/// The real `HeartbeatSlots`: this store's shared keychain items, with the
+/// one-step write and the label-matched delete the keychain itself performs.
+private struct KeychainHeartbeatSlots: HeartbeatSlots {
+    let store: TunnelBreakerStore
+
+    func read(account: String) -> Data? { store.read(account: account) }
+    func replace(account: String, data: Data, label: String) { store.replace(account: account, data: data, label: label) }
+    func delete(account: String) { store.delete(account: account) }
+    func delete(account: String, label: String) { store.delete(account: account, label: label) }
 }
