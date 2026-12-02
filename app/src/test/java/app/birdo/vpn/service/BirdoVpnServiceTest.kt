@@ -139,8 +139,10 @@ class BirdoVpnServiceTest {
     // The retry on another relay is spent only by a TRUE no-answer (Desktop
     // #470, review L2): never by the adapter, the kill switch, a rate limit,
     // the Stealth helper or Quantum Protection. The service is where that is
-    // decided, and its verdicts need an Android runtime, so the two places
-    // that mark an Error are pinned in its source, and nothing else may.
+    // decided, and its verdicts need an Android runtime, so the places that
+    // mark an Error are pinned in its source, and nothing else may: the
+    // probe's two on a connect, and (L2, owner 2026-12-02) its verdict on a
+    // live switch's new server.
 
     @Test
     fun `MR-2595 an Error is not unanswered unless the service says so`() {
@@ -182,6 +184,29 @@ class BirdoVpnServiceTest {
         assertTrue(
             "the connect timeout of a setup the probe found unanswered must mark its Error",
             timeout.contains("unanswered = unansweredGen == gen"),
+        )
+    }
+
+    /**
+     * MR-2595 L2 (owner 2026-12-02, "Retry once, same country"): a live
+     * in-place switch whose NEW server never answers after the swap fails
+     * closed with an Error that says so, which may spend the one retry. The
+     * swap's own failures (wg-go refusing the config, a socket it could not
+     * protect) are this device's, and never carry the mark.
+     */
+    @Test
+    fun `MR-2595 L2 a live switch's new server that never answers is the Error marked unanswered, and only that`() {
+        val verdict = section("private fun onLiveRebuildVerdict(", "\n    /**")
+        val blocked = verdict.substringAfter("TransportProbe.Result.BLOCKED").substringBefore("TransportProbe.Result.ABORTED")
+        assertTrue(
+            "the live rebuild's BLOCKED verdict must fail closed with an Error marked `unanswered = true`",
+            blocked.contains("unanswered = true"),
+        )
+        val swap = section("private fun handleLiveRebuild(", "private fun prepareLiveRebuild(")
+        assertEquals(
+            "the swap's own failures must fail closed unmarked",
+            listOf("failLiveRebuildClosed(gen, id)", "failLiveRebuildClosed(gen, id)"),
+            Regex("""failLiveRebuildClosed\([^)]*\)""").findAll(swap).map { it.value }.toList(),
         )
     }
 
@@ -244,9 +269,10 @@ class BirdoVpnServiceTest {
     fun `MR-2595 nothing else in the service marks an Error unanswered`() {
         val marks = Regex("""\bunanswered\s*=(?!=)""").findAll(serviceSource).count()
         assertEquals(
-            "BirdoVpnService.kt marks an Error unanswered in $marks places. Only the probe's two no-answer " +
-                "verdicts may: a failure of this device's own must never spend the retry on another relay",
-            2,
+            "BirdoVpnService.kt marks an Error unanswered in $marks places. Only the probe's three no-answer " +
+                "verdicts may (two on a connect, one on a live switch): a failure of this device's own must " +
+                "never spend the retry on another relay",
+            3,
             marks,
         )
     }
