@@ -82,6 +82,45 @@ class IosFailureDiagnosticsGuardTest {
         )
     }
 
+    /**
+     * MR-2597: the key-confirmation tag reaches the native derivation, and a
+     * mismatch is its own hard refusal. The native compare itself is pinned
+     * by birdo-pq-ios's cargo tests; the plan's reading of the tag by
+     * PQFailureTests. This pins the wiring between them, which neither sees.
+     */
+    @Test
+    fun `iOS hands the tag to the native derivation and refuses a mismatch as keyMismatch`() {
+        val pq = source("$ios/Services/BirdoPQManager.swift")
+        val decap = pq.substringAfter("func tryDecapsulate(").substringBefore("
+    }
+")
+        assertTrue("tryDecapsulate must take the config's tag", "pqKeyConfirmTag: PQKeyConfirmTagField," in decap)
+        assertTrue("the plan must read the tag", "confirmTag: pqKeyConfirmTag," in decap)
+        assertTrue("the plan's tag must reach the native call", "guard case let .derive(ct, nonce, confirmTag) = plan" in decap)
+        assertTrue("the C call must carry the tag", "tagPtr,
+                            tagCount," in decap)
+        val mismatch = decap.indexOf("if rc == BIRDO_PQ_ERR_KEY_MISMATCH {")
+        assertTrue("a mismatch status must be told apart", mismatch >= 0)
+        assertTrue("and thrown as keyMismatch", "throw PQFailure.keyMismatch" in decap.substring(mismatch))
+        assertTrue("before the generic failure", mismatch < decap.indexOf("if rc != BIRDO_PQ_OK {"))
+        assertTrue(
+            "VPNManager must hand tryDecapsulate the config's tag",
+            "pqKeyConfirmTag: config.pqKeyConfirmTag," in manager,
+        )
+        // The thrown reason is a quantum failure, raised BEFORE the classical
+        // presharedKey is read: never a fallback to it.
+        val resolve = manager.substringAfter("private func resolveEffectivePsk(").substringBefore("
+    }
+")
+        val thrown = resolve.indexOf("throw VPNManagerError.quantumHandshakeFailed(error as? PQFailure ?? .deriveFailed)")
+        assertTrue(thrown >= 0)
+        assertTrue("the classical PSK must come after the PQ refusal", thrown < resolve.indexOf("if let serverPsk = config.presharedKey"))
+        assertTrue("the counts keep the code", "case pqKeyMismatch = \"pq_key_mismatch\"" in store)
+        val header = source("native/birdo-pq-ios/include/birdo_pq_ios.h")
+        assertTrue("#define BIRDO_PQ_ERR_KEY_MISMATCH   -6" in header)
+        assertTrue("const uint8_t* confirm_tag, size_t confirm_tag_len," in header)
+    }
+
     @Test
     fun `every quantum failure carries its reason to the message`() {
         val bare = Regex("""quantumHandshakeFailed\b(?!\()""").findAll(manager).count()

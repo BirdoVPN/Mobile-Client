@@ -33,14 +33,20 @@ enum PQFailure: String, Error, CaseIterable, Equatable, Sendable {
     case ciphertextMalformed = "pq_ciphertext_malformed"
     /// The ciphertext decodes, but not to ML-KEM-1024's length.
     case ciphertextWrongSize = "pq_ciphertext_wrong_size"
-    /// The per-connect nonce is missing, not Base64, or outside 1...64 bytes
-    /// (PFA-M5, MR-745: `BirdoPQNonce.decode`).
+    /// The per-connect nonce is missing, or not the canonical Base64 of
+    /// exactly 32 bytes (PFA-M5, MR-745, MR-2597: `BirdoPQNonce.decode`).
     case nonceInvalid = "pq_nonce_invalid"
     /// No keypair from THIS connect's upload is held: consumed, wiped by a
     /// reset, or the hand-off belongs to a newer dial (MR-2117, MR-2374).
     case keypairUnavailable = "pq_keypair_unavailable"
     /// The native decapsulation or HKDF returned an error.
     case deriveFailed = "pq_derive_failed"
+    /// MR-2597: the server's key-confirmation tag (`pqKeyConfirmTag`) is not
+    /// the one this client derives from its own shared secret, or is not a
+    /// tag at all. No PSK was derived. A HARD refusal: never a reason to take
+    /// the server's classical PSK. Desktop-Client's code for it is the same,
+    /// `pq_key_mismatch`.
+    case keyMismatch = "pq_key_mismatch"
 
     /// What the message shows and a failure count records.
     var code: String { rawValue }
@@ -54,14 +60,16 @@ enum PQDecapsulationPlan: Equatable, Sendable {
     /// server's classical PSK, or none. Not a failure.
     case classical
     /// Decapsulate `ciphertext` with this connect's secret key, with `nonce`
-    /// as the HKDF info.
-    case derive(ciphertext: Data, nonce: Data)
+    /// as the HKDF info, and check the server's key-confirmation tag first
+    /// when it sent one (`confirmTag` nil: an older server, no check).
+    case derive(ciphertext: Data, nonce: Data, confirmTag: Data?)
 
     /// - Parameters:
     ///   - quantumEnabled: the server's `quantumEnabled` (false when absent).
     ///   - ciphertextBase64: the server's `rosenpassPublicKey`.
     ///   - nonce: the server's `rosenpassEndpoint` through
-    ///     `BirdoPQNonce.decode` (nil when missing, malformed or out of bounds).
+    ///     `BirdoPQNonce.decode` (nil when missing, malformed or not 32 bytes).
+    ///   - confirmTag: the server's `pqKeyConfirmTag` as it arrived (MR-2597).
     ///   - ciphertextLength: `BIRDO_PQ_CIPHERTEXT_LEN` (1568 for ML-KEM-1024).
     ///   - hasKeypair: whether the hand-off held THIS connect's pair.
     /// - Throws: `PQFailure` when the session is post-quantum and no PSK can
@@ -69,6 +77,7 @@ enum PQDecapsulationPlan: Equatable, Sendable {
     static func make(quantumEnabled: Bool,
                      ciphertextBase64: String?,
                      nonce: Data?,
+                     confirmTag: PQKeyConfirmTagField,
                      ciphertextLength: Int,
                      hasKeypair: Bool) throws -> PQDecapsulationPlan {
         guard quantumEnabled else { return .classical }
@@ -77,6 +86,13 @@ enum PQDecapsulationPlan: Equatable, Sendable {
         guard ciphertext.count == ciphertextLength else { throw PQFailure.ciphertextWrongSize }
         guard let nonce else { throw PQFailure.nonceInvalid }
         guard hasKeypair else { throw PQFailure.keypairUnavailable }
-        return .derive(ciphertext: ciphertext, nonce: nonce)
+        // MR-2597: last, as Desktop reads it after the nonce. A field that
+        // cannot be a tag is a mismatch: the two sides do not speak the same
+        // BirdoPQ. It is never the no-tag path, which would skip the check.
+        // FAIL-BEFORE scaffold (MR-2597): the tag is read and never checked.
+        switch BirdoPQKeyConfirmTag.decode(confirmTag) {
+        case .absent, .tag, .notATag:
+            return .derive(ciphertext: ciphertext, nonce: nonce, confirmTag: nil)
+        }
     }
 }

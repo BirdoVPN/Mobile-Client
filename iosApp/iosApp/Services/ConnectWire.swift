@@ -108,6 +108,42 @@ struct MultiHopBody: Encodable {
 
 // MARK: - Response
 
+/// MR-2597: the server's `pqKeyConfirmTag` as it arrived, before anything is
+/// decoded from it (`BirdoPQKeyConfirmTag.decode`, PQNonce.swift). The
+/// three cases are Desktop-Client's `ConfirmTagField`. Never prints the text:
+/// the tag is public by design, and still kept out of logs.
+enum PQKeyConfirmTagField: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible,
+    CustomReflectable {
+    /// No tag, or JSON `null`: an older server.
+    case absent
+    /// A string, not yet checked to be a tag.
+    case text(String)
+    /// A number, a bool, an object or an array: not a tag.
+    case notAString
+
+    /// Never fails: a value that is not a string is `.notAString`.
+    init<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) {
+        // FAIL-BEFORE scaffold (MR-2597): a value that is not a string is no tag.
+        if let text = try? container.decodeIfPresent(String.self, forKey: key) {
+            self = .text(text)
+        } else {
+            self = .absent
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .absent: return "absent"
+        case .text: return "[REDACTED]"
+        case .notAString: return "notAString"
+        }
+    }
+
+    var debugDescription: String { description }
+
+    var customMirror: Mirror { Mirror(self, children: ["value": description]) }
+}
+
 // MR-1949: `VPNConnectionConfig` (it carries the tunnel's private key and
 // pre-shared key) moved here from APIClient.swift VERBATIM, with its
 // validation error, so CredentialDescriptionTests can check the real struct's
@@ -158,6 +194,15 @@ struct VPNConnectionConfig: Decodable {
     let rosenpassPublicKey: String?
     let rosenpassEndpoint: String?
 
+    /// MR-2597 (contract 1.1.0, birdo-web #968): the BirdoPQ key-confirmation
+    /// tag, as it arrived. `BirdoPQManager.tryDecapsulate` has the native
+    /// derivation check it before the PSK exists. Read so that no value of it
+    /// can fail the decode of the whole config (Desktop-Client #476, review
+    /// L2): absent or `null` is no tag (an older server: derived unchecked, as
+    /// before); a value that is not a string is kept as `.notAString`, a
+    /// mismatch, never the no-tag path.
+    let pqKeyConfirmTag: PQKeyConfirmTagField
+
     /// MR-2374: the BirdoPQ public key THIS request uploaded. Injected by
     /// `getConnectConfig`/`getMultiHopConfig` after decoding, like
     /// `privateKey`, and never read from the wire (not in `CodingKeys`). The
@@ -183,7 +228,7 @@ struct VPNConnectionConfig: Decodable {
     private enum CodingKeys: String, CodingKey {
         case endpoint, privateKey, serverPublicKey, presharedKey
         case assignedIp, clientIpv6, dns, allowedIps, mtu, keyId, deferredKeyId
-        case quantumEnabled, rosenpassPublicKey, rosenpassEndpoint
+        case quantumEnabled, rosenpassPublicKey, rosenpassEndpoint, pqKeyConfirmTag
         case multiHop, clientUpdate, deviceNotice
     }
 
@@ -225,6 +270,7 @@ struct VPNConnectionConfig: Decodable {
         quantumEnabled = try c.decodeIfPresent(Bool.self, forKey: .quantumEnabled)
         rosenpassPublicKey = try c.decodeIfPresent(String.self, forKey: .rosenpassPublicKey)
         rosenpassEndpoint = try c.decodeIfPresent(String.self, forKey: .rosenpassEndpoint)
+        pqKeyConfirmTag = PQKeyConfirmTagField(in: c, forKey: .pqKeyConfirmTag)
 
         multiHop = try c.decodeIfPresent(MultiHopRouteInfo.self, forKey: .multiHop)
 

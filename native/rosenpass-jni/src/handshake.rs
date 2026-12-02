@@ -17,6 +17,29 @@
 //!
 //! `psk = HKDF-SHA-256(IKM = ss, salt = "BirdoPQ-v1-PSK", info = nonce)[..32]`
 //!
+//! ## Key confirmation (MR-2597)
+//!
+//! Since contract 1.1.0 (birdo-web #968) the server also sends
+//! `pqKeyConfirmTag`:
+//!
+//! `tag = HKDF-SHA-256(IKM = ss, salt = "BirdoPQ-v1-PSK", info = "BirdoPQ-v1-KeyConfirm" || nonce)[..32]`
+//!
+//! The same PRK as the PSK, expanded under an info string the PSK's (the bare
+//! nonce) never equals, so the tag says nothing about the PSK. [`derive_psk`]
+//! derives it from its own shared secret and compares it with the server's
+//! in constant time BEFORE the PSK exists; a tag that does not match is
+//! [`JniErr::KeyMismatch`] and no PSK is derived. ML-KEM never fails on a
+//! wrong key (implicit rejection), so before the tag a disagreement showed up
+//! only as a `WireGuard` handshake that never completed. No tag (an older
+//! server) derives the PSK unchecked, as before. This is the client half
+//! Desktop-Client #476 (`src-tauri/src/vpn/birdo_pq.rs`) already runs, and
+//! the two pinned vectors below are the ones birdo-web and Desktop pin.
+//!
+//! The nonce is exactly the 32 bytes the server mints (MR-2417 review L1):
+//! with the tag stripped, a nonce rewritten to `"BirdoPQ-v1-KeyConfirm" ||
+//! nonce` (53 bytes) would make this client's PSK the tag the honest answer
+//! published.
+//!
 //! ## Implementation: `RustCrypto` `ml-kem`, not `PQClean`
 //!
 //! The KEM is `ml-kem` (RustCrypto/KEMs), pinned to an exact version. It
@@ -52,6 +75,7 @@
 //! the gate is asserted.
 
 use crate::errors::JniErr;
+use hkdf::hmac::digest::{CtOutput, Output};
 use hkdf::Hkdf;
 use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate, Generate, KeyExport};
@@ -69,6 +93,20 @@ use zeroize::{Zeroize, Zeroizing};
 
 const PSK_LEN: usize = 32;
 const HKDF_SALT: &[u8] = b"BirdoPQ-v1-PSK";
+
+/// The server's per-connect nonce: exactly 32 bytes, what birdo-web has always
+/// minted (`PQ_NONCE_BYTES`). MR-2597 (MR-2417 review L1); Desktop's
+/// `NONCE_BYTES`, iOS's `BIRDO_PQ_NONCE_LEN`.
+pub const NONCE_LEN: usize = 32;
+
+/// MR-2597: the HKDF `info` prefix of the key-confirmation tag; the nonce
+/// follows it. Byte-identical to birdo-web's `CONFIRM_INFO_LABEL`
+/// (`backend/src/vpn/birdo-pq.service.ts`) and Desktop's `CONFIRM_LABEL`.
+/// Changing it refuses every connect to a server that sends the tag.
+const CONFIRM_LABEL: &[u8] = b"BirdoPQ-v1-KeyConfirm";
+
+/// MR-2597: the key-confirmation tag's length, one SHA-256 output.
+pub const CONFIRM_TAG_LEN: usize = 32;
 
 /// FIPS 203 ML-KEM-1024 encapsulation-key (public key) length.
 pub const EK_LEN: usize = 1568;
@@ -168,13 +206,45 @@ fn load_secret_key(secret_key: &[u8]) -> Result<DecapsulationKey, JniErr> {
 ///
 /// ML-KEM is implicit-rejection — a malformed ciphertext won't error, it'll
 /// return a deterministically-derived random shared secret. The resulting
-/// PSK then won't match the server's, and the `WireGuard` handshake fails
-/// later. This is the desired behaviour: it prevents an attacker from
-/// learning whether decapsulation succeeded by observing client behaviour.
+/// PSK then won't match the server's. This is the desired behaviour: it
+/// prevents an attacker from learning whether decapsulation succeeded by
+/// observing client behaviour.
+///
+/// MR-2597: with `server_confirm_tag` (the server's `pqKeyConfirmTag`,
+/// decoded) the shared secret is checked against it first, in constant time,
+/// and a tag that does not match, or is not 32 bytes, is
+/// [`JniErr::KeyMismatch`]: no PSK is derived at all. `None` (an older server)
+/// derives the PSK unchecked, exactly as before; the `WireGuard` handshake is
+/// then the only check, as it always was. A nonce that is not exactly
+/// [`NONCE_LEN`] bytes is [`JniErr::BadNonce`], before anything is
+/// decapsulated.
 pub fn derive_psk(
     client_secret_key: &Zeroizing<Vec<u8>>,
     server_ciphertext: &[u8],
     server_nonce: &[u8],
+    server_confirm_tag: Option<&[u8]>,
+) -> Result<Zeroizing<Vec<u8>>, JniErr> {
+    // FAIL-BEFORE scaffold (MR-2597): the pre-MR-2597 bound, 1..=64 bytes.
+    if server_nonce.is_empty() || server_nonce.len() > 64 {
+        return Err(JniErr::BadNonce(server_nonce.len()));
+    }
+    decapsulate_to_psk(
+        client_secret_key,
+        server_ciphertext,
+        server_nonce,
+        server_confirm_tag,
+    )
+}
+
+/// [`derive_psk`] after its nonce rule: decapsulate, check the tag when there
+/// is one, derive. Any nonce length is taken here, so the install-base vector
+/// (a 33-byte nonce minted before the rule) can still be replayed; every
+/// production caller goes through [`derive_psk`].
+fn decapsulate_to_psk(
+    client_secret_key: &Zeroizing<Vec<u8>>,
+    server_ciphertext: &[u8],
+    server_nonce: &[u8],
+    server_confirm_tag: Option<&[u8]>,
 ) -> Result<Zeroizing<Vec<u8>>, JniErr> {
     let dk = load_secret_key(client_secret_key.as_slice())?;
     let ct = Array::try_from(server_ciphertext).map_err(|_| {
@@ -184,7 +254,10 @@ pub fn derive_psk(
         ))
     })?;
 
-    // Infallible by construction (FIPS 203 implicit rejection); see above.
+    // Infallible by construction (FIPS 203 implicit rejection); see above. Do
+    // NOT turn it into a Result: the key-confirmation check below tells a
+    // mismatch apart once per key and after the fact, which is not the
+    // decapsulation oracle the construction exists to deny.
     let mut ss = dk.decapsulate(&ct);
     // `SharedKey` is a plain `Array<u8, U32>` with no Drop impl of its own, so
     // BOTH copies have to be wiped by hand: the `Vec` we take here (via
@@ -194,10 +267,25 @@ pub fn derive_psk(
     // what makes `Array: Zeroize` available.
     let mut ss_bytes = Zeroizing::new(ss.to_vec());
 
-    let psk = hkdf_to_psk(&ss_bytes, server_nonce);
+    // MR-2597: confirm the key BEFORE the PSK exists. A tag that does not
+    // match ends the derivation here, so there is no PSK to use or to leak.
+    let confirmed = match server_confirm_tag {
+        // An older server sends no tag: derived unchecked, as before.
+        None => true,
+        // FAIL-BEFORE scaffold (MR-2597): the tag is computed and ignored.
+        Some(theirs) => {
+            let _ = confirm_tag_matches(&ss_bytes, server_nonce, theirs);
+            true
+        }
+    };
+    let psk = if confirmed {
+        Ok(hkdf_to_psk(&ss_bytes, server_nonce))
+    } else {
+        Err(JniErr::KeyMismatch)
+    };
     ss_bytes.fill(0);
     ss.zeroize();
-    Ok(psk)
+    psk
 }
 
 /// Server side: encap against `client_pk`, return `(ciphertext, psk)`.
@@ -256,6 +344,40 @@ fn hkdf_to_psk(shared_secret: &[u8], nonce: &[u8]) -> Zeroizing<Vec<u8>> {
     psk
 }
 
+/// MR-2597: the key-confirmation tag for a shared secret and nonce,
+/// HKDF-SHA-256(IKM = ss, salt = `HKDF_SALT`, info = `CONFIRM_LABEL` || nonce,
+/// L = 32): the value the server sends as `pqKeyConfirmTag`. `expand_multi_info`
+/// concatenates the two parts, with no length prefix, exactly as birdo-web
+/// builds `info`. The PRK is extracted by hand and wiped, as in
+/// [`hkdf_to_psk`] (MR-2112), before the expand's result is looked at.
+fn hkdf_confirm_tag(
+    shared_secret: &[u8],
+    nonce: &[u8],
+) -> Result<Zeroizing<[u8; CONFIRM_TAG_LEN]>, JniErr> {
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(HKDF_SALT), shared_secret);
+    let mut tag = Zeroizing::new([0u8; CONFIRM_TAG_LEN]);
+    let expanded = hk.expand_multi_info(&[CONFIRM_LABEL, nonce], tag.as_mut_slice());
+    prk.as_mut_slice().zeroize();
+    expanded.map_err(|e| JniErr::Crypto(format!("HKDF expand failed: {e}")))?;
+    Ok(tag)
+}
+
+/// MR-2597: whether `theirs` is the key-confirmation tag for `shared_secret`
+/// and `nonce`. The comparison is constant-time: `CtOutput`'s `PartialEq`
+/// (digest's type for MAC tags, `ctutils::CtEq` over every byte), never `==`
+/// on byte slices, which returns at the first byte that differs. The length
+/// is public and is checked first: a tag of any other length does not match.
+/// The same comparison as Desktop's `confirm_tag_matches`.
+fn confirm_tag_matches(shared_secret: &[u8], nonce: &[u8], theirs: &[u8]) -> bool {
+    let Ok(theirs) = Output::<Sha256>::try_from(theirs) else {
+        return false;
+    };
+    let Ok(ours) = hkdf_confirm_tag(shared_secret, nonce) else {
+        return false;
+    };
+    CtOutput::<Sha256>::new(Output::<Sha256>::from(*ours)) == CtOutput::<Sha256>::new(theirs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,12 +427,13 @@ mod tests {
     #[test]
     fn client_server_roundtrip_derives_identical_psk() {
         let kp = generate_keypair().expect("generate_keypair");
-        let nonce = b"connect-2026-05-08T00:00:00Z";
+        // MR-2597: the 32 bytes the server mints; any other length is refused.
+        let nonce = &[0x5au8; NONCE_LEN];
 
         let (ct, server_psk) = encapsulate(&kp.public_key, nonce).expect("encapsulate");
         assert_eq!(server_psk.len(), PSK_LEN);
 
-        let client_psk = derive_psk(&kp.secret_key, &ct, nonce).expect("derive_psk");
+        let client_psk = derive_psk(&kp.secret_key, &ct, nonce, None).expect("derive_psk");
         assert_eq!(client_psk.len(), PSK_LEN);
 
         assert_eq!(
@@ -323,10 +446,10 @@ mod tests {
     #[test]
     fn different_nonces_produce_different_psks() {
         let kp = generate_keypair().expect("kp");
-        let (ct, psk_a) = encapsulate(&kp.public_key, b"nonce-A").expect("enc A");
-        let (_, psk_b) = encapsulate(&kp.public_key, b"nonce-B").expect("enc B");
+        let (ct, psk_a) = encapsulate(&kp.public_key, &[0xa0; NONCE_LEN]).expect("enc A");
+        let (_, psk_b) = encapsulate(&kp.public_key, &[0xb0; NONCE_LEN]).expect("enc B");
         assert_ne!(psk_a.as_slice(), psk_b.as_slice());
-        let client_a = derive_psk(&kp.secret_key, &ct, b"nonce-A").unwrap();
+        let client_a = derive_psk(&kp.secret_key, &ct, &[0xa0; NONCE_LEN], None).unwrap();
         assert_eq!(client_a.as_slice(), psk_a.as_slice());
     }
 
@@ -341,7 +464,12 @@ mod tests {
     #[test]
     fn malformed_inputs_error_cleanly() {
         let _kp = generate_keypair().expect("kp");
-        let r1 = derive_psk(&Zeroizing::new(vec![0u8; 16]), b"x", b"n");
+        let r1 = derive_psk(
+            &Zeroizing::new(vec![0u8; 16]),
+            b"x",
+            &[0u8; NONCE_LEN],
+            None,
+        );
         assert!(matches!(r1, Err(JniErr::Crypto(_))));
         let r2 = encapsulate(&[0u8; 16], b"n");
         assert!(matches!(r2, Err(JniErr::Crypto(_))));
@@ -423,8 +551,8 @@ mod tests {
         );
 
         // (5) And the whole BirdoPQ v1 construction end to end.
-        let psk =
-            derive_psk(&stored, &unhex(NOBLE_CT_HEX), &unhex(NOBLE_NONCE_HEX)).expect("derive_psk");
+        let psk = derive_psk(&stored, &unhex(NOBLE_CT_HEX), &unhex(NOBLE_NONCE_HEX), None)
+            .expect("derive_psk");
         assert_eq!(
             psk.as_slice(),
             &unhex(NOBLE_PSK_HEX)[..],
@@ -451,13 +579,21 @@ mod tests {
             "the ek recovered from the stored PQClean dk must match the stored PQClean ek"
         );
 
-        let psk = derive_psk(&stored, &unhex(PQCLEAN_CT_HEX), &unhex(PQCLEAN_NONCE_HEX))
+        // The fixture's nonce is 33 bytes, minted before MR-2597's 32-byte
+        // rule, so it is replayed through the derivation behind that rule.
+        let nonce = unhex(PQCLEAN_NONCE_HEX);
+        let psk = decapsulate_to_psk(&stored, &unhex(PQCLEAN_CT_HEX), &nonce, None)
             .expect("derive_psk on a PQClean-stored key");
         assert_eq!(
             psk.as_slice(),
             &unhex(PQCLEAN_PSK_HEX)[..],
             "the PSK from a PQClean-stored key must be unchanged"
         );
+        // A live answer with that nonce is refused before anything else.
+        assert!(matches!(
+            derive_psk(&stored, &unhex(PQCLEAN_CT_HEX), &nonce, None),
+            Err(JniErr::BadNonce(33))
+        ));
     }
 
     /// `KeyExport::to_bytes()` returns a 64-byte Seed and panics for keys loaded
@@ -493,15 +629,21 @@ mod tests {
             !stored_secret_key_is_usable(&corrupt),
             "a corrupted stored key must be reported unusable so the caller re-keys"
         );
-        let err = derive_psk(&Zeroizing::new(corrupt), &unhex(PQCLEAN_CT_HEX), b"n");
+        let nonce = [0x6eu8; NONCE_LEN];
+        let err = derive_psk(
+            &Zeroizing::new(corrupt),
+            &unhex(PQCLEAN_CT_HEX),
+            &nonce,
+            None,
+        );
         assert!(matches!(err, Err(JniErr::Crypto(_))));
 
         // The re-key branch: the caller discards and regenerates, and the fresh
         // key works immediately.
         let fresh = generate_keypair().expect("re-key");
         assert!(stored_secret_key_is_usable(&fresh.secret_key));
-        let (ct, server_psk) = encapsulate(&fresh.public_key, b"n").expect("encap");
-        let client_psk = derive_psk(&fresh.secret_key, &ct, b"n").expect("derive");
+        let (ct, server_psk) = encapsulate(&fresh.public_key, &nonce).expect("encap");
+        let client_psk = derive_psk(&fresh.secret_key, &ct, &nonce, None).expect("derive");
         assert_eq!(client_psk.as_slice(), server_psk.as_slice());
     }
 
@@ -513,16 +655,17 @@ mod tests {
         let real = Zeroizing::new(unhex(PQCLEAN_DK_HEX));
         let wrong = generate_keypair().expect("kp").secret_key;
         let ct = unhex(PQCLEAN_CT_HEX);
+        let nonce = [0x6eu8; NONCE_LEN];
 
-        let a = derive_psk(&wrong, &ct, b"n").expect("no error on a wrong key");
-        let b = derive_psk(&wrong, &ct, b"n").expect("no error on a wrong key");
+        let a = derive_psk(&wrong, &ct, &nonce, None).expect("no error on a wrong key");
+        let b = derive_psk(&wrong, &ct, &nonce, None).expect("no error on a wrong key");
         assert_eq!(
             a.as_slice(),
             b.as_slice(),
             "implicit rejection must be deterministic"
         );
 
-        let good = derive_psk(&real, &ct, b"n").expect("real key");
+        let good = derive_psk(&real, &ct, &nonce, None).expect("real key");
         assert_ne!(
             a.as_slice(),
             good.as_slice(),
@@ -645,5 +788,256 @@ mod tests {
                 "{key} drifted from the PQClean fixture"
             );
         }
+    }
+
+    // ── MR-2597: key confirmation and the 32-byte nonce ─────────────────
+
+    /// The server KAT fixture's answer: its stored key, ciphertext, nonce and
+    /// shared secret (`birdo-pq-ml-kem-1024.kat.json`).
+    fn kat() -> (Zeroizing<Vec<u8>>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            Zeroizing::new(unhex(NOBLE_DK_HEX)),
+            unhex(NOBLE_CT_HEX),
+            unhex(NOBLE_NONCE_HEX),
+            unhex(NOBLE_SS_HEX),
+        )
+    }
+
+    /// The tag as the SERVER computes it (birdo-web `pqKeyConfirmTag`):
+    /// HKDF-SHA-256(ss, salt `BirdoPQ-v1-PSK`, info `BirdoPQ-v1-KeyConfirm` ||
+    /// nonce, 32). Built from the hkdf crate here, not from the production
+    /// helper, so the production check is graded against an independent
+    /// derivation.
+    fn server_tag(ss: &[u8], nonce: &[u8]) -> [u8; 32] {
+        let mut tag = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"BirdoPQ-v1-PSK".as_slice()), ss)
+            .expand_multi_info(&[b"BirdoPQ-v1-KeyConfirm".as_slice(), nonce], &mut tag)
+            .expect("32 bytes is a valid HKDF-SHA-256 length");
+        tag
+    }
+
+    /// The two tag vectors, pinned. The SAME two hex strings are pinned in
+    /// birdo-web `backend/src/vpn/birdo-pq.service.spec.ts` (#968) and in
+    /// Desktop-Client `src-tauri/src/vpn/birdo_pq.rs` (#476), and the MR-2417
+    /// review recomputed both from an independent RFC 5869 HKDF.
+    #[test]
+    fn key_confirmation_tag_vectors_are_pinned() {
+        // The inputs of the PSK vector in `hash_stack_outputs_are_pinned`.
+        let ss = [0x42u8; 32];
+        let nonce = [0x24u8; 32];
+        let tag = hkdf_confirm_tag(&ss, &nonce).expect("derive");
+        assert_eq!(
+            hex::encode(tag.as_slice()),
+            "9c97fca3dcbd9f817400a8de48aca02deffce698138a6b3d5bed63c10df2f939"
+        );
+        assert_eq!(tag.as_slice(), &server_tag(&ss, &nonce)[..]);
+        // Domain separation: the same ss, salt and nonce give another value
+        // than the PSK (7b7fad70..., pinned above).
+        assert_ne!(tag.as_slice(), hkdf_to_psk(&ss, &nonce).as_slice());
+
+        // The server KAT fixture's shared secret and nonce.
+        let (_, _, nonce, ss) = kat();
+        let tag = hkdf_confirm_tag(&ss, &nonce).expect("derive");
+        assert_eq!(
+            hex::encode(tag.as_slice()),
+            "f7fb270c59761f41242c1bd5ea3d6dd04fa14e9d7b3f287202407962fdc5243d"
+        );
+        assert_eq!(tag.as_slice(), &server_tag(&ss, &nonce)[..]);
+        assert_ne!(tag.as_slice(), &unhex(NOBLE_PSK_HEX)[..]);
+    }
+
+    /// The server's own tag: the PSK is derived, and it is the server's.
+    #[test]
+    fn a_matching_tag_derives_the_servers_psk() {
+        let (dk, ct, nonce, ss) = kat();
+        let tag = unhex("f7fb270c59761f41242c1bd5ea3d6dd04fa14e9d7b3f287202407962fdc5243d");
+        assert_eq!(&tag[..], &server_tag(&ss, &nonce)[..]);
+        let psk = derive_psk(&dk, &ct, &nonce, Some(&tag)).expect("the server's own tag");
+        assert_eq!(psk.as_slice(), &unhex(NOBLE_PSK_HEX)[..]);
+    }
+
+    /// The field symptom MR-2597 is about: the server's tag is for another key
+    /// than the one this client derives, or is no tag at all. The derivation
+    /// stops with `KeyMismatch` and no PSK comes back.
+    #[test]
+    fn a_tag_that_does_not_match_derives_no_psk() {
+        let (dk, ct, nonce, ss) = kat();
+        let right = server_tag(&ss, &nonce);
+        let mut other_ss = ss.clone();
+        other_ss[0] ^= 1;
+        let mut flipped = right;
+        flipped[31] ^= 0x80;
+        let mut other_nonce = nonce.clone();
+        other_nonce[0] ^= 1;
+        let mut long = right.to_vec();
+        long.push(0);
+        let cases = [
+            (
+                "a tag for another shared secret",
+                server_tag(&other_ss, &nonce).to_vec(),
+            ),
+            ("the right tag with its last bit flipped", flipped.to_vec()),
+            (
+                "the right secret's tag for another nonce",
+                server_tag(&ss, &other_nonce).to_vec(),
+            ),
+            ("the PSK in place of the tag", unhex(NOBLE_PSK_HEX)),
+            ("31 bytes, a prefix of the right tag", right[..31].to_vec()),
+            ("33 bytes, the right tag and one more", long),
+            ("64 bytes", vec![7u8; 64]),
+            ("empty", Vec::new()),
+        ];
+        for (what, tag) in cases {
+            assert!(
+                matches!(
+                    derive_psk(&dk, &ct, &nonce, Some(&tag)),
+                    Err(JniErr::KeyMismatch)
+                ),
+                "{what}"
+            );
+        }
+
+        // Implicit rejection, the case the tag exists for: a stranger's key
+        // decapsulates to a secret of its own with no error. With the tag that
+        // is a refusal; without it, a PSK the server does not have.
+        let stranger = generate_keypair().expect("kp").secret_key;
+        assert!(matches!(
+            derive_psk(&stranger, &ct, &nonce, Some(&right)),
+            Err(JniErr::KeyMismatch)
+        ));
+        let silent = derive_psk(&stranger, &ct, &nonce, None).expect("no tag, no check");
+        assert_ne!(silent.as_slice(), &unhex(NOBLE_PSK_HEX)[..]);
+    }
+
+    /// An older server sends no tag: the derivation is exactly what it was
+    /// before MR-2597, so the server and the app can deploy in either order.
+    #[test]
+    fn no_tag_is_the_legacy_path() {
+        let (dk, ct, nonce, _) = kat();
+        let psk = derive_psk(&dk, &ct, &nonce, None).expect("no tag is not an error");
+        assert_eq!(psk.as_slice(), &unhex(NOBLE_PSK_HEX)[..]);
+    }
+
+    /// MR-2417 review L1: exactly the 32 bytes birdo-web mints. Every other
+    /// length is refused before anything is decapsulated, with or without a
+    /// tag (even one computed for that very nonce).
+    #[test]
+    fn the_nonce_is_exactly_the_32_bytes_the_server_mints() {
+        let (dk, ct, nonce, ss) = kat();
+        assert_eq!(nonce.len(), NONCE_LEN, "the server's own nonce");
+        for len in [0usize, 1, 16, 31, 33, 53, 64, 65] {
+            let n = vec![0x24u8; len];
+            let tag = server_tag(&ss, &n);
+            assert!(
+                matches!(derive_psk(&dk, &ct, &n, None), Err(JniErr::BadNonce(l)) if l == len),
+                "{len} bytes, no tag"
+            );
+            assert!(
+                matches!(derive_psk(&dk, &ct, &n, Some(&tag)), Err(JniErr::BadNonce(l)) if l == len),
+                "{len} bytes, with its own tag"
+            );
+        }
+    }
+
+    /// MR-2417 review L1, the attack itself: a rewriter strips the tag and
+    /// sends `"BirdoPQ-v1-KeyConfirm" || N0` (53 bytes) as the nonce. Without
+    /// the 32-byte rule the PSK would be HKDF(ss, label || N0), the very tag
+    /// the honest answer published. With it nothing is derived.
+    #[test]
+    fn a_nonce_rewritten_to_label_and_nonce_derives_nothing() {
+        let (dk, ct, n0, ss) = kat();
+        let published = server_tag(&ss, &n0);
+        let mut rewritten = b"BirdoPQ-v1-KeyConfirm".to_vec();
+        rewritten.extend_from_slice(&n0);
+        assert_eq!(rewritten.len(), 53);
+        let unguarded = decapsulate_to_psk(&dk, &ct, &rewritten, None).expect("derives");
+        assert_eq!(
+            unguarded.as_slice(),
+            &published[..],
+            "the rule-free PSK is the published tag"
+        );
+        assert!(matches!(
+            derive_psk(&dk, &ct, &rewritten, None),
+            Err(JniErr::BadNonce(53))
+        ));
+    }
+
+    /// The production half of this file, line endings normalised.
+    fn production_source() -> String {
+        let source = include_str!("handshake.rs").replace('\r', "");
+        source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half")
+            .to_owned()
+    }
+
+    /// The body of production fn `name`, up to its closing brace.
+    fn body_of(production: &str, name: &str) -> String {
+        let start = production
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} is gone"));
+        let body = &production[start..];
+        body[..body.find("\n}\n").expect("the fn ends")].to_owned()
+    }
+
+    /// The tag comparison is constant-time: `CtOutput`, never `==` on bytes.
+    /// No test can time it, so the shape is pinned at the source, the way
+    /// `secret_copies_are_wiped_by_hand` pins the wipes (Desktop pins its own
+    /// the same way).
+    #[test]
+    fn the_tag_is_compared_in_constant_time() {
+        let production = production_source();
+        let body = body_of(&production, "fn confirm_tag_matches(");
+        let compares: Vec<&str> = body.lines().filter(|l| l.contains("==")).collect();
+        assert_eq!(compares.len(), 1, "{body}");
+        assert_eq!(
+            compares[0].matches("CtOutput::<Sha256>::new(").count(),
+            2,
+            "the one comparison must be CtOutput == CtOutput: {}",
+            compares[0]
+        );
+        for leak in ["iter().eq(", ".as_slice() ==", "as_ref() ==", "!="] {
+            assert!(!body.contains(leak), "{leak} in {body}");
+        }
+        // The tag's HKDF wipes its PRK before any return (MR-2112).
+        let derive = body_of(&production, "fn hkdf_confirm_tag(");
+        assert!(!derive.contains("Hkdf::<Sha256>::new("), "{derive}");
+        let extract = derive
+            .find("let (mut prk, hk) = Hkdf::<Sha256>::extract(")
+            .expect("the PRK is kept to be wiped");
+        let wipe = derive
+            .find("prk.as_mut_slice().zeroize();")
+            .expect("the PRK is wiped");
+        let first_return = derive.find("?;").expect("the expand error is returned");
+        assert!(extract < wipe && wipe < first_return, "{derive}");
+    }
+
+    /// The tag is checked BEFORE the PSK is derived, and a mismatch derives
+    /// none: the only `hkdf_to_psk` call is on the confirmed branch, after
+    /// `confirm_tag_matches`, and the entry point refuses a bad nonce first and
+    /// has no derivation of its own.
+    #[test]
+    fn the_tag_is_checked_before_the_psk_is_derived() {
+        let production = production_source();
+        let body = body_of(&production, "fn decapsulate_to_psk(");
+        let check = body
+            .find("confirm_tag_matches(")
+            .expect("the tag is checked");
+        let gate = body
+            .find("let psk = if confirmed {")
+            .expect("the PSK is derived only when confirmed");
+        let derive = body.find("hkdf_to_psk(").expect("the PSK is derived");
+        assert_eq!(body.matches("hkdf_to_psk(").count(), 1, "{body}");
+        assert!(check < gate && gate < derive, "{body}");
+        assert!(body.contains("Err(JniErr::KeyMismatch)"), "{body}");
+
+        let entry = body_of(&production, "pub fn derive_psk(");
+        assert!(!entry.contains("hkdf_to_psk("), "{entry}");
+        let nonce_rule = entry
+            .find("if server_nonce.len() != NONCE_LEN {")
+            .expect("the nonce rule");
+        let decap = entry.find("decapsulate_to_psk(").expect("the derivation");
+        assert!(nonce_rule < decap, "{entry}");
     }
 }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.coroutines.test.*
 import org.junit.After
 import org.junit.Assert.*
@@ -4020,6 +4021,23 @@ class VpnManagerTest {
         // downgrade as "not granted" and refused (second review of #463, N8).
         verify { BirdoVpnService.setConfig(match { it.stealthUnavailableReason == "entitlement" }) }
         assertEquals(SessionCopy.STEALTH_NOT_IN_PLAN, vpnManager.stealthNotice.value)
+    }
+
+    /**
+     * MR-2597: the Multi-Hop reply is the entry connect's, tag included.
+     * Dropped in toConnectResponse(), the service would take the no-tag path
+     * and skip the key confirmation on every Multi-Hop dial.
+     */
+    @Test
+    fun `a Multi-Hop dial carries the server's key-confirmation tag to the service`() = runTest {
+        val tag = JsonPrimitive("nJf8o9y9n4F0AKjeSKygLe/85pgTims9W+1jwQ3y+Tk=")
+        coEvery { repository.connectMultiHop(any(), any(), any(), any(), any(), any()) } returns
+            ApiResult.Success(makeMultiHopResponse().copy(pqKeyConfirmTag = tag))
+
+        val result = vpnManager.connectMultiHop("de-1", "nl-1")
+
+        assertTrue(result is ApiResult.Success)
+        verify { BirdoVpnService.setConfig(match { it.pqKeyConfirmTag == tag }) }
     }
 
     // ── NEW-5: a downgraded user's way out ───────────────────────────────

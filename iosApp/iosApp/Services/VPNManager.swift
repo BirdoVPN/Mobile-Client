@@ -506,6 +506,7 @@ final class VPNManager: @unchecked Sendable {
                 quantumEnabled: config.quantumEnabled ?? false,
                 rosenpassPublicKeyBase64: config.rosenpassPublicKey,
                 rosenpassEndpointBase64: config.rosenpassEndpoint,
+                pqKeyConfirmTag: config.pqKeyConfirmTag,
                 publicKey: config.pqUploadedKey
             )
         } catch {
@@ -522,6 +523,11 @@ final class VPNManager: @unchecked Sendable {
             // every cause (no or malformed ciphertext, a bad nonce, no keypair,
             // rc != BIRDO_PQ_OK) into the nil a classical session returns, so
             // the user, support and any report saw one undifferentiated failure.
+            // MR-2597: a key-confirmation tag that does not match is one of
+            // them (`.keyMismatch`): thrown here, before the classical
+            // `presharedKey` below is ever read. Shown, not auto-retried
+            // (MR-1948), and no relay retry: it is not a tunnel that never
+            // answered.
             BirdoPQManager.shared.recordDisabled()
             throw VPNManagerError.quantumHandshakeFailed(error as? PQFailure ?? .deriveFailed)
         }

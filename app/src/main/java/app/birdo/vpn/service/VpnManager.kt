@@ -1507,6 +1507,7 @@ class VpnManager @Inject constructor(
         quantumEnabled = quantumEnabled,
         rosenpassPublicKey = rosenpassPublicKey,
         rosenpassEndpoint = rosenpassEndpoint,
+        // FAIL-BEFORE scaffold (MR-2597): the tag is dropped here.
     )
 
     /**

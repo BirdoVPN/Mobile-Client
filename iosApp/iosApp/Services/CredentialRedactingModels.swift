@@ -218,6 +218,8 @@ extension VPNConnectionConfig: CredentialRedacting {
             ("quantumEnabled", Redaction.plain(quantumEnabled)),
             ("rosenpassPublicKey", Redaction.optional(rosenpassPublicKey)),
             ("rosenpassEndpoint", Redaction.plain(rosenpassEndpoint)),
+            // MR-2597: public by design, still never printed.
+            ("pqKeyConfirmTag", pqKeyConfirmTag.description),
             ("clientUpdate", Redaction.plain(clientUpdate)),
             ("multiHop", Redaction.plain(multiHop)),
         ]

@@ -2053,11 +2053,12 @@ class BirdoVpnService : VpnService() {
                 Log.i(TAG, "Quantum protection enabled — deriving the BirdoPQ PSK")
                 mainHandler.post { updateNotification("Quantum key exchange…") }
 
-                quantumPsk = runBlocking(Dispatchers.IO) {
+                val exchange = runBlocking(Dispatchers.IO) {
                     BirdoPqManager.performKeyExchange(applicationContext, config, sessionPqKey)
                 }
                 if (supersededAt(gen, "quantum key exchange")) return
 
+                quantumPsk = exchange.pskB64
                 if (quantumPsk != null) {
                     _quantumActiveFlow.value = true
                     Log.i(TAG, "PQ-PSK derived — quantum protection active")
@@ -2065,6 +2066,7 @@ class BirdoVpnService : VpnService() {
                     _quantumActiveFlow.value = false
                     // BirdoPqManager reports the specific cause; this is the
                     // refusal count.
+                    // FAIL-BEFORE scaffold (MR-2597): one code for every refusal.
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
                         "connect_refused_pq_exchange_failed",
@@ -2956,9 +2958,10 @@ class BirdoVpnService : VpnService() {
         var psk: String? = null
         if (config.quantumEnabled) {
             if (config.rosenpassPublicKey == null || config.rosenpassEndpoint == null) return null
-            // BirdoPqManager reports the specific cause.
+            // BirdoPqManager reports the specific cause. A key mismatch
+            // (MR-2597) keeps the live session like any other refusal here.
             psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk) }
-                ?: return null
+                .pskB64 ?: return null
         }
         if (!app.birdo.vpn.utils.NativeLibraryVerifier.verifyLibrary(this, "wg-go") || !WgNative.init()) return null
         val effective = if (psk != null) config.copy(presharedKey = psk) else config

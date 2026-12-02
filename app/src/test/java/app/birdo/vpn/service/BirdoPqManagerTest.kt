@@ -2,13 +2,18 @@ package app.birdo.vpn.service
 
 import android.content.Context
 import app.birdo.vpn.data.model.ConnectResponse
+import app.birdo.vpn.utils.FaultReporter
+import io.mockk.Runs
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -96,8 +101,19 @@ class BirdoPqManagerTest {
         every { RosenpassNative.verifyIntegrity(any()) } returns true
         every { RosenpassNative.isLoaded } returns true
         every { RosenpassNative.generateKeypair() } answers { fakeKeypair() }
-        every { RosenpassNative.deriveSharedPsk(any(), any(), any()) } answers {
-            clientPsk(firstArg(), secondArg(), thirdArg())
+        // MR-2597: the fake checks the key-confirmation tag as the native
+        // side does, before any PSK exists: only the uploaded pair's own
+        // derivation reproduces the tag the server computed for its key.
+        every { RosenpassNative.deriveSharedPsk(any(), any(), any(), any()) } answers {
+            val sk = firstArg<ByteArray>()
+            val ct = secondArg<ByteArray>()
+            val n = thirdArg<ByteArray>()
+            val tag = arg<ByteArray?>(3)
+            if (tag != null && !tag.contentEquals(clientTag(sk, ct, n))) {
+                RosenpassNative.Derivation.KeyMismatch
+            } else {
+                RosenpassNative.Derivation.Derived(clientPsk(sk, ct, n))
+            }
         }
 
         // android.util.Base64 is a stub on the JVM (returns null).
@@ -179,7 +195,7 @@ class BirdoPqManagerTest {
         installFakeKem()
 
         val pk = upload()
-        val psk = BirdoPqManager.performKeyExchange(context, response(), pk)
+        val psk = BirdoPqManager.performKeyExchange(context, response(), pk).pskB64
 
         assertNotNull("a bilateral PSK must be derived", psk)
         assertArrayEquals(
@@ -197,9 +213,9 @@ class BirdoPqManagerTest {
         installFakeKem()
 
         val first = upload()
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), first))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), first).pskB64)
         val second = upload()
-        val psk = BirdoPqManager.performKeyExchange(context, response(), second)
+        val psk = BirdoPqManager.performKeyExchange(context, response(), second).pskB64
 
         assertNotEquals("a new connect must not reuse the last connect's key", first, second)
         assertEquals("one generation per connect", 2, keygens)
@@ -212,9 +228,9 @@ class BirdoPqManagerTest {
         installFakeKem()
 
         val pk = upload()
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk).pskB64)
 
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), pk))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), pk).pskB64)
         assertEquals(BirdoPqManager.Mode.DISABLED, BirdoPqManager.modeFlow.value)
         assertEquals("no key was minted behind the caller's back", 1, keygens)
     }
@@ -224,7 +240,7 @@ class BirdoPqManagerTest {
         installFakeKem()
         upload()
 
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), null))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), null).pskB64)
         assertEquals(1, keygens)
     }
 
@@ -237,7 +253,7 @@ class BirdoPqManagerTest {
         val secret = generated.first().secretKey
         assertFalse(secret.all { it == 0.toByte() })
 
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk).pskB64)
         assertTrue("the uploaded pair's secret key is still in memory", secret.all { it == 0.toByte() })
     }
 
@@ -250,7 +266,7 @@ class BirdoPqManagerTest {
         val secret = generated.first().secretKey
 
         val bad = response().copy(rosenpassPublicKey = b64(ByteArray(16)))
-        assertNull(BirdoPqManager.performKeyExchange(context, bad, pk))
+        assertNull(BirdoPqManager.performKeyExchange(context, bad, pk).pskB64)
         assertTrue(secret.all { it == 0.toByte() })
     }
 
@@ -272,7 +288,7 @@ class BirdoPqManagerTest {
         BirdoPqManager.stop(old) // the stale teardown, naming ITS key
 
         assertFalse("the newer pair was wiped by a stale stop()", newerSecret.all { it == 0.toByte() })
-        val psk = BirdoPqManager.performKeyExchange(context, response(), newer)
+        val psk = BirdoPqManager.performKeyExchange(context, response(), newer).pskB64
         assertNotNull(psk)
         assertArrayEquals(serverPsk(unb64(newer), ciphertext, nonce), unb64(psk))
     }
@@ -285,7 +301,7 @@ class BirdoPqManagerTest {
         val a = upload()
         BirdoPqManager.stop("A_old-not-a-pending-key")
 
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), a))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), a).pskB64)
     }
 
     @Test
@@ -298,7 +314,7 @@ class BirdoPqManagerTest {
         BirdoPqManager.stop(a)
 
         assertTrue(secret.all { it == 0.toByte() })
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), a))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), a).pskB64)
     }
 
     /**
@@ -317,7 +333,7 @@ class BirdoPqManagerTest {
         BirdoPqManager.stop(a) // the current generation's own teardown, no clock advance
 
         assertTrue("the connecting generation's secret survived its disconnect", secret.all { it == 0.toByte() })
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), a))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), a).pskB64)
         assertEquals(BirdoPqManager.Mode.DISABLED, BirdoPqManager.modeFlow.value)
     }
 
@@ -335,7 +351,7 @@ class BirdoPqManagerTest {
         BirdoPqManager.discardPending(null)
 
         assertFalse(secret.all { it == 0.toByte() })
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), a))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), a).pskB64)
     }
 
     /** A decapsulation under one generation's key cannot consume another's pair. */
@@ -345,8 +361,8 @@ class BirdoPqManagerTest {
 
         val a = upload()
         val b = upload()
-        val pskB = BirdoPqManager.performKeyExchange(context, response(), b)
-        val pskA = BirdoPqManager.performKeyExchange(context, response(), a)
+        val pskB = BirdoPqManager.performKeyExchange(context, response(), b).pskB64
+        val pskA = BirdoPqManager.performKeyExchange(context, response(), a).pskB64
 
         assertArrayEquals(serverPsk(unb64(b), ciphertext, nonce), unb64(pskB))
         assertArrayEquals(serverPsk(unb64(a), ciphertext, nonce), unb64(pskA))
@@ -360,8 +376,8 @@ class BirdoPqManagerTest {
         val b = upload()
         BirdoPqManager.discardPending(a)
 
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), a))
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), b))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), a).pskB64)
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), b).pskB64)
     }
 
     // ── The backstops: bounded in count and age ──────────────────────────
@@ -372,8 +388,8 @@ class BirdoPqManagerTest {
 
         val keys = (1..5).map { upload() }
         assertTrue("the oldest pair's secret is still in memory", generated.first().secretKey.all { it == 0.toByte() })
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), keys.first()))
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), keys.last()))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), keys.first()).pskB64)
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), keys.last()).pskB64)
     }
 
     /** The monotonic clock, not the wall clock: an abandoned pair does not wait for ever. */
@@ -387,7 +403,7 @@ class BirdoPqManagerTest {
         BirdoPqManager.stop("some-other-generation") // any entry point prunes
 
         assertTrue(secret.all { it == 0.toByte() })
-        assertNull(BirdoPqManager.performKeyExchange(context, response(), abandoned))
+        assertNull(BirdoPqManager.performKeyExchange(context, response(), abandoned).pskB64)
     }
 
     @Test
@@ -398,7 +414,7 @@ class BirdoPqManagerTest {
         clock += 30_000L
         BirdoPqManager.stop("some-other-generation")
 
-        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk))
+        assertNotNull(BirdoPqManager.performKeyExchange(context, response(), pk).pskB64)
     }
 
     @Test
@@ -453,8 +469,190 @@ class BirdoPqManagerTest {
         assertEquals("the Keystore keys are deleted again too", before + BirdoPqLegacyPurge.KEYSTORE_ALIASES.size, purges)
     }
 
+
+    // ── MR-2597: key confirmation and the 32-byte nonce ──────────────────
+
+    /**
+     * The tag the server sends for the key it encapsulated to. In the fake KEM,
+     * as in ML-KEM, only the pair whose ek the server used derives the same one.
+     */
+    private fun serverTag(pk: ByteArray, ct: ByteArray, nonce: ByteArray) = sha256(TAG_DOMAIN, pk, ct, nonce)
+
+    private fun clientTag(sk: ByteArray, ct: ByteArray, nonce: ByteArray) =
+        sha256(TAG_DOMAIN, sk.copyOfRange(EK_OFFSET, EK_OFFSET + RosenpassNative.PUBLIC_KEY_BYTES), ct, nonce)
+
+    private fun tagged(tag: String?) = response().copy(pqKeyConfirmTag = tag?.let { JsonPrimitive(it) })
+
+    private fun recordReports() {
+        mockkObject(FaultReporter)
+        every { FaultReporter.report(any(), any(), any(), any()) } just Runs
+    }
+
+    @Test
+    fun `a key-confirmation tag that matches connects with the bilateral PSK`() = runTest {
+        installFakeKem()
+        val pk = upload()
+        val tag = serverTag(unb64(pk), ciphertext, nonce)
+
+        val exchange = BirdoPqManager.performKeyExchange(context, tagged(b64(tag)), pk)
+
+        assertTrue(exchange is PqExchange.Derived)
+        assertArrayEquals(serverPsk(unb64(pk), ciphertext, nonce), unb64(exchange.pskB64))
+        assertEquals(BirdoPqManager.Mode.BILATERAL, BirdoPqManager.modeFlow.value)
+        verify(exactly = 1) { RosenpassNative.deriveSharedPsk(any(), any(), any(), match { it.contentEquals(tag) }) }
+    }
+
+    /**
+     * THE row: the server's tag is for another key than the one this client
+     * holds. A hard refusal with no PSK, even with a classical PSK on offer in
+     * the same reply, and the specific code is reported.
+     */
+    @Test
+    fun `a tag that does not match is a hard KeyMismatch, with no PSK and no classical fallback`() = runTest {
+        installFakeKem()
+        recordReports()
+        val pk = upload()
+        val someoneElse = fakeKeypair().publicKey
+        val classical = response().copy(
+            presharedKey = "c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=",
+            pqKeyConfirmTag = JsonPrimitive(b64(serverTag(someoneElse, ciphertext, nonce))),
+        )
+        val secret = generated.last { b64(it.publicKey) == pk }.secretKey
+
+        val exchange = BirdoPqManager.performKeyExchange(context, classical, pk)
+
+        assertEquals(PqExchange.KeyMismatch, exchange)
+        assertNull("no PSK, and never the server's classical one", exchange.pskB64)
+        assertEquals(BirdoPqManager.Mode.DISABLED, BirdoPqManager.modeFlow.value)
+        assertTrue("the secret key must be zeroed on a mismatch too", secret.all { it == 0.toByte() })
+        verify(exactly = 1) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_mismatch", any(), any())
+        }
+        verify(exactly = 0) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_abort_no_bilateral_psk", any(), any())
+        }
+        // The service's verdict for it: terminal, so nothing re-dials it.
+        assertTrue(FailureKind.QUANTUM_FAILED.terminal)
+    }
+
+    /** An older server sends no tag: the derivation is what it was, with no check. */
+    @Test
+    fun `no tag is the legacy path, derived without the check`() = runTest {
+        installFakeKem()
+        val pk = upload()
+
+        val exchange = BirdoPqManager.performKeyExchange(context, response(), pk)
+
+        assertTrue(exchange is PqExchange.Derived)
+        assertArrayEquals(serverPsk(unb64(pk), ciphertext, nonce), unb64(exchange.pskB64))
+        verify(exactly = 1) { RosenpassNative.deriveSharedPsk(any(), any(), any(), isNull()) }
+    }
+
+    /**
+     * Review L2 of Desktop #476: JSON `null` is no tag; a value that is not a
+     * string is a mismatch, and neither fails the decode of the whole reply
+     * (with a typed String field it would, as a server_error).
+     */
+    @Test
+    fun `a null tag is no tag, and a tag that is not a string is a mismatch, not a failed decode`() = runTest {
+        installFakeKem()
+        fun reply(tag: String) = app.birdo.vpn.di.NetworkModule.json.decodeFromString(
+            kotlinx.serialization.serializer<ConnectResponse>(),
+            """{"success":true,"quantumEnabled":true,"rosenpassPublicKey":"${b64(ciphertext)}",""" +
+                """"rosenpassEndpoint":"${b64(nonce)}","pqKeyConfirmTag":$tag}""",
+        )
+
+        val pk = upload()
+        assertTrue("null is no tag", BirdoPqManager.performKeyExchange(context, reply("null"), pk) is PqExchange.Derived)
+
+        for (value in listOf("42", "true", "{}", "[]", "{\"tag\":\"x\"}")) {
+            val decoded = reply(value)
+            assertTrue(BirdoPqWire.confirmTag(decoded.pqKeyConfirmTag) is BirdoPqWire.ConfirmTag.NotATag)
+            assertEquals(value, PqExchange.KeyMismatch, BirdoPqManager.performKeyExchange(context, decoded, upload()))
+        }
+        // A field that is not a tag is refused before anything is decapsulated.
+        verify(exactly = 1) { RosenpassNative.deriveSharedPsk(any(), any(), any(), any()) }
+    }
+
+    /**
+     * The tag is read as Desktop reads it: canonical, padded standard Base64
+     * of exactly 32 bytes (44 characters). Anything else present is a
+     * mismatch, never the no-tag path.
+     */
+    @Test
+    fun `the tag decoder takes exactly what Desktop takes`() = runTest {
+        val bytes = ByteArray(32) { (it * 7 + 3).toByte() }
+        val canonical = b64(bytes)
+        assertEquals(44, canonical.length)
+        val present = BirdoPqWire.confirmTag(JsonPrimitive(canonical))
+        assertTrue(present is BirdoPqWire.ConfirmTag.Present)
+        assertArrayEquals(bytes, (present as BirdoPqWire.ConfirmTag.Present).bytes)
+        assertEquals(BirdoPqWire.ConfirmTag.Absent, BirdoPqWire.confirmTag(null))
+        assertEquals(BirdoPqWire.ConfirmTag.Absent, BirdoPqWire.confirmTag(JsonNull))
+
+        // The last character before `=` with a spare bit set: decodes to the
+        // same 32 bytes in java.util.Base64, refused by Desktop's STANDARD engine.
+        val spare = canonical.substring(0, 42) + ALPHABET[(ALPHABET.indexOf(canonical[42]) or 1)] + "="
+        val refused = mapOf(
+            "unpadded (43 characters)" to canonical.trimEnd('='),
+            "non-zero padding bits" to spare,
+            "URL-safe alphabet" to b64(ByteArray(32) { 0xfb.toByte() }).replace('+', '-').replace('/', '_'),
+            "a trailing newline" to canonical + "\n",
+            "a space inside" to canonical.substring(0, 20) + " " + canonical.substring(21),
+            "31 bytes" to b64(ByteArray(31) { 7 }),
+            "33 bytes" to b64(ByteArray(33) { 7 }),
+            "64 bytes" to b64(ByteArray(64) { 7 }),
+            "hex of 32 bytes" to bytes.joinToString("") { "%02x".format(it) },
+            "empty" to "",
+        )
+        for ((what, text) in refused) {
+            assertTrue(what, BirdoPqWire.confirmTag(JsonPrimitive(text)) is BirdoPqWire.ConfirmTag.NotATag)
+            assertNull(what, BirdoPqWire.decode32(text))
+        }
+        assertNotEquals("the spare-bit text must really differ", canonical, spare)
+
+        // And through the manager: refused before the native derivation.
+        installFakeKem()
+        assertEquals(PqExchange.KeyMismatch, BirdoPqManager.performKeyExchange(context, tagged(spare), upload()))
+        assertEquals(PqExchange.KeyMismatch, BirdoPqManager.performKeyExchange(context, tagged(""), upload()))
+        verify(exactly = 0) { RosenpassNative.deriveSharedPsk(any(), any(), any(), any()) }
+    }
+
+    /**
+     * MR-2417 review L1: exactly the 32 bytes the server mints. A rewriter
+     * that strips the tag and sends "BirdoPQ-v1-KeyConfirm" || N0 (53 bytes)
+     * would otherwise make the PSK the tag it read off the honest reply.
+     */
+    @Test
+    fun `the nonce is exactly the 32 bytes the server mints`() = runTest {
+        installFakeKem()
+        val labelAndNonce = "BirdoPQ-v1-KeyConfirm".toByteArray() + nonce
+        assertEquals(53, labelAndNonce.size)
+        val wrong = mapOf(
+            "31 bytes" to b64(ByteArray(31) { 0x2a }),
+            "33 bytes" to b64(ByteArray(33) { 0x2a }),
+            "label || nonce (53 bytes)" to b64(labelAndNonce),
+            "64 bytes" to b64(ByteArray(64) { 0x2a }),
+            "1 byte" to b64(ByteArray(1) { 0x2a }),
+            "32 bytes, unpadded" to b64(nonce).trimEnd('='),
+            "32 bytes, URL-safe" to b64(ByteArray(32) { 0xfb.toByte() }).replace('+', '-').replace('/', '_'),
+        )
+        for ((what, text) in wrong) {
+            val exchange = BirdoPqManager.performKeyExchange(context, response().copy(rosenpassEndpoint = text), upload())
+            assertEquals(what, PqExchange.Failed, exchange)
+        }
+        verify(exactly = 0) { RosenpassNative.deriveSharedPsk(any(), any(), any(), any()) }
+        assertEquals(32, BirdoPqWire.NONCE_BYTES)
+        assertTrue(BirdoPqManager.performKeyExchange(context, response(), upload()) is PqExchange.Derived)
+    }
+
     private companion object {
         /** FIPS 203 ML-KEM-1024: dk = dk_pke (1536) || ek (1568) || H(ek) (32) || z (32). */
         const val EK_OFFSET = 1536
+
+        /** Keeps the fake's tag apart from its PSK, as the HKDF label does. */
+        val TAG_DOMAIN = "BirdoPQ-v1-KeyConfirm".toByteArray()
+
+        const val ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     }
 }

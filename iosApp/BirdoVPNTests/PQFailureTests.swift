@@ -21,10 +21,12 @@ final class PQFailureTests: XCTestCase {
     private func plan(quantumEnabled: Bool = true,
                       ciphertext: String?,
                       nonce: Data?,
-                      hasKeypair: Bool = true) throws -> PQDecapsulationPlan {
+                      hasKeypair: Bool = true,
+                      confirmTag: PQKeyConfirmTagField = .absent) throws -> PQDecapsulationPlan {
         try PQDecapsulationPlan.make(quantumEnabled: quantumEnabled,
                                      ciphertextBase64: ciphertext,
                                      nonce: nonce,
+                                     confirmTag: confirmTag,
                                      ciphertextLength: ctLen,
                                      hasKeypair: hasKeypair)
     }
@@ -42,8 +44,9 @@ final class PQFailureTests: XCTestCase {
     func testAWellFormedPostQuantumAnswerIsDerived() throws {
         let ct = bytes(ctLen)
         let nonce = bytes(32)
+        // No tag (an older server): derived without the check, as before.
         XCTAssertEqual(try plan(ciphertext: ct.base64EncodedString(), nonce: nonce),
-                       .derive(ciphertext: ct, nonce: nonce))
+                       .derive(ciphertext: ct, nonce: nonce, confirmTag: nil))
     }
 
     /// The one nil `tryDecapsulate` may still return: the server did not make
@@ -79,12 +82,15 @@ final class PQFailureTests: XCTestCase {
         }
     }
 
-    /// The nonce reaching the plan is `BirdoPQNonce.decode`'s answer, so an
-    /// out-of-bounds nonce (MR-745) is `nonceInvalid`, not a derivation.
+    /// The nonce reaching the plan is `BirdoPQNonce.decode`'s answer, so a
+    /// nonce that is not 32 bytes (MR-745, MR-2597) is `nonceInvalid`, not a
+    /// derivation.
     func testAnOutOfBoundsNonceIsInvalid() {
-        let tooLong = BirdoPQNonce.decode(bytes(65).base64EncodedString())
-        assertFails(.nonceInvalid) {
-            try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: tooLong)
+        for count in [31, 33, 65] {
+            let wrong = BirdoPQNonce.decode(bytes(count).base64EncodedString())
+            assertFails(.nonceInvalid) {
+                try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: wrong)
+            }
         }
     }
 
@@ -110,6 +116,7 @@ final class PQFailureTests: XCTestCase {
             "pq_nonce_invalid",
             "pq_keypair_unavailable",
             "pq_derive_failed",
+            "pq_key_mismatch",
         ])
     }
 
@@ -117,6 +124,119 @@ final class PQFailureTests: XCTestCase {
     func testEveryFailureIsCountedUnderItsOwnCode() {
         for failure in PQFailure.allCases {
             XCTAssertEqual(DialFailure(failure).rawValue, failure.code)
+        }
+    }
+
+    // MARK: - MR-2597: key confirmation
+
+    /// The tag the server sends: canonical Base64 of 32 bytes.
+    private let tagBytes = Data((0..<32).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ 3) })
+
+    /// A post-quantum answer as the API delivers it, through the real decoder.
+    private func config(tagJSON: String?, presharedKey: String? = nil) throws -> VPNConnectionConfig {
+        var json = #"{"endpoint": "203.0.113.7:51820", "serverPublicKey": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", "#
+            + #""assignedIp": "10.100.0.2", "quantumEnabled": true, "#
+            + #""rosenpassPublicKey": "\#(bytes(ctLen).base64EncodedString())", "#
+            + #""rosenpassEndpoint": "\#(bytes(32).base64EncodedString())""#
+        if let presharedKey { json += #", "presharedKey": "\#(presharedKey)""# }
+        if let tagJSON { json += #", "pqKeyConfirmTag": \#(tagJSON)"# }
+        json += "}"
+        return try JSONDecoder().decode(VPNConnectionConfig.self, from: Data(json.utf8))
+    }
+
+    /// The server's own tag reaches the native derivation, which compares it
+    /// before the PSK exists.
+    func testAWellFormedTagIsHandedToTheDerivation() throws {
+        let ct = bytes(ctLen)
+        let nonce = bytes(32)
+        XCTAssertEqual(try plan(ciphertext: ct.base64EncodedString(), nonce: nonce,
+                                confirmTag: .text(tagBytes.base64EncodedString())),
+                       .derive(ciphertext: ct, nonce: nonce, confirmTag: tagBytes))
+    }
+
+    /// Review L2 of Desktop #476: absent or JSON `null` is no tag (an older
+    /// server, derived without the check, as before); any value that is not a
+    /// string is a mismatch. Neither fails the decode of the whole config.
+    func testANullTagIsNoTagAndANonStringIsAMismatchNotAFailedDecode() throws {
+        XCTAssertEqual(try config(tagJSON: nil).pqKeyConfirmTag, .absent)
+        XCTAssertEqual(try config(tagJSON: "null").pqKeyConfirmTag, .absent)
+        let tag = tagBytes.base64EncodedString()
+        XCTAssertEqual(try config(tagJSON: "\"\(tag)\"").pqKeyConfirmTag, .text(tag))
+        for value in ["42", "true", "{}", "[]", #"{"tag": "x"}"#] {
+            let decoded = try config(tagJSON: value)
+            XCTAssertEqual(decoded.pqKeyConfirmTag, .notAString, value)
+            XCTAssertEqual(BirdoPQKeyConfirmTag.decode(decoded.pqKeyConfirmTag), .notATag, value)
+        }
+    }
+
+    /// THE row: a tag that is not one is a HARD refusal, `.keyMismatch`, never
+    /// the classical PSK sitting in the same answer and never the no-tag path.
+    /// (A well-formed tag for another key is refused by the native compare:
+    /// birdo-pq-ios `a_tag_that_does_not_match_derives_no_psk`.)
+    func testATagThatCannotBeATagIsAMismatchEvenWithAClassicalPSKOnOffer() throws {
+        let answer = try config(tagJSON: "42", presharedKey: "wg-preshared-key-789")
+        XCTAssertEqual(answer.presharedKey, "wg-preshared-key-789")
+        assertFails(.keyMismatch) {
+            try PQDecapsulationPlan.make(quantumEnabled: answer.quantumEnabled ?? false,
+                                         ciphertextBase64: answer.rosenpassPublicKey,
+                                         nonce: BirdoPQNonce.decode(answer.rosenpassEndpoint),
+                                         confirmTag: answer.pqKeyConfirmTag,
+                                         ciphertextLength: ctLen,
+                                         hasKeypair: true)
+        }
+    }
+
+    /// The tag is read as Desktop reads it: canonical, padded standard Base64
+    /// of exactly 32 bytes (44 characters). Anything else is a mismatch.
+    func testTheTagDecoderTakesExactlyWhatDesktopTakes() {
+        let canonical = tagBytes.base64EncodedString()
+        XCTAssertEqual(canonical.count, 44)
+        XCTAssertEqual(BirdoPQKeyConfirmTag.decode(.text(canonical)), .tag(tagBytes))
+        XCTAssertEqual(BirdoPQKeyConfirmTag.decode(.absent), .absent)
+        XCTAssertEqual(BirdoPQKeyConfirmTag.decode(.notAString), .notATag)
+
+        let urlSafe = Data(repeating: 0xfb, count: 32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+        let refused: [(String, String)] = [
+            ("unpadded (43 characters)", String(canonical.dropLast())),
+            ("non-zero padding bits", PQBase64Fixtures.spareBitsSet(canonical)),
+            ("URL-safe alphabet", urlSafe),
+            ("a trailing newline", canonical + "\n"),
+            ("31 bytes", bytes(31).base64EncodedString()),
+            ("33 bytes", bytes(33).base64EncodedString()),
+            ("64 bytes", bytes(64).base64EncodedString()),
+            ("hex", tagBytes.map { String(format: "%02x", $0) }.joined()),
+            ("empty", ""),
+        ]
+        for (what, text) in refused {
+            XCTAssertEqual(BirdoPQKeyConfirmTag.decode(.text(text)), .notATag, what)
+            assertFails(.keyMismatch) {
+                try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: bytes(32),
+                         confirmTag: .text(text))
+            }
+        }
+        XCTAssertNotEqual(PQBase64Fixtures.spareBitsSet(canonical), canonical)
+    }
+
+    /// The tag is checked last, as Desktop reads it after the nonce: an answer
+    /// with no pair from this connect reports that first.
+    func testTheTagIsTheLastCheck() {
+        assertFails(.keypairUnavailable) {
+            try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: bytes(32),
+                     hasKeypair: false, confirmTag: .notAString)
+        }
+        assertFails(.nonceInvalid) {
+            try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: nil, confirmTag: .notAString)
+        }
+    }
+
+    /// The tag never prints, as the rest of the config's key material.
+    func testTheTagFieldNeverPrintsItsText() {
+        let field = PQKeyConfirmTagField.text("pq-confirm-tag-000")
+        var dumped = ""
+        dump(field, to: &dumped)
+        for printed in [String(describing: field), "\(field)", String(reflecting: field), dumped] {
+            XCTAssertFalse(printed.contains("pq-confirm-tag-000"))
         }
     }
 }
