@@ -4277,6 +4277,149 @@ class VpnManagerTest {
         quiesce()
     }
 
+    // Review of #674 (2026-12-02), missing tests 2, 3 and 4.
+
+    /**
+     * Missing test 2: the body and the session use ONE read of the gate. A
+     * fetch that lands while /connect is in flight must not split them, or the
+     * session would claim a gate its body was never sent under.
+     */
+    @Test
+    fun `MR-2373 the body and the session use one read of the gate`() = runTest {
+        every { prefs.dnsFilteringEnabled } returns true
+        every { prefs.customDnsEnabled } returns false
+        var gate = false
+        every { prefs.dnsFilteringGateOn } answers { gate }
+        val sent = slot<Boolean>()
+        coEvery {
+            repository.connectVpn(
+                serverNodeId = any(), deviceName = any(), stealthMode = any(), fallbackReason = any(),
+                quantumProtection = any(), pqClientPublicKey = any(), integrityToken = any(),
+                dnsFiltering = capture(sent), rebuildOf = any(),
+            )
+        } answers {
+            // The server's config fetch turns the gate on while the request is out.
+            gate = true
+            ApiResult.Success(makeConnectResponse())
+        }
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Success)
+
+        assertFalse("the body went out under the gate read before the request", sent.captured)
+        assertEquals("and the session records that same read", sent.captured, vpnManager.sessionShieldGate.value)
+        quiesce()
+    }
+
+    @Test
+    fun `MR-2373 a Multi-Hop dial's body and session use one read of the gate`() = runTest {
+        every { prefs.dnsFilteringEnabled } returns true
+        every { prefs.customDnsEnabled } returns false
+        every { prefs.lastKnownPlan } returns "SOVEREIGN"
+        var gate = true
+        every { prefs.dnsFilteringGateOn } answers { gate }
+        val sent = slot<Boolean>()
+        coEvery {
+            repository.connectMultiHop(
+                entryNodeId = any(), exitNodeId = any(), deviceName = any(), stealthMode = any(),
+                fallbackReason = any(), quantumProtection = any(), pqClientPublicKey = any(),
+                integrityToken = any(), dnsFiltering = capture(sent), rebuildOf = any(),
+            )
+        } answers {
+            // Turned OFF while the request is out.
+            gate = false
+            ApiResult.Success(makeMultiHopResponse())
+        }
+
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Success)
+
+        assertTrue(sent.captured)
+        assertEquals(sent.captured, vpnManager.sessionShieldGate.value)
+        quiesce()
+    }
+
+    /** Missing test 3: the Multi-Hop live rebuild's COMMIT_NEW, which only a source count pinned. */
+    @Test
+    fun `MR-2373 a Multi-Hop live rebuild commits the gate its own request read`() = runTest {
+        mockkStatic(android.widget.Toast::class)
+        every { android.widget.Toast.makeText(any(), any<CharSequence>(), any()) } returns mockk(relaxed = true)
+        every { prefs.lastKnownPlan } returns "SOVEREIGN"
+        every { prefs.dnsFilteringGateOn } returns false
+        coEvery {
+            repository.connectMultiHop(
+                entryNodeId = any(), exitNodeId = any(), deviceName = any(), stealthMode = any(),
+                fallbackReason = any(), quantumProtection = any(), pqClientPublicKey = any(),
+                integrityToken = any(), dnsFiltering = any(), rebuildOf = null,
+            )
+        } returns ApiResult.Success(makeMultiHopResponse())
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Success)
+        serviceEmits(VpnState.Connected)
+        runCurrent()
+        assertEquals(false, vpnManager.sessionShieldGate.value)
+
+        // The gate came on; a settings change rebuilds the pair in place, under it.
+        every { prefs.dnsFilteringGateOn } returns true
+        coEvery {
+            repository.connectMultiHop(
+                entryNodeId = "de-1", exitNodeId = "nl-1", deviceName = any(), stealthMode = any(),
+                fallbackReason = any(), quantumProtection = any(), pqClientPublicKey = any(),
+                integrityToken = any(), dnsFiltering = any(), rebuildOf = "mh-key",
+            )
+        } returns ApiResult.Success(makeMultiHopResponse().copy(keyId = "mh-key-2", deferredKeyId = "mh-key"))
+        vpnManager.requestSettingsReapply()
+        advanceTimeBy(2_000)
+        runCurrent()
+        assertTrue("rebuilt in place", BirdoVpnService.ACTION_LIVE_REBUILD in dispatchedActions)
+        assertEquals("not before the new pair is committed", false, vpnManager.sessionShieldGate.value)
+
+        BirdoVpnService.completeLiveRebuild(1L, LiveRebuildPolicy.Event.NEW_PEER_HANDSHAKED)
+        runCurrent()
+
+        assertEquals(true, vpnManager.sessionShieldGate.value)
+        quiesce()
+    }
+
+    /** Missing test 4: an ending that keeps the old session keeps its gate (no write). */
+    @Test
+    fun `MR-2373 a live rebuild that keeps the old session keeps the old session's gate`() = runTest {
+        every { prefs.dnsFilteringGateOn } returns false
+        connectAndEstablish()
+        every { prefs.dnsFilteringGateOn } returns true
+        rebuildAnswers(ApiResult.Success(rebuiltConfig()))
+
+        val switch = async { vpnManager.connect("srv-2") }
+        runCurrent()
+        BirdoVpnService.completeLiveRebuild(1L, LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP)
+        runCurrent()
+
+        assertEquals(SessionCopy.SWITCH_KEPT_PREVIOUS, (switch.await() as ApiResult.Error).message)
+        assertEquals("still the session dialled with the gate off", false, vpnManager.sessionShieldGate.value)
+
+        // A rebuild request that fails keeps it too.
+        rebuildAnswers(ApiResult.Error("The server is busy.", 502))
+        assertTrue(vpnManager.connect("srv-2") is ApiResult.Error)
+        assertEquals(VpnState.Connected, vpnManager.state.value)
+        assertEquals(false, vpnManager.sessionShieldGate.value)
+        quiesce()
+    }
+
+    /** Missing test 4: FAILED_CLOSED commits nothing, so it writes no gate either. */
+    @Test
+    fun `MR-2373 a live rebuild that fails closed writes no gate`() = runTest {
+        every { prefs.dnsFilteringGateOn } returns false
+        connectAndEstablish()
+        every { prefs.dnsFilteringGateOn } returns true
+        rebuildAnswers(ApiResult.Success(rebuiltConfig()))
+
+        val switch = async { vpnManager.connect("srv-2") }
+        runCurrent()
+        BirdoVpnService.completeLiveRebuild(1L, LiveRebuildPolicy.Event.FAILED_AFTER_SWAP)
+        runCurrent()
+
+        assertTrue(switch.await() is ApiResult.Error)
+        assertEquals("the new peer never became the session", false, vpnManager.sessionShieldGate.value)
+        quiesce()
+    }
+
     @Test
     fun `the dialled node, not the selection, is what the Servers list marks connected`() = runTest {
         connectAndEstablish()

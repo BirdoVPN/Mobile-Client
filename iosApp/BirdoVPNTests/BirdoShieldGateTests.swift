@@ -133,14 +133,20 @@ final class BirdoShieldGateTests: XCTestCase {
     }
 
     /// Owner 2026-11-25: the gate turned OFF while connected. The session was
-    /// dialled under it and still filters, so the row stays, reading ON, not
-    /// switchable, with the note, until that session ends.
-    func testAGateTurnedOffWhileConnectedKeepsTheRowWithTheNoteUntilTheSessionEnds() {
+    /// dialled under it and still filters, so the row stays, with the note,
+    /// until that session ends. Owner L1 (2026-12-02): the switch reads OFF,
+    /// greyed, so it always shows what the NEXT connect gets and the note says
+    /// when; the running session is not reconfigured.
+    func testAGateTurnedOffWhileConnectedShowsTheRowOffAndGreyedWithTheNoteUntilTheSessionEnds() {
         let row = BirdoShieldGate.row(preference: true, available: false, sessionGate: true)
         XCTAssertTrue(row.isVisible, "shown while that session still filters")
-        XCTAssertTrue(row.isOn, "reads what the session does")
-        XCTAssertFalse(row.isEnabled, "not switchable: the fleet does not offer it now")
+        XCTAssertFalse(row.isOn, "reads OFF: what the next connect gets (owner L1, 2026-12-02)")
+        XCTAssertFalse(row.isEnabled, "greyed: the fleet does not offer it now")
         XCTAssertTrue(row.appliesWhenNextConnected)
+        XCTAssertEqual(
+            row,
+            BirdoShieldGate.Row(isOn: false, isEnabled: false, isVisible: true, appliesWhenNextConnected: true)
+        )
         // The session never filtered (preference off): hidden.
         XCTAssertFalse(BirdoShieldGate.row(preference: false, available: false, sessionGate: true).isVisible)
         // After the next connect (dialled with the gate off), or disconnected (no session gate): hidden.
@@ -160,20 +166,162 @@ final class BirdoShieldGateTests: XCTestCase {
         XCTAssertNil(config.dialedShieldGate)
     }
 
+    // MARK: - Review of #674 (2026-12-02): M1, L2, L3
+
+    /// A UserDefaults domain of this test's own, removed afterwards.
+    private func scratchDefaults() throws -> UserDefaults {
+        let name = "BirdoShieldGateTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    /// Review M1: the tunnel extension outlives the app, so a relaunch under a
+    /// live session must get back the gate THAT session was dialled under.
+    /// The record is bound to the session's own server key (`last_key_id`),
+    /// so another session, or another account's, never reads it.
+    func testTheSessionsGateIsRestoredForTheSameSessionKeyOnly() throws {
+        let d = try scratchDefaults()
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: "key-A", defaults: d)
+        XCTAssertEqual(BirdoShieldGate.SessionGateRecord.restore(keyId: "key-A", defaults: d), true)
+        XCTAssertNil(BirdoShieldGate.SessionGateRecord.restore(keyId: "key-B", defaults: d),
+                     "another session never reads this one's gate")
+        XCTAssertNil(BirdoShieldGate.SessionGateRecord.restore(keyId: nil, defaults: d),
+                     "no session handle restored, no gate")
+        // A gate OFF comes back as OFF, not as unknown; a new session's record replaces the old one.
+        BirdoShieldGate.SessionGateRecord.save(gate: false, keyId: "key-B", defaults: d)
+        XCTAssertEqual(BirdoShieldGate.SessionGateRecord.restore(keyId: "key-B", defaults: d), false)
+        XCTAssertNil(BirdoShieldGate.SessionGateRecord.restore(keyId: "key-A", defaults: d))
+    }
+
+    /// Review M1: the record goes when the session does, and only a gate bound
+    /// to a session key is ever stored.
+    func testTheSessionsGateIsForgottenWhenTheSessionEnds() throws {
+        let d = try scratchDefaults()
+        let key = BirdoShieldGate.SessionGateRecord.defaultsKey
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: "key-A", defaults: d)
+        XCTAssertNotNil(d.object(forKey: key), "kept while the session lives")
+        // resetSessionState: the session is over.
+        BirdoShieldGate.SessionGateRecord.save(gate: nil, keyId: nil, defaults: d)
+        XCTAssertNil(d.object(forKey: key))
+        // setActiveKeyId(nil): no session handle, so the record describes nothing.
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: "key-A", defaults: d)
+        BirdoShieldGate.SessionGateRecord.clear(defaults: d)
+        XCTAssertNil(d.object(forKey: key))
+        // A gate with no key could not be bound to a session: never stored.
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: nil, defaults: d)
+        XCTAssertNil(d.object(forKey: key))
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: "", defaults: d)
+        XCTAssertNil(d.object(forKey: key))
+        // A damaged record reads as unknown, never as a gate.
+        d.set(Data("not a record".utf8), forKey: key)
+        XCTAssertNil(BirdoShieldGate.SessionGateRecord.restore(keyId: "key-A", defaults: d))
+    }
+
+    /// Review missing test 1 (M1): iOS kills the app under a live tunnel, and
+    /// the user opens it again. The VM restores the record for its restored
+    /// key (source pin below), and the row keeps the note in both directions.
+    func testARelaunchUnderALiveTunnelKeepsTheNoteInBothDirections() throws {
+        let d = try scratchDefaults()
+        // OFF: dialled under the gate ON, then the server turned it OFF.
+        BirdoShieldGate.SessionGateRecord.save(gate: true, keyId: "key-A", defaults: d)
+        let off = BirdoShieldGate.row(
+            preference: true, available: false,
+            sessionGate: BirdoShieldGate.SessionGateRecord.restore(keyId: "key-A", defaults: d)
+        )
+        XCTAssertEqual(off, BirdoShieldGate.Row(isOn: false, isEnabled: false, isVisible: true, appliesWhenNextConnected: true),
+                       "OFF, greyed, with the note, until that session ends")
+        // ON: dialled under the gate OFF, then the server turned it ON.
+        BirdoShieldGate.SessionGateRecord.save(gate: false, keyId: "key-A", defaults: d)
+        let on = BirdoShieldGate.row(
+            preference: true, available: true,
+            sessionGate: BirdoShieldGate.SessionGateRecord.restore(keyId: "key-A", defaults: d)
+        )
+        XCTAssertTrue(on.isOn)
+        XCTAssertTrue(on.appliesWhenNextConnected, "the PR's own 'Before' bug must not come back after a relaunch")
+    }
+
+    /// Review L3 (Android's A1-024 term): with Custom DNS on, `TunnelDns.resolve`
+    /// replaces the server's resolver, so a session dialled under the gate
+    /// never filtered and the next connect will not either. No note in either
+    /// direction, and in the OFF direction the row stays hidden (2026-11-13).
+    func testCustomDnsMeansThereIsNothingForTheNoteToPromise() {
+        let off = BirdoShieldGate.row(preference: true, available: false, customDns: true, sessionGate: true)
+        XCTAssertFalse(off.isVisible)
+        XCTAssertFalse(off.appliesWhenNextConnected)
+        let on = BirdoShieldGate.row(preference: true, available: true, customDns: true, sessionGate: false)
+        XCTAssertFalse(on.appliesWhenNextConnected)
+        // Custom DNS off: both notes as before.
+        XCTAssertTrue(BirdoShieldGate.row(preference: true, available: false, customDns: false, sessionGate: true)
+            .appliesWhenNextConnected)
+        XCTAssertTrue(BirdoShieldGate.row(preference: true, available: true, customDns: false, sessionGate: false)
+            .appliesWhenNextConnected)
+    }
+
+    /// Review L2 and missing test 5: a live rebuild that ends with the NEW peer
+    /// as the session (a commit; the OS re-dialling the persisted new profile;
+    /// failing closed on the new key) carries the gate the NEW request was
+    /// built under. The VM derives it from this table (source pin below).
+    func testEveryRebuildEndingThatLeavesTheNewPeerAsTheSessionCarriesItsGate() {
+        XCTAssertTrue(LiveRebuildFollowUp.commitNew.sessionIsNewPeer)
+        XCTAssertTrue(LiveRebuildFollowUp.handOffToOnDemandRedial.sessionIsNewPeer,
+                      "the OS re-dials the persisted NEW profile")
+        XCTAssertTrue(LiveRebuildFollowUp.stayFailedClosed(persistedProfileIsOld: false).sessionIsNewPeer,
+                      "the new key is adopted")
+        XCTAssertFalse(LiveRebuildFollowUp.stayFailedClosed(persistedProfileIsOld: true).sessionIsNewPeer)
+        XCTAssertFalse(LiveRebuildFollowUp.revertToOld.sessionIsNewPeer)
+        XCTAssertFalse(LiveRebuildFollowUp.releaseNewKey.sessionIsNewPeer)
+        XCTAssertFalse(LiveRebuildFollowUp.nothing.sessionIsNewPeer)
+    }
+
     /// Wiring the bundle cannot compile (the view and the view models pull in
     /// the whole app): the dial records its gate, the session carries it to
     /// the row, the row shows the note, and a fetched gate never re-dials.
+    /// Review missing test 7: set on connect, kept on `.disconnected`, cleared
+    /// on reset, restored at launch for the restored key (M1), and L2's
+    /// rebuild endings derived from the tested table.
     func testTheConnectedSessionsGateReachesTheRowAndAFlipNeverReDials() throws {
         func count(_ needle: String, in text: String) -> Int { text.components(separatedBy: needle).count - 1 }
+        func body(_ text: String, from start: String, to end: String) throws -> String {
+            try XCTUnwrap(text.components(separatedBy: start).dropFirst().first?.components(separatedBy: end).first,
+                          "\(start) not found")
+        }
         let api = try source("iosApp/Services/APIClient.swift")
         XCTAssertEqual(count("let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)", in: api), 2,
                        "both connect bodies are built under the gate they record")
         XCTAssertEqual(count("config.dialedShieldGate = shieldGateOn", in: api), 2)
+        // Review missing test 2: one read of the gate per connect, shared by the body and the session.
+        XCTAssertEqual(count("let shieldGateOn = Self.dnsFilteringGateOn", in: api), 2)
+        XCTAssertEqual(count("Self.dnsFilteringGateOn", in: api), 2, "no second read of the gate in a connect")
+        XCTAssertEqual(count("forKey: ConnectWire.dnsFilteringGateDefaultsKey", in: api), 1)
+
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        XCTAssertEqual(count("sessionShieldGate = config.dialedShieldGate", in: vm), 2, "connect and Multi-Hop")
-        XCTAssertTrue(vm.contains("sessionShieldGate = ctx.newConfig?.dialedShieldGate"), "a committed live rebuild")
-        XCTAssertTrue(vm.contains("sessionShieldGate = nil"), "the session's reset")
+        XCTAssertEqual(count("setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)", in: vm), 2,
+                       "connect and Multi-Hop")
+        XCTAssertEqual(count("sessionShieldGate = ", in: vm), 2,
+                       "every write goes through setSessionShieldGate, besides the launch's restore")
+        let helper = try body(vm, from: "private func setSessionShieldGate(_ gate: Bool?, keyId: String?) {", to: "\n    }\n")
+        XCTAssertTrue(helper.contains("sessionShieldGate = gate"))
+        XCTAssertTrue(helper.contains("BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)"), "M1: persisted with its key")
+        // M1: restored at launch, for the key restored just before it.
+        let restoreKey = try XCTUnwrap(vm.range(of: "activeKeyId = UserDefaults.standard.string(forKey: Self.lastKeyIdDefaultsKey)"))
+        let restoreGate = try XCTUnwrap(vm.range(of: "sessionShieldGate = BirdoShieldGate.SessionGateRecord.restore(keyId: activeKeyId)"))
+        XCTAssertLessThan(restoreKey.lowerBound, restoreGate.lowerBound)
+        // L2: derived from the table, before the follow-up's own branch.
+        XCTAssertTrue(vm.contains("if followUp.sessionIsNewPeer {\n                setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)\n            }"))
+        XCTAssertEqual(count("setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)", in: vm), 1)
+        // Cleared with the session, and with its handle.
+        XCTAssertTrue(try body(vm, from: "private func resetSessionState() {", to: "\n    }\n")
+            .contains("setSessionShieldGate(nil, keyId: nil)"))
+        XCTAssertTrue(try body(vm, from: "private func setActiveKeyId(_ keyId: String?) {", to: "\n    }\n")
+            .contains("BirdoShieldGate.SessionGateRecord.clear()"))
+        // Kept on `.disconnected`: an on-demand re-dial of the same peer is the same session.
+        let disconnected = try body(vm, from: "case .disconnected, .invalid:", to: "case .disconnecting:")
+        XCTAssertFalse(disconnected.contains("ShieldGate"))
+        XCTAssertFalse(disconnected.contains("resetSessionState()"))
+
         let view = try source("iosApp/Views/VpnSettingsView.swift")
+        XCTAssertTrue(view.contains("customDns: settingsVM.customDnsEnabled,"), "L3: the row knows Custom DNS")
         XCTAssertTrue(view.contains("sessionGate: vpnVM.isConnected ? vpnVM.sessionShieldGate : nil"))
         XCTAssertTrue(view.contains("? BirdoShieldGate.nextConnectNotice : nil"))
         let settings = try source("iosApp/ViewModels/SettingsViewModel.swift")

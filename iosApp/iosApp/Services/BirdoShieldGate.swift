@@ -259,7 +259,10 @@ enum BirdoShieldGate {
     ///   mid-session (owner 2026-11-25) keeps the row while that session still
     ///   filters: it reads ON, cannot be switched, and says the same note;
     ///   after the next connect it is hidden, as the 2026-11-13 rule says.
-    static func row(preference: Bool, available: Bool?, sessionGate: Bool? = nil) -> Row {
+    static func row(preference: Bool, available: Bool?, customDns: Bool = false, sessionGate: Bool? = nil) -> Row {
+        // SPEC STUB (review of #674, L3): `customDns` is accepted and not yet
+        // read, so the new tests compile and fail on their assertions. The fix
+        // commit replaces this.
         let unavailable = available != true
         let isOn = preference && !unavailable
         // MR-2373, owner 2026-11-25: the server turned the gate OFF, but the
@@ -271,5 +274,14 @@ enum BirdoShieldGate {
             isVisible: !unavailable || stillFiltering,
             appliesWhenNextConnected: (isOn && sessionGate == false) || stillFiltering
         )
+    }
+
+    /// SPEC STUB (review of #674, M1): today's behaviour, nothing persisted.
+    /// The fix commit replaces this.
+    enum SessionGateRecord {
+        static let defaultsKey = "session_shield_gate"
+        static func save(gate: Bool?, keyId: String?, defaults: UserDefaults = .standard) {}
+        static func restore(keyId: String?, defaults: UserDefaults = .standard) -> Bool? { nil }
+        static func clear(defaults: UserDefaults = .standard) {}
     }
 }

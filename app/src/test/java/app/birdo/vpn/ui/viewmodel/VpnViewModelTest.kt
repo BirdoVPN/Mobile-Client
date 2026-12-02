@@ -205,9 +205,13 @@ class VpnViewModelTest {
         endSession()
     }
 
-    /** Owner 2026-11-25: the other direction, while connected. */
+    /**
+     * Owner 2026-11-25: the other direction, while connected. Owner L1
+     * (2026-12-02): the row reads OFF and greyed, the next connect's state,
+     * and the session keeps filtering until it ends.
+     */
     @Test
-    fun `MR-2373 a gate the server turns off while connected never re-dials, and the row stays with the note until the session ends`() = runTest {
+    fun `MR-2373 a gate the server turns off while connected never re-dials, and the row stays OFF and greyed with the note until the session ends`() = runTest {
         state.value = VpnState.Connected
         sessionGate.value = true
         every { prefs.dnsFilteringGateOn } returns true
@@ -229,7 +233,8 @@ class VpnViewModelTest {
             sessionShieldGate = app.birdo.vpn.ui.screen.liveSessionShieldGate(ui.vpnState, ui.sessionShieldGate),
         )
         assertTrue(row.visible)
-        assertTrue(row.checked)
+        assertFalse("reads OFF: what the next connect gets (owner L1)", row.checked)
+        assertFalse("greyed", row.enabled)
         assertTrue(row.appliesWhenNextConnected)
 
         // The session ends: the row goes, as the 2026-11-13 rule says.

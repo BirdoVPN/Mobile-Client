@@ -251,14 +251,21 @@ class BirdoShieldAvailabilityTest {
         assertFalse(birdoShieldRowState(true, null, sessionShieldGate = true).visible)
     }
 
+    /**
+     * Owner 2026-11-25: the session was dialled under the gate and still
+     * filters, so the row stays with the note until that session ends. Owner
+     * L1 (2026-12-02): the switch reads OFF, greyed, so it always shows what
+     * the NEXT connect gets and the note says when; the running session is not
+     * reconfigured.
+     */
     @Test
-    fun `MR-2373 a gate turned OFF while connected keeps the row, reading ON with the note, until that session ends`() {
-        // Owner 2026-11-25: the session was dialled under the gate and still filters.
+    fun `MR-2373 a gate turned OFF while connected shows the row OFF and greyed, with the note, until that session ends`() {
         val row = birdoShieldRowState(dnsFilteringEnabled = true, dnsFilteringAvailable = false, sessionShieldGate = true)
         assertTrue("shown while that session still filters", row.visible)
-        assertTrue("reads what the session does", row.checked)
-        assertFalse("not switchable: the fleet does not offer it now", row.enabled)
+        assertFalse("reads OFF: what the next connect gets (owner L1, 2026-12-02)", row.checked)
+        assertFalse("greyed: the fleet does not offer it now", row.enabled)
         assertTrue(row.appliesWhenNextConnected)
+        assertFalse(row.overriddenByCustomDns)
         // The session never filtered (preference off, or Custom DNS replaced the resolver): hidden.
         assertFalse(birdoShieldRowState(false, false, sessionShieldGate = true).visible)
         assertFalse(birdoShieldRowState(true, false, customDnsEnabled = true, sessionShieldGate = true).visible)
@@ -436,10 +443,17 @@ class BirdoShieldAvailabilityTest {
         assertEquals(2, Regex("""config\.dialedShieldGate = shieldGateOn""").findAll(api).count())
         assertEquals(2, Regex("""Self\.dnsFilteringEnabled\(gateOn: shieldGateOn\)""").findAll(api).count())
         val iosVm = source("iosApp/iosApp/ViewModels/VpnViewModel.swift")
-        assertEquals(2, Regex("""sessionShieldGate = config\.dialedShieldGate""").findAll(iosVm).count())
-        assertTrue("sessionShieldGate = ctx.newConfig?.dialedShieldGate" in iosVm)
-        assertTrue("sessionShieldGate = nil" in iosVm)
+        assertEquals(2, Regex("""setSessionShieldGate\(config\.dialedShieldGate, keyId: config\.keyId\)""").findAll(iosVm).count())
+        // Review L2: every rebuild ending whose session is the NEW peer, derived from the tested table.
+        assertTrue("if followUp.sessionIsNewPeer {" in iosVm)
+        assertTrue("setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)" in iosVm)
+        assertTrue("setSessionShieldGate(nil, keyId: nil)" in iosVm)
+        // Review M1: the session's gate is persisted with its key and restored at launch.
+        assertTrue("BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)" in iosVm)
+        assertTrue("sessionShieldGate = BirdoShieldGate.SessionGateRecord.restore(keyId: activeKeyId)" in iosVm)
         val iosView = source("iosApp/iosApp/Views/VpnSettingsView.swift")
+        // Review L3: the iOS row knows Custom DNS, as Android's does.
+        assertTrue("customDns: settingsVM.customDnsEnabled," in iosView)
         assertTrue("sessionGate: vpnVM.isConnected ? vpnVM.sessionShieldGate : nil" in iosView)
         assertTrue("? BirdoShieldGate.nextConnectNotice : nil" in iosView)
         val gate = source("iosApp/iosApp/Services/BirdoShieldGate.swift")
@@ -448,6 +462,23 @@ class BirdoShieldAvailabilityTest {
             "static let nextConnectNotice = \"" +
                 app.birdo.vpn.testing.StringsXml.text("vpn_settings_birdoshield_next_connect") + "\"" in gate,
         )
+    }
+
+    /**
+     * Review of #674, M1: the iOS session's gate is persisted because the
+     * tunnel extension outlives the app. Android keeps it in memory, in the
+     * singleton VpnManager, which is enough only because BirdoVpnService runs
+     * in the app's own process: the tunnel cannot outlive the process, and a
+     * system or sticky start re-dials through VpnManager, which records the
+     * gate it dials under. A service moved to its own process would need M1's
+     * persisted record on Android too; this fails first.
+     */
+    @Test
+    fun `MR-2373 Android's session gate may live in memory because the tunnel runs in the app's process`() {
+        val manifest = source("app/src/main/AndroidManifest.xml")
+        val service = Regex("""<service[^>]*android:name="\.service\.BirdoVpnService"[^>]*>""").find(manifest)
+        assertTrue("BirdoVpnService is not declared where this test looks", service != null)
+        assertFalse("BirdoVpnService must run in the app's process", "android:process" in service!!.value)
     }
 
     private fun source(path: String): String {

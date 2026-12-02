@@ -303,6 +303,10 @@ enum LiveRebuildFollowUp: Equatable {
     /// FAIL CLOSED: keep the session and the armed rule; the heartbeat / breaker
     /// own recovery, the user is told traffic is blocked until then.
     case stayFailedClosed(persistedProfileIsOld: Bool)
+
+    /// SPEC STUB (review of #674, L2): today's behaviour, where only a commit
+    /// adopts the new peer's BirdoShield gate. The fix commit replaces this.
+    var sessionIsNewPeer: Bool { self == .commitNew }
 }
 
 enum LiveRebuildDirective: Equatable {
