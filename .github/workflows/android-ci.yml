@@ -277,6 +277,7 @@ jobs:
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
+          bash .github/scripts/gradlew-offline-first-test.sh
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
@@ -360,9 +361,13 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           cache-cleanup: never
 
+      # Every Gradle step in this file (and :app:buildRustLibs in
+      # android-native-libs) runs through gradlew-offline-first.sh: --offline
+      # against the cache setup-gradle restored, so a warm job asks Maven
+      # Central nothing; online only when that cache lacks something.
       - name: Run Lint
         if: ${{ needs.changes.outputs.android != 'false' }}
-        run: ./gradlew lintDebug
+        run: bash .github/scripts/gradlew-offline-first.sh lintDebug
 
       - name: Upload Lint Report
         if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
@@ -409,7 +414,7 @@ jobs:
       # :shared:testAndroidHostTest is named explicitly: the root
       # testDebugUnitTest compiles :shared but runs no test task in it.
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest :shared:testAndroidHostTest
+        run: bash .github/scripts/gradlew-offline-first.sh testDebugUnitTest :shared:testAndroidHostTest
 
       - name: Upload Test Results
         if: ${{ !cancelled() }}
@@ -471,7 +476,7 @@ jobs:
       # silently empty for every module the cache served.
       - name: Build Android for CodeQL
         run: |
-          ./gradlew :app:compileDebugKotlin :shared:compileAndroidMain \
+          bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
             -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
@@ -794,7 +799,7 @@ jobs:
       # The androidTest APK too, for the emulator job below (MR-1410): it then
       # tests exactly the app APK this job verifies and uploads.
       - name: Build Debug APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest
+        run: bash .github/scripts/gradlew-offline-first.sh assembleDebug assembleDebugAndroidTest
 
       # Same ABI x engine contract the release job enforces, run here on the
       # artifact a PR can actually build. --native-libs-only because a debug APK
@@ -1163,7 +1168,7 @@ jobs:
 
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
-          ./gradlew :app:minifyReleaseWithR8 \
+          bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
             -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
             -PallowMissingSentryDsn=true
 

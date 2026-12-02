@@ -63,7 +63,9 @@ PROPERTY = re.compile(r"org\.gradle\.dependency\.verification(?![\w.])")
 MODE_FLAG = re.compile(r"--dependency-verification\b")
 WRITE_FLAG = re.compile(r"--write-verification-metadata\b")
 API = re.compile(r"disableDependencyVerification|[Dd]ependencyVerificationMode")
-GRADLE_COMMAND = re.compile(r"(?:^|[\s(\"'])(?:\S*/)?gradlew?(?:\.bat)?[\"']?(?=\s|$)")
+# .github/scripts/gradlew-offline-first.sh passes its arguments to ./gradlew
+# unchanged, so a flag given to it is a flag given to Gradle.
+GRADLE_COMMAND = re.compile(r"(?:^|[\s(\"'])(?:\S*/)?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh)[\"']?(?=\s|$)")
 SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
 SEGMENT_SPLIT = re.compile(r"\|\||&&|[|;&]")
 
