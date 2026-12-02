@@ -1861,14 +1861,17 @@ class BirdoVpnService : VpnService() {
      * superseded publishes nothing at all — the newer one owns the tunnel and
      * the state (A1-012).
      */
-    private fun failSetup(gen: Long, message: String, kind: FailureKind) {
+    private fun failSetup(gen: Long, message: String, kind: FailureKind) = failSetup(gen, VpnState.Error(message, kind))
+
+    /** [failSetup] with the Error built by the caller: a live switch's no-answer carries its mark (MR-2595 L2). */
+    private fun failSetup(gen: Long, error: VpnState.Error) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         cleanupStealthAndQuantum()
         if (!isCurrent(gen)) {
             Log.i(TAG, "Failed setup was already superseded — no block, no Error")
             return
         }
-        blockThenPublish(gen, VpnState.Error(message, kind))
+        blockThenPublish(gen, error)
     }
 
     /** A checkpoint in [startTunnel]: true (and the setup abandoned) when a newer transition owns the tunnel. */
@@ -3010,7 +3013,20 @@ class BirdoVpnService : VpnService() {
                 publishConnected(handle)
                 completeLiveRebuild(id, LiveRebuildPolicy.Event.NEW_PEER_HANDSHAKED)
             }
-            TransportProbe.Result.BLOCKED -> failLiveRebuildClosed(gen, id)
+            TransportProbe.Result.BLOCKED -> {
+                // MR-2595 L2 (owner 2026-12-02, "Retry once, same country"):
+                // the switch's NEW server never answered its first handshake.
+                // That is what failed the switch, and the Error says so:
+                // VpnManager may spend its one retry, inside that server's
+                // country. The swap's own failures (handleLiveRebuild) are
+                // this device's, and never carry the mark.
+                val noAnswer = VpnState.Error(
+                    SessionCopy.switchFailedClosed(isKillSwitchEnabled),
+                    FailureKind.NEVER_ESTABLISHED,
+                    unanswered = true,
+                )
+                failLiveRebuildClosed(gen, id, noAnswer)
+            }
             TransportProbe.Result.ABORTED -> completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
         }
     }
@@ -3019,9 +3035,17 @@ class BirdoVpnService : VpnService() {
      * After the swap the old session cannot come back (its key is gone from
      * memory), so a new peer that does not work fails CLOSED — block first
      * when the kill switch is on, then the Error — and says so (iOS #354).
+     *
+     * The Error goes out BEFORE the outcome, from this one thread: VpnManager
+     * holds a no-answer ([error] marked unanswered) for the switch's own dial,
+     * which decides once the outcome lands (MR-2595 L2).
      */
-    private fun failLiveRebuildClosed(gen: Long, id: Long) {
-        failSetup(gen, SessionCopy.switchFailedClosed(isKillSwitchEnabled), FailureKind.NEVER_ESTABLISHED)
+    private fun failLiveRebuildClosed(
+        gen: Long,
+        id: Long,
+        error: VpnState.Error = VpnState.Error(SessionCopy.switchFailedClosed(isKillSwitchEnabled), FailureKind.NEVER_ESTABLISHED),
+    ) {
+        failSetup(gen, error)
         completeLiveRebuild(id, LiveRebuildPolicy.Event.FAILED_AFTER_SWAP)
     }
 

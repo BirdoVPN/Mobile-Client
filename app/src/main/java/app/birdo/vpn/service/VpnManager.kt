@@ -1772,23 +1772,34 @@ class VpnManager @Inject constructor(
      *    mark (BirdoVpnService), so it spends nothing;
      *  - the move keeps who chose it, and the log says counts only.
      *
+     * L2 (owner 2026-12-02, "Retry once, same country"): a live in-place
+     * switch whose NEW server never answers gets the same one retry, inside
+     * the country of the server switched to ([retrySilentSwitch]).
+     *
      * Called for the service's Error BEFORE it is published
      * ([applyStateWithGuards]).
      *
-     * @return true when the retry took the failure over: the Error is not
-     *   published, and the manager says Connecting instead. When nothing
-     *   qualifies, the retry publishes the same Error, unmarked, and the
-     *   supervisor judges it exactly as before.
+     * @return true when the retry took the failure over, or holds it for a
+     *   live switch to decide: the Error is not published, and the manager
+     *   says Connecting instead. When nothing qualifies, the retry publishes
+     *   the same Error, unmarked, and the supervisor judges it exactly as before.
      */
     private fun retryAfterNoAnswer(error: VpnState.Error): Boolean {
         if (!error.unanswered) return false
-        if (!session.wantUp || session.established) return false
-        if (activeMultiHop != null || rebuildHold != null) return false
-        // Review of #675, L1: offline or behind a sign-in page the "no answer"
-        // may be the network's, and no list can come: the error stands, and
-        // the one move is left for a no-answer the network can carry.
-        if (!online || captivePortal) return false
-        if (relayRetryBudget.spent || relayRetryInFlight || dialJob?.isActive == true) return false
+        // L2 (owner 2026-12-02): a live switch's NEW server never answered
+        // after the swap. The switch's own dial decides once the service has
+        // answered the rebuild ([retrySilentSwitch]); until then this Error
+        // waits in that rebuild's hold, unpublished. The service publishes it
+        // before it answers the rebuild, both from its one executor thread,
+        // and both reach this thread in that order, so it is always held
+        // first. A Multi-Hop rebuild never moves; a settings reapply is no switch.
+        val hold = rebuildHold
+        if (hold != null && hold.swapping && activeMultiHop == null && !reapplyInProgress) {
+            hold.noAnswer = error
+            return true
+        }
+        if (activeMultiHop != null || rebuildHold != null || dialJob?.isActive == true) return false
+        if (!noAnswerRetryAllowed()) return false
         val failedId = _connectedServerId.value ?: return false
         // Who chose it, as the dial that reached it recorded (MR-2492); the
         // safe side if the record names another server.
@@ -1806,30 +1817,93 @@ class VpnManager @Inject constructor(
     }
 
     /**
+     * MR-2595: what both retries need ([retryAfterNoAnswer],
+     * [retrySilentSwitch]): a connect that never came up and is still wanted,
+     * a network that can carry a list, and the one move neither spent nor
+     * under way. Reads state only.
+     */
+    private fun noAnswerRetryAllowed(): Boolean {
+        if (!session.wantUp || session.established) return false
+        // Review of #675, L1: offline or behind a sign-in page the "no answer"
+        // may be the network's, and no list can come: the error stands, and
+        // the one move is left for a no-answer the network can carry.
+        if (!online || captivePortal) return false
+        return !relayRetryBudget.spent && !relayRetryInFlight
+    }
+
+    /**
+     * MR-2595 L2 (owner 2026-12-02, "Retry once, same country"): a live
+     * in-place switch (A1-034) whose NEW server never answered its first
+     * handshake after the swap. Android cannot swap the previous session back
+     * (LiveRebuildPolicy), so the switch failed closed and stopped there;
+     * Desktop's switch retried. Now it gets the ONE retry of a connect that
+     * never came up, on the same path ([retryOnAnotherRelay]): a fresh list,
+     * the one move shared with #652 and taken only with a server chosen, no
+     * forced block, no attestation, counts only. One rule differs: it stays
+     * in the COUNTRY of [serverId], the server switched to, whoever chose it,
+     * never abroad ([RelayRetry.next]'s rule for a user's pick). With nothing
+     * there, or no retry allowed, the switch's own no-answer is published,
+     * unmarked, and the supervisor judges it as before.
+     *
+     * Runs inside the switch's own dial, so a newer dial, a Disconnect, a
+     * sign-out or an account deletion ends it as it ends any dial.
+     *
+     * @param error the service's no-answer, held unpublished (RebuildHold.noAnswer).
+     * @param pickedBy who chose [serverId]: the landing keeps it.
+     */
+    private suspend fun retrySilentSwitch(
+        gen: Long,
+        error: VpnState.Error,
+        serverId: String,
+        pickedBy: SelectionOrigin,
+    ): ApiResult<ConnectResponse> {
+        // A newer dial waits for this one to end, or a Disconnect has ended
+        // it: that owns the state now.
+        if (superseded(gen) || !currentCoroutineContext().isActive) return ApiResult.Error(SUPERSEDED)
+        if (!noAnswerRetryAllowed()) {
+            publishError(error.message, error.kind)
+            return ApiResult.Error(error.message)
+        }
+        // Taken over, not yet spent: the one move goes only on a server chosen.
+        relayRetryInFlight = true
+        enterConnecting(gen)
+        return retryOnAnotherRelay(gen, error, serverId, pickedBy, rule = SelectionOrigin.USER)
+    }
+
+    /**
      * MR-2595: choose the relay from a fresh list and dial it, once, under the
-     * rule of the pick it replaces ([retryAfterNoAnswer]). With the kill
-     * switch on, the block the service armed before its verdict is held from
-     * there to the next tunnel (the retry's teardown keeps it). With it off,
-     * the service took the tunnel down for the user's fail-open choice, and
-     * the retry forces nothing ([teardownLiveSession], review of #675, M1).
+     * rule of the pick it replaces ([retryAfterNoAnswer]), or [rule] where it
+     * differs (a switch stays in its country, [retrySilentSwitch]). With the
+     * kill switch on, the block the service armed before its verdict is held
+     * from there to the next tunnel (the retry's teardown keeps it). With it
+     * off, the service took the tunnel down for the user's fail-open choice,
+     * and the retry forces nothing ([teardownLiveSession], review of #675, M1).
      */
     private suspend fun retryOnAnotherRelay(
         gen: Long,
         error: VpnState.Error,
         failedId: String,
         origin: SelectionOrigin,
+        rule: SelectionOrigin = origin,
     ): ApiResult<ConnectResponse> = try {
-        chooseAndDial(gen, error, failedId, origin)
+        chooseAndDial(gen, error, failedId, origin, rule)
     } finally {
         // Also when a Disconnect or a newer dial cancels it.
         relayRetryInFlight = false
     }
 
+    /**
+     * @param origin who chose the server that did not answer: the landing,
+     *   the notice and the log keep it.
+     * @param rule whose table chooses: [origin]'s, except a switch's, which
+     *   is a user's pick's (its country only).
+     */
     private suspend fun chooseAndDial(
         gen: Long,
         error: VpnState.Error,
         failedId: String,
         origin: SelectionOrigin,
+        rule: SelectionOrigin,
     ): ApiResult<ConnectResponse> {
         // Where the failed server was, should the fresh list not have it any
         // more (deleted meanwhile): read before the refresh replaces the cache.
@@ -1840,7 +1914,7 @@ class VpnManager @Inject constructor(
         val servers = (listed as? ApiResult.Success)?.data
         // Review of #675, L1: the one move is spent on a server chosen, and
         // only then (iOS RelayRetry.plan; #652's plan here too).
-        val choice = servers?.let { RelayRetry.next(failedId, it, origin, lastKnown) }
+        val choice = servers?.let { RelayRetry.next(failedId, it, rule, lastKnown) }
             ?.takeIf { relayRetryBudget.take() }
         // Counts only: who chose, whether it retries and how far, never which relay.
         logRelayRetry(RelayRetry.noAnswerLine(choice, origin, listed = servers != null))
@@ -2100,6 +2174,12 @@ class VpnManager @Inject constructor(
         var cutShort = false
         /** The rebuild's /connect while it is out ([rebuildRequest]). */
         var request: Job? = null
+        /**
+         * MR-2595 L2: the swap's NEW server never answered. Held UNPUBLISHED
+         * for the switch's own dial, which retries it once inside that
+         * server's country or publishes it as before ([retrySilentSwitch]).
+         */
+        var noAnswer: VpnState.Error? = null
     }
 
     /**
@@ -2336,6 +2416,15 @@ class VpnManager @Inject constructor(
         releaseRebuildHold(hold)
         val config = (result as? ApiResult.Success)?.data
         val directive = finishLiveRebuild(event, oldKey, config?.keyId)
+        // MR-2595 L2: the new server never answered after the swap: the one
+        // retry, or the switch's own no-answer. Under any other directive a
+        // newer dial abandoned this one and owns the state: it is dropped.
+        hold.noAnswer?.let { silent ->
+            hold.noAnswer = null
+            if (directive == LiveRebuildPolicy.Directive.FAILED_CLOSED) {
+                return retrySilentSwitch(gen, silent, serverId, pickedBy)
+            }
+        }
         val stopped = settleHeldFailure(hold, directive, unansweredRequest(event, result))
         return when (directive) {
             LiveRebuildPolicy.Directive.LEGACY_TEARDOWN ->
