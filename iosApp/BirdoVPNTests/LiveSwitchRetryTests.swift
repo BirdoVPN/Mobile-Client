@@ -10,7 +10,7 @@ import XCTest
 /// (MR-2514), Desktop's and Android's (Mobile #675, MR-2595 L2).
 ///
 /// The decisions are pure (`LiveSwitchRetry`, `LiveSwitchRetryCounts`,
-/// RelayRetry.swift) and pinned here. `VpnViewModel`, which carries them
+/// LiveRebuild.swift) and pinned here. `VpnViewModel`, which carries them
 /// out, cannot be compiled into this bundle, so how it is wired is pinned as
 /// source text at the end, as RelayRetryTests and HeartbeatPolicyTests do.
 final class LiveSwitchRetryTests: XCTestCase {
@@ -311,6 +311,9 @@ final class LiveSwitchRetryTests: XCTestCase {
     /// The retry starts from the ONE revert path, once the previous peer is
     /// back on the session and the silent server's key is released, and only
     /// when `LiveSwitchRetry.applies`; otherwise the switch ends as before.
+    /// It runs as a task of its own, so it starts once the switch's rebuild
+    /// has ended: the restored peer's `.connected` arm runs as it always did,
+    /// and a newer dial of the user's own can overtake it.
     func testTheSwitchRetriesFromTheRevertOnly() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
@@ -321,16 +324,23 @@ final class LiveSwitchRetryTests: XCTestCase {
         let release = try XCTUnwrap(revert.range(of: "if let newId = ctx.newConfig?.keyId { release(keyId: newId) }"))
         let gate = try XCTUnwrap(revert.range(of:
             "if LiveSwitchRetry.applies(after: event, cause: ctx.cause, multiHop: activeMultiHop != nil),"))
-        let retry = try XCTUnwrap(revert.range(of: "return await retrySilentSwitch(to: switchedTo, after: ctx)"))
+        let generation = try XCTUnwrap(revert.range(of: "let generation = relayRetryGeneration"))
+        let task = try XCTUnwrap(revert.range(of: "Task { [weak self] in"))
+        let retry = try XCTUnwrap(revert.range(of:
+            "await self?.retrySilentSwitch(to: switchedTo, revertingTo: previous, generation: generation)"))
         let today = try XCTUnwrap(revert.range(of: "error = LiveSwitchRetry.revertedMessage"))
         XCTAssertLessThan(restore.lowerBound, gate.lowerBound, "the retry runs only once the previous peer is back")
         XCTAssertLessThan(release.lowerBound, gate.lowerBound, "the silent server's key is released first")
-        XCTAssertLessThan(gate.lowerBound, retry.lowerBound)
+        XCTAssertLessThan(gate.lowerBound, generation.lowerBound)
+        XCTAssertLessThan(generation.lowerBound, task.lowerBound, "the generation is read after a suspension")
+        XCTAssertLessThan(task.lowerBound, retry.lowerBound, "the retry runs under the switch's rebuild flag")
         XCTAssertLessThan(retry.lowerBound, today.lowerBound, "without a retry the switch ends as before")
         XCTAssertTrue(revert.contains("case .single(let switchedTo) = ctx.target"))
         XCTAssertEqual(vm.components(separatedBy: "retrySilentSwitch(to: ").count - 1, 1,
                        "one call, from the revert only")
         XCTAssertFalse(vm.contains("\"Couldn't reach that server."), "the ending's words live in one place")
+        let end = slice(vm, from: "private func endSilentSwitch() {", to: "\n    }\n")
+        XCTAssertTrue(end.contains("if isConnected { error = LiveSwitchRetry.revertedMessage }"))
     }
 
     /// The switch and the settings change say what they are; the user's
@@ -360,13 +370,23 @@ final class LiveSwitchRetryTests: XCTestCase {
 
     /// One attempt, then its ending, decided once: the switch's and the
     /// retry's rebuilds are the same steps, and a refusal's words are shown by
-    /// the table that will end it.
+    /// the table that will end it. The retry never takes the disconnect-first
+    /// fallbacks a rebuild without a handle or a snapshot takes.
     func testTheRebuildIsOneAttemptAndOneEnding() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let rebuild = slice(vm, from: "private func rebuildLive(", to: "\n    }\n")
         let attempt = try XCTUnwrap(rebuild.range(of: "let event = await attemptRebuild(&ctx)"))
         let ending = try XCTUnwrap(rebuild.range(of: "flagsOwnedElsewhere = await finishRebuild(event, ctx)"))
+        let returned = try XCTUnwrap(rebuild.range(of: "return event\n"))
         XCTAssertLessThan(attempt.lowerBound, ending.lowerBound)
+        XCTAssertLessThan(ending.lowerBound, returned.lowerBound)
+        let fallbacks = rebuild.components(separatedBy: "legacyRebuild(target)")
+        XCTAssertEqual(fallbacks.count - 1, 2, "the no-handle and the no-snapshot fallbacks")
+        for before in fallbacks.dropLast() {
+            let guarded = try XCTUnwrap(before.range(of: "if cause == .switchRetry { return nil }",
+                                                     options: .backwards), "a fallback the retry can reach")
+            XCTAssertFalse(before[guarded.upperBound...].contains("{"), "the guard is not this fallback's own")
+        }
         let steps = slice(vm, from: "private func attemptRebuild(", to: "\n    }\n")
         XCTAssertFalse(steps.contains("finishRebuild("), "an attempt returns what it saw; its ending is decided once")
         XCTAssertTrue(steps.contains("if !LiveSwitchRetry.directive(for: event, cause: ctx.cause).stopsTheTunnel {"))
@@ -379,30 +399,30 @@ final class LiveSwitchRetryTests: XCTestCase {
     func testTheRetryIsOneChoiceFromAFreshListAndAnInPlaceRebuild() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let body = slice(vm, from: "private func retrySilentSwitch(", to: "\n    }\n")
-        let generation = try XCTUnwrap(body.range(of: "let generation = relayRetryGeneration"))
         let cached = try XCTUnwrap(body.range(of: "let cached = servers\n"))
         let fetch = try XCTUnwrap(body.range(of: "let fresh = await freshServerList(within: Self.retryListCap)"))
-        let fence = try XCTUnwrap(body.range(of: "guard generation == relayRetryGeneration else { return false }"))
+        let fence = try XCTUnwrap(body.range(of: "guard generation == relayRetryGeneration else { return }"))
+        let free = try XCTUnwrap(body.range(of: "TunnelDialGate.mayStartDial(isConnecting: isConnecting,"))
         let plan = try XCTUnwrap(body.range(of: "LiveSwitchRetry.plan(after: switchedTo.id, leaving: "
-            + "ctx.previous?.id ?? connectedServerId, fresh: fresh,"))
+            + "previous?.id ?? connectedServerId, fresh: fresh,"))
+        let none = try XCTUnwrap(body.range(of: "endSilentSwitch()"))
         let target = try XCTUnwrap(body.range(of: "selectedServer = next.server"))
-        let attempt = try XCTUnwrap(body.range(of: "let event = await attemptRebuild(&retry)"))
-        let ending = try XCTUnwrap(body.range(of: "let flagsOwnedElsewhere = await finishRebuild(event, retry)"))
-        for (earlier, later, why) in [(generation, fetch, "the generation is read before the wait"),
-                                      (cached, fetch, "the list the switch was chosen from is read first"),
+        let rebuild = try XCTUnwrap(body.range(of:
+            "let event = await rebuildLive(.single(next.server), cause: .switchRetry, revertSelectionTo: previous)"))
+        for (earlier, later, why) in [(cached, fetch, "the list the switch was chosen from is read first"),
                                       (fetch, fence, "the user acting during the wait is not checked"),
-                                      (fence, plan, "a retry the user overtook still chooses"),
-                                      (plan, target, "the target is not the rule's"),
-                                      (target, attempt, ""),
-                                      (attempt, ending, "")] {
+                                      (fence, free, ""),
+                                      (free, plan, "a session busy with something else still retries"),
+                                      (plan, none, ""),
+                                      (none, target, "nothing chosen still dials"),
+                                      (target, rebuild, "")] {
             XCTAssertLessThan(earlier.lowerBound, later.lowerBound, why)
         }
         XCTAssertTrue(body.contains("cached: cached, budget: &relayRetryBudget)"), "not the shared allowance")
-        XCTAssertTrue(body.contains("cause: .switchRetry"))
-        XCTAssertTrue(body.contains("error = LiveSwitchRetry.revertedMessage"), "nothing chosen: not today's ending")
         XCTAssertTrue(body.contains("relayRecovery = .tryingAnotherServer"))
         XCTAssertFalse(body.contains(".automatic"), "a switch is the user's location")
         XCTAssertFalse(body.contains("RelayRetry.next("), "a second choosing rule")
+        XCTAssertFalse(body.contains("isRebuildingLive = true"), "the retry's rebuild raises its own flag")
     }
 
     /// KS ON: nothing on the retry's path stops the session, disarms
@@ -412,10 +432,12 @@ final class LiveSwitchRetryTests: XCTestCase {
     func testTheRetryNeverStopsTheSessionOrTouchesTheKillSwitch() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let body = slice(vm, from: "private func retrySilentSwitch(", to: "\n    }\n")
+        let end = slice(vm, from: "private func endSilentSwitch() {", to: "\n    }\n")
         let steps = slice(vm, from: "private func attemptRebuild(", to: "\n    }\n")
         XCTAssertFalse(body.isEmpty)
+        XCTAssertFalse(end.isEmpty)
         XCTAssertFalse(steps.isEmpty)
-        for (name, path) in [("retry", body), ("attempt", steps)] {
+        for (name, path) in [("retry", body), ("ending", end), ("attempt", steps)] {
             for forbidden in ["vpnManager.disconnect()", "applyKillSwitchFlag", "failOpenAndStop", "legacyRebuild(",
                               "releaseServerSlot()", "isTearingDownForRedial = true", "\"kill_switch\"",
                               "connect(userInitiated"] {
@@ -436,14 +458,14 @@ final class LiveSwitchRetryTests: XCTestCase {
         let connect = slice(vm, from: "func connect(userInitiated: Bool = true) {", to: "Task {")
         XCTAssertTrue(slice(connect, from: "if userInitiated {", to: "}").contains("relayRetryGeneration &+= 1"))
         let body = slice(vm, from: "private func retrySilentSwitch(", to: "\n    }\n")
-        XCTAssertEqual(body.components(separatedBy: "guard generation == relayRetryGeneration else { return false }")
-            .count - 1, 2, "after the list and after the settle")
-        let ending = try XCTUnwrap(body.range(of: "await finishRebuild(event, retry)"))
-        let fence = try XCTUnwrap(body.range(of:
-            "guard generation == relayRetryGeneration else { return flagsOwnedElsewhere }"))
+        let fence = "guard generation == relayRetryGeneration else { return }"
+        XCTAssertEqual(body.components(separatedBy: fence).count - 1, 3,
+                       "after the list, after the settle and after the retry's rebuild")
+        let ending = try XCTUnwrap(body.range(of: "let event = await rebuildLive("))
+        let last = try XCTUnwrap(body.range(of: fence, options: .backwards))
         let counted = try XCTUnwrap(body.range(of: "liveSwitchRetryCounts.settle(answered: event == .newPeerHandshaked)"))
-        XCTAssertLessThan(ending.lowerBound, fence.lowerBound)
-        XCTAssertLessThan(fence.lowerBound, counted.lowerBound, "a retry the user ended is counted")
+        XCTAssertLessThan(ending.lowerBound, last.lowerBound)
+        XCTAssertLessThan(last.lowerBound, counted.lowerBound, "a retry the user ended is counted")
         XCTAssertEqual(vm.components(separatedBy: "liveSwitchRetryCounts.settle(").count - 1, 1)
     }
 
