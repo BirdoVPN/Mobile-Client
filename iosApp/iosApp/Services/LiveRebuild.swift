@@ -303,6 +303,26 @@ enum LiveRebuildFollowUp: Equatable {
     /// FAIL CLOSED: keep the session and the armed rule; the heartbeat / breaker
     /// own recovery, the user is told traffic is blocked until then.
     case stayFailedClosed(persistedProfileIsOld: Bool)
+
+    /// MR-2373, review of #674 L2: whether the NEW peer is the session once
+    /// this follow-up has run, so the session's BirdoShield gate becomes the
+    /// one the NEW request was built under (`VPNConnectionConfig.dialedShieldGate`).
+    /// `VpnViewModel.finishRebuild` reads it; it never sets the gate by hand.
+    ///
+    /// Exhaustive on purpose (no `default`): a follow-up added later cannot
+    /// compile until someone has decided whose session it leaves.
+    var sessionIsNewPeer: Bool {
+        switch self {
+        // The new peer handshaked; the OS re-dials the persisted NEW profile
+        // under the still-armed rule; or the restore failed with the NEW
+        // profile persisted, and the new key is adopted.
+        case .commitNew, .handOffToOnDemandRedial, .stayFailedClosed(persistedProfileIsOld: false):
+            return true
+        // Nothing was swapped, or the OLD profile is back (or still persisted).
+        case .nothing, .releaseNewKey, .revertToOld, .stayFailedClosed(persistedProfileIsOld: true):
+            return false
+        }
+    }
 }
 
 enum LiveRebuildDirective: Equatable {

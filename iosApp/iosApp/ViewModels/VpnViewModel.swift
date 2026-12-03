@@ -160,6 +160,15 @@ final class VpnViewModel: ObservableObject {
     /// UI never paints the Connected dot on a server the user merely tapped. nil
     /// unless a live session exists. (Review #3 — the live-switch truth fix.)
     @Published private(set) var connectedServerId: String?
+    /// MR-2373: the BirdoShield FLEET gate the current session was dialled
+    /// under (`VPNConnectionConfig.dialedShieldGate`), or nil when it is not
+    /// known. A gate the server flips while connected does not re-dial (owner
+    /// 2026-11-20); VPN Settings reads this to say "Applies when you next
+    /// connect" (`BirdoShieldGate.row(preference:available:customDns:sessionGate:)`).
+    /// Written only through `setSessionShieldGate`, which also persists it with
+    /// the session's key, and restored at launch for the restored key (review
+    /// of #674, M1: the tunnel extension outlives the app).
+    @Published private(set) var sessionShieldGate: Bool?
     /// The live Multi-Hop session, if any — nil for single-hop sessions.
     /// Drives Home's "Protected · Multi-Hop" surfaces (status pill, server
     /// card, globe focus) and forces the rebuild paths to preserve — or
@@ -461,6 +470,10 @@ final class VpnViewModel: ObservableObject {
         keptRoute = UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)
             .flatMap { try? JSONDecoder().decode(HeartbeatRoute.self, from: $0) }
             .flatMap { $0.keyId == restoredKeyId ? $0 : nil }
+        // MR-2373 (review of #674, M1): and the BirdoShield gate THAT session
+        // was dialled under, so VPN Settings keeps its note after a relaunch.
+        // Bound to the restored key: any other session reads unknown.
+        sessionShieldGate = BirdoShieldGate.SessionGateRecord.restore(keyId: activeKeyId)
 
         // Observe VPN status
         vpnManager.onStatusChange = { [weak self] status in
@@ -729,6 +742,7 @@ final class VpnViewModel: ObservableObject {
                     releaseServerSlot()
                     throw error
                 }
+                setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
                 // quantumActive: only when a true bilateral ML-KEM PSK was
                 // actually derived for this connection.
                 applyUpdateAdvisory(config.clientUpdate)
@@ -915,6 +929,7 @@ final class VpnViewModel: ObservableObject {
                 // downgrade) and Home renders the route that actually exists.
                 activeMultiHop = MultiHopSession(entry: entry, exit: exit,
                                                  route: confirmed.route)
+                setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
             } catch {
                 // The peer exists but is unusable (unconfirmed/mismatched
                 // route, or local tunnel setup failed): release it or it holds
@@ -1698,6 +1713,7 @@ final class VpnViewModel: ObservableObject {
         quantumActive = false
         connectedSince = nil
         connectedServerId = nil
+        setSessionShieldGate(nil, keyId: nil)
         activeMultiHop = nil
         isSwitching = false
         bytesReceived = 0
@@ -2002,6 +2018,14 @@ final class VpnViewModel: ObservableObject {
             // session clears it (handleStatusChange, resetSessionState).
             if HandshakeArm.restoresPeerInPlace(followUp) {
                 revertRestoredPeerAwaitingConnected = true
+            }
+            // MR-2373 (review of #674, L2): DERIVED from the table as well.
+            // Every ending that leaves the NEW peer as the session (a commit,
+            // the OS re-dialling the persisted new profile, failing closed on
+            // the new key) carries the gate the NEW request was built under,
+            // persisted with the new key; every other ending keeps the old one.
+            if followUp.sessionIsNewPeer {
+                setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)
             }
             switch followUp {
             case .nothing:
@@ -2479,6 +2503,9 @@ final class VpnViewModel: ObservableObject {
         } else {
             defaults.removeObject(forKey: Self.lastKeyIdDefaultsKey)
             defaults.removeObject(forKey: Self.lastRouteDefaultsKey)
+            // MR-2373 (review of #674, M1): no session handle, so the persisted
+            // gate describes no session a relaunch could adopt.
+            BirdoShieldGate.SessionGateRecord.clear()
         }
     }
 
@@ -2542,6 +2569,15 @@ final class VpnViewModel: ObservableObject {
         debugLog("[VpnViewModel] heartbeat: the session's route is back after a cold start (%@)",
                  route.isPair ? "pair" : "single")
         return .known
+    }
+
+    /// MR-2373: the BirdoShield gate of the session `keyId` names, in memory
+    /// for VPN Settings and persisted with that key (review of #674, M1), so a
+    /// relaunch under the same live tunnel still shows "Applies when you next
+    /// connect". `nil` forgets both.
+    private func setSessionShieldGate(_ gate: Bool?, keyId: String?) {
+        sessionShieldGate = gate
+        BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)
     }
 
     /// Fire-and-forget `DELETE /vpn/connections/{keyId}`. Best effort: if the
@@ -2984,6 +3020,10 @@ final class VpnViewModel: ObservableObject {
             activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: route ?? "")
             connectedServerId = entry.id
         }
+        // MR-2373 (review of #674, N1): the 4th tunnel start. The session is
+        // the new key's now, dialled under the gate its own request read, and
+        // that gate is persisted with the new key, as at every other start.
+        setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
         applyUpdateAdvisory(config.clientUpdate)
         deviceNotice = config.deviceNotice?.text == nil ? nil : config.deviceNotice
         quantumActive = BirdoPQManager.shared.currentMode == .bilateral
