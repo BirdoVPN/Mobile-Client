@@ -153,10 +153,14 @@ enum RelayRetry {
 
     /// `next`, behind the budget: the choice with the retry taken, or nil
     /// with the budget untouched (already spent, or no relay qualifies).
+    /// MR-2624: `cached` is `next`'s, for a live switch's retry
+    /// (`LiveSwitchRetry.plan`).
     static func plan<S: RelayRetryCandidate>(after failedId: String, in list: [S],
+                                             cached: [S]? = nil,
                                              origin: SelectionOrigin,
                                              budget: inout RelayRetryBudget) -> Choice<S>? {
-        guard !budget.spent, let choice = next(after: failedId, in: list, origin: origin) else { return nil }
+        guard !budget.spent,
+              let choice = next(after: failedId, in: list, cached: cached, origin: origin) else { return nil }
         _ = budget.take(leaving: failedId)
         return choice
     }
