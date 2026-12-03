@@ -303,6 +303,26 @@ enum LiveRebuildFollowUp: Equatable {
     /// FAIL CLOSED: keep the session and the armed rule; the heartbeat / breaker
     /// own recovery, the user is told traffic is blocked until then.
     case stayFailedClosed(persistedProfileIsOld: Bool)
+
+    /// MR-2373, review of #674 L2: whether the NEW peer is the session once
+    /// this follow-up has run, so the session's BirdoShield gate becomes the
+    /// one the NEW request was built under (`VPNConnectionConfig.dialedShieldGate`).
+    /// `VpnViewModel.finishRebuild` reads it; it never sets the gate by hand.
+    ///
+    /// Exhaustive on purpose (no `default`): a follow-up added later cannot
+    /// compile until someone has decided whose session it leaves.
+    var sessionIsNewPeer: Bool {
+        switch self {
+        // The new peer handshaked; the OS re-dials the persisted NEW profile
+        // under the still-armed rule; or the restore failed with the NEW
+        // profile persisted, and the new key is adopted.
+        case .commitNew, .handOffToOnDemandRedial, .stayFailedClosed(persistedProfileIsOld: false):
+            return true
+        // Nothing was swapped, or the OLD profile is back (or still persisted).
+        case .nothing, .releaseNewKey, .revertToOld, .stayFailedClosed(persistedProfileIsOld: true):
+            return false
+        }
+    }
 }
 
 enum LiveRebuildDirective: Equatable {
@@ -446,16 +466,60 @@ enum HandshakeArm {
         }
     }
 
+    /// Is the on-demand rule of the session under this `.connected` ALREADY
+    /// armed? (Review of #634, generalising #351's restored peer.) Then the
+    /// session must fail CLOSED when it does not handshake: the no-handshake
+    /// teardown persists on-demand OFF and deletes the key, so traffic would
+    /// leave unprotected the moment a network is back.
+    ///
+    /// That covers a peer this client restored in place (#351), the end of
+    /// any `.reasserting` of a session that was up (its rule was armed after
+    /// its first handshake), and the system's own re-dial of a dropped session
+    /// (only an armed rule re-dials). Only a FRESH dial may fail open: the
+    /// app's own connect saves its profile with on-demand OFF, so its rule is
+    /// never armed at its `.connected`.
+    ///
+    /// - Parameters:
+    ///   - peerWasRestoredInPlace: #351's marker for a live rebuild's revert.
+    ///   - onDemandRuleArmed: the profile holds an enabled on-demand Connect
+    ///     rule at this `.connected` (`KillSwitchSystemState.redialsOnDrop`).
+    static func ruleAlreadyArmed(peerWasRestoredInPlace: Bool, onDemandRuleArmed: Bool) -> Bool {
+        peerWasRestoredInPlace || onDemandRuleArmed
+    }
+
     /// The verdict when the probe ends with no inbound bytes. The order of the
     /// tests is the order of the evidence: a window that was not spent proves
     /// nothing at all, so it is answered before anything is decided about the
-    /// peer.
-    static func noHandshakeOutcome(peerWasRestoredInPlace: Bool,
+    /// peer. A session whose rule is already armed (`ruleAlreadyArmed`) never
+    /// reaches the fail-open, however long it waited.
+    static func noHandshakeOutcome(ruleAlreadyArmed: Bool,
                                    elapsed: Duration,
                                    window: Duration) -> HandshakeArmOutcome {
         if elapsed < window { return .inconclusive }
-        if peerWasRestoredInPlace { return .keepSessionFailClosed }
+        if ruleAlreadyArmed { return .keepSessionFailClosed }
         return .tearDownFailOpen
+    }
+
+    /// The arm has just seen inbound bytes: may it put the on-demand rule on
+    /// NOW? (Review of #634.) Its stats sample is an `await`, and the app can
+    /// start stopping the session inside it: every stop of the app's own
+    /// either clears `isConnected` synchronously (`resetSessionState`: a
+    /// disconnect, sign-out, the breaker's fail-open) or raises
+    /// `isTearingDownForRedial` before `VPNManager.disconnect()` (the
+    /// disconnect-first rebuild, the Multi-Hop dial over a live session, the
+    /// sibling-relay retry). That disconnect deletes the keys and saves
+    /// on-demand OFF, and stops the tunnel only once the save lands, so
+    /// NEVPNStatus still reads `.connected`; an arm in that window saved
+    /// on-demand ON after it, and iOS re-dialled a profile with no keys
+    /// until the breaker failed it open.
+    ///
+    /// A LIVE rebuild is deliberately not a reason to skip: it keeps the
+    /// session and never arms the rule itself (`finishRebuild`'s
+    /// `.commitNew`), so an arm still waiting for a fresh dial's first
+    /// handshake when a switch or a settings change began is the only thing
+    /// that will ever arm that session's rule.
+    static func mayArmRule(sessionUp: Bool, tearingDownForRedial: Bool) -> Bool {
+        sessionUp && !tearingDownForRedial
     }
 }
 
@@ -468,11 +532,13 @@ enum HandshakeArmOutcome: Equatable {
     /// one — nothing re-dials a tunnel that was never armed, and the user is
     /// told which server did not answer.
     case tearDownFailOpen
-    /// The peer under this `.connected` was RESTORED in place (#351). Keep the
-    /// session and the armed on-demand rule exactly as they are and tell the
-    /// user traffic is blocked: the extension's liveness check, the armed
-    /// rule's re-dial and then the circuit breaker are the recovery, which is
-    /// the same escape `LiveRebuildFollowUp.stayFailedClosed` relies on.
+    /// The session under this `.connected` already had its on-demand rule
+    /// armed (`HandshakeArm.ruleAlreadyArmed`: a peer RESTORED in place, #351;
+    /// the end of a reassert; the system's re-dial of a drop). Keep the
+    /// session and the armed rule exactly as they are and tell the user
+    /// traffic is blocked: the extension's liveness check, the armed rule's
+    /// re-dial and then the circuit breaker are the recovery, which is the
+    /// same escape `LiveRebuildFollowUp.stayFailedClosed` relies on.
     case keepSessionFailClosed
     /// The probe returned without spending its window (a cancelled task, whose
     /// `CancellationError` the caller's `try?` eats). It has proved nothing, so
@@ -495,7 +561,7 @@ enum HandshakeArmOutcome: Equatable {
 /// the thing that clears it.
 ///
 /// `isTearingDownForRedial` is the flag that survives those transitions. It is
-/// owned by the two teardown sites in `RedialTeardownSite` and read only here.
+/// owned by the teardown sites in `RedialTeardownSite` and read only here.
 enum TunnelDialGate {
     /// Why a dial is refused. A raw-valued, `CaseIterable` enum rather than a
     /// bare Bool so BirdoVPNTests can enumerate the blocking states and a new
@@ -533,6 +599,49 @@ enum TunnelDialGate {
     }
 }
 
+/// Review of #634 (MR-2371): what a settings change does to the tunnel right
+/// now. `VpnViewModel.reapplySettings()` used to RETURN whenever the tunnel
+/// was busy (a dial, a reassert, a rebuild, a teardown, a blip already
+/// running) or being brought back, and the change was lost until the next
+/// connect. Now it waits and is applied once the session is up, proven and
+/// idle again (`mayApplyQueued`).
+enum SettingsReapplyGate {
+    enum Decision: Equatable, Sendable {
+        /// Rebuild the live tunnel now.
+        case apply
+        /// Keep it for later (`VpnViewModel.reapplyQueued`).
+        case queue
+        /// No session: the next dial reads the settings anyway.
+        case ignore
+    }
+
+    /// - Parameters:
+    ///   - dialGateOpen: `TunnelDialGate.mayStartDial` for the tunnel as it is.
+    ///   - isReapplying: a settings blip is already running; it may have read
+    ///     the settings before this change.
+    static func decide(isConnected: Bool,
+                       isReconnecting: Bool,
+                       dialGateOpen: Bool,
+                       isReapplying: Bool) -> Decision {
+        // The session is being brought back (a reassert, the system's re-dial
+        // of a drop): the change waits for it.
+        if isReconnecting { return .queue }
+        guard isConnected else { return .ignore }
+        if !dialGateOpen || isReapplying { return .queue }
+        return .apply
+    }
+
+    /// A queued change is applied once the session is up AND proven, nothing
+    /// is bringing it back, and nothing else is changing it.
+    static func mayApplyQueued(queued: Bool,
+                               isProtected: Bool,
+                               isReconnecting: Bool,
+                               dialGateOpen: Bool,
+                               isReapplying: Bool) -> Bool {
+        queued && isProtected && !isReconnecting && dialGateOpen && !isReapplying
+    }
+}
+
 /// Every entry point in this client that can START or CHANGE a tunnel.
 ///
 /// An inventory, pinned by a test, because #336's finding is that a guard
@@ -554,9 +663,9 @@ enum TunnelDialEntryPoint: String, CaseIterable {
     case autoConnectIfEnabled
 }
 
-/// Every place that stops a LIVE tunnel and then re-dials it: the two sides of
-/// the twin the #351 guard has to cover. Guarding one and not the other is the
-/// #336 shape exactly — and the shape #350's own review noted was left open.
+/// Every place that stops a LIVE tunnel and then re-dials it: the sites the
+/// #351 guard has to cover. Guarding one and not the other is the #336 shape
+/// exactly — and the shape #350's own review noted was left open.
 enum RedialTeardownSite: String, CaseIterable {
     /// `VpnViewModel.connectMultiHop` over a live session — the one live
     /// rebuild deliberately NOT done in place (the node-agent's
@@ -565,4 +674,139 @@ enum RedialTeardownSite: String, CaseIterable {
     /// `VpnViewModel.legacyRebuild` — the pre-#159 disconnect-first rebuild,
     /// reached only when the SERVER cannot defer this device's key.
     case legacyRebuild
+    /// `VpnViewModel.retryOnAnotherRelay` — the one automatic retry after a
+    /// fresh dial never handshaked (A-H15 #549, widened by MR-2212). It held
+    /// the flag since #549 without being listed here.
+    case relayRetry
+}
+
+// MARK: - MR-2624: a live switch's one retry (owner, 2026-12-02)
+//
+// Here, not in RelayRetry.swift: that file is also compiled into the
+// PacketTunnel extension (MR-2524), which has none of this file's types.
+
+/// MR-2624: what an in-place live rebuild (`VpnViewModel.rebuildLive`) was
+/// started for. Only a switch the user made gets the one retry
+/// (`LiveSwitchRetry.applies`): a settings change rebuilds the same route and
+/// is never a switch, and the retry's own rebuild never retries again.
+enum LiveRebuildCause: String, Equatable, Sendable, CaseIterable {
+    /// A tap on another server while connected (`VpnViewModel.selectServerLive`).
+    case serverSwitch
+    /// A settings change rebuilt the same route (`VpnViewModel.reapplySettings`).
+    case settingsReapply
+    /// The one retry of a switch whose new server never answered.
+    case switchRetry
+}
+
+/// MR-2624 (owner, 2026-12-02, "Retry once, same country"): a live IN-PLACE
+/// switch whose NEW server never answers its first handshake gets exactly ONE
+/// retry, on another eligible server in the SAME country as the server
+/// switched TO; never abroad. With nothing eligible there, no retry, and the
+/// switch ends as it did before: the previous location kept, with
+/// `revertedMessage`. The rule of a fresh connect (MR-2514), Desktop and
+/// Android (Mobile #675, MR-2595 L2).
+///
+/// Unlike Android, iOS swaps the previous peer back first
+/// (`LiveRebuildFollowUp.revertToOld`), and the retry starts from there:
+///   * its requests go through the tunnel, which needs a peer that answers;
+///   * it is an in-place rebuild like the switch itself, deferring the same
+///     key, so a retry server that is silent too is swapped back the same way.
+/// So the session never stops: with the kill switch ON the block holds from
+/// the no-answer through the retry, and with it OFF nothing is forced on
+/// (`directive`). And the server the session rides again is never the
+/// retry's target (`plan`).
+///
+/// Foundation-only, pinned by LiveSwitchRetryTests; `VpnViewModel` carries
+/// it out (`retrySilentSwitch`).
+enum LiveSwitchRetry {
+    /// The switch's ending when its new server did not answer and no retry
+    /// ran, or the retry's server did not answer either: today's words.
+    static let revertedMessage = "Couldn't reach that server. You're still connected to your previous location."
+
+    /// Does a live rebuild that ended on `event`, with the previous peer back
+    /// on the session, get the one retry? Only a single-hop switch the user
+    /// made whose NEW peer never answered. Not a refused swap (this device's
+    /// own failure, not a no-answer), not a settings change (never a switch),
+    /// not the retry itself (one only), never Multi-Hop (the pair is the
+    /// user's to choose).
+    static func applies(after event: LiveRebuildEvent, cause: LiveRebuildCause, multiHop: Bool) -> Bool {
+        event == .newPeerSilent && cause == .serverSwitch && !multiHop
+    }
+
+    /// The retry's target, with the one allowance taken, or nil with the
+    /// allowance untouched: already spent, no `fresh` list (a list already
+    /// held is never used), or nothing qualifies.
+    ///
+    /// The rule is `RelayRetry.next`'s for a location the user picked,
+    /// whoever picked `switchedTo`: the same city first, then the best other
+    /// server in the same country, online and open to this plan; a server
+    /// the fresh list no longer carries keeps its country from `cached`, the
+    /// list the switch was chosen from. Never `current`, the server the
+    /// session rides again: staying there is what the switch's ending gives.
+    static func plan<S: RelayRetryCandidate>(after switchedTo: String, leaving current: String?,
+                                             fresh: [S]?, cached: [S]?,
+                                             budget: inout RelayRetryBudget) -> RelayRetry.Choice<S>? {
+        guard let fresh else { return nil }
+        let others = fresh.filter { $0.id != current }
+        let known = cached?.filter { $0.id != current }
+        return RelayRetry.plan(after: switchedTo, in: others, cached: known, origin: .user, budget: &budget)
+    }
+
+    /// Review of #689 (F2, F3): is the session up still the one the retry was
+    /// planned for, the previous peer the revert put back (`ridingKey`),
+    /// single-hop? A Multi-Hop dial or the heartbeat's move can replace it
+    /// inside the retry's list wait without moving the generation. Then the
+    /// retry neither dials (a pair rebuilt to one hop, a revert labelled with
+    /// the wrong server) nor speaks over whatever owns the session now.
+    static func ridesPlannedSession(activeKeyId: String?, ridingKey: String, multiHop: Bool) -> Bool {
+        activeKeyId == ridingKey && !multiHop
+    }
+
+    /// The table a rebuild's ending is read from. A user's switch and a
+    /// settings change keep `LiveRebuildPolicy` exactly. The retry never
+    /// stops the tunnel: where a switch would go disconnect-first (the
+    /// server does not know, or will not defer, the key the session rides),
+    /// the retry keeps the session on the previous peer and releases only a
+    /// key it minted.
+    static func directive(for event: LiveRebuildEvent, cause: LiveRebuildCause) -> LiveRebuildDirective {
+        let directive = LiveRebuildPolicy.directive(for: event)
+        guard cause == .switchRetry, case .legacyDisconnectFirst(let releaseNewKeyFirst) = directive else {
+            return directive
+        }
+        return .keepSession(releaseNewKeyFirst ? .releaseNewKey : .nothing)
+    }
+
+    /// The one line for the retry's decision: a count, a reach class or a
+    /// reason, never a server's id, name, city, country or address.
+    /// - Parameters:
+    ///   - alreadySpent: the allowance was spent before this decision.
+    ///   - listed: a fresh server list came in time.
+    ///   - sessionUp: the session could take a rebuild (nothing was planned
+    ///     when it could not).
+    static func logLine<S: RelayRetryCandidate>(for choice: RelayRetry.Choice<S>?, alreadySpent: Bool,
+                                                listed: Bool, sessionUp: Bool) -> String {
+        let head = "[RelayRetry] live switch, no handshake:"
+        if let choice { return "\(head) automatic retry 1 of 1 (\(choice.reach.rawValue))" }
+        if !sessionUp { return "\(head) the session cannot take a retry (0 of 1)" }
+        if alreadySpent { return "\(head) the automatic retry is spent (1 of 1)" }
+        if !listed { return "\(head) no fresh server list, no retry (0 of 1)" }
+        return "\(head) no server in its country qualifies (0 of 1)"
+    }
+}
+
+/// MR-2624: how many live-switch retries ran and how many answered, for the
+/// log. Counted when a retry ENDS, never when a disconnect, a sign-out or a
+/// deletion ended it first (Android #675, review L4). Memory only.
+struct LiveSwitchRetryCounts: Equatable, Sendable {
+    private(set) var made = 0
+    private(set) var answered = 0
+
+    init() {}
+
+    /// Count one retry that ended, and return the line that says so.
+    mutating func settle(answered didAnswer: Bool) -> String {
+        made += 1
+        if didAnswer { answered += 1 }
+        return "[RelayRetry] live switch retry ended: answered=\(didAnswer ? 1 : 0) (\(answered) of \(made) answered)"
+    }
 }

@@ -124,6 +124,13 @@ extension RefreshBody: CredentialRedacting {
     }
 }
 
+/// MR-2532: the tokens a sign-out ends on the server (RefreshAnswer.swift).
+extension SignOutTokens: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("accessToken", Redaction.optional(accessToken)), ("refreshToken", Redaction.optional(refreshToken))]
+    }
+}
+
 // MARK: - Sign-in responses
 
 extension TokenPairDTO: CredentialRedacting {
@@ -218,6 +225,8 @@ extension VPNConnectionConfig: CredentialRedacting {
             ("quantumEnabled", Redaction.plain(quantumEnabled)),
             ("rosenpassPublicKey", Redaction.optional(rosenpassPublicKey)),
             ("rosenpassEndpoint", Redaction.plain(rosenpassEndpoint)),
+            // MR-2597: public by design, still never printed.
+            ("pqKeyConfirmTag", pqKeyConfirmTag.description),
             ("clientUpdate", Redaction.plain(clientUpdate)),
             ("multiHop", Redaction.plain(multiHop)),
         ]
@@ -291,5 +300,22 @@ extension RotationFlow: CredentialRedacting {
             ("saved", "\(saved)"),
             ("notice", Redaction.plain(notice)),
         ]
+    }
+}
+
+// MARK: - Post-quantum (MR-2287)
+
+extension PQDecapsulationPlan: CredentialRedacting {
+    /// The server's per-connect nonce is the HKDF info of this session's PSK:
+    /// printed as present, never as bytes. The ciphertext prints as its length.
+    var redactedFields: [(label: String, value: String)] {
+        switch self {
+        case .classical:
+            return [("plan", "classical")]
+        case .derive(let ciphertext, _, let confirmTag):
+            // MR-2597: the key-confirmation tag, present or absent, never as bytes.
+            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker),
+                    ("confirmTag", confirmTag == nil ? "absent" : Redaction.marker)]
+        }
     }
 }

@@ -60,8 +60,10 @@ final class APIClient: @unchecked Sendable {
     private let encoder: JSONEncoder
 
     /// Single in-flight refresh task. Concurrent 401s await the same task
-    /// instead of racing each other or retrying with the stale token.
-    private let refreshActor = RefreshCoordinator()
+    /// instead of racing each other or retrying with the stale token. While
+    /// the server's wait or a backoff runs (MR-1771, MR-2500), a refresh is
+    /// not sent and fails with the status that started the wait.
+    private let refreshActor = RefreshCoordinator(heldError: { APIError.httpError($0) })
 
     /// Monotonic session generation. `invalidateSession()` (called by
     /// AuthViewModel.completeLocalLogout) bumps it; an in-flight refresh
@@ -69,6 +71,10 @@ final class APIClient: @unchecked Sendable {
     /// tokens if it changed — fencing ALL post-logout writes so a refresh that
     /// lands AFTER sign-out can never resurrect the wiped session (finding #1).
     private let sessionGeneration = SessionGeneration()
+
+    /// MR-2581: the refresh token the server last answered 401 to while it was
+    /// the stored one, so a sign-out for that 401 spares a pair stored after it.
+    private let deadRefreshToken = DeadRefreshToken()
 
     /// Memoised device identity — see `deviceContext()`. Idempotent, so a
     /// concurrent double-COMPUTE simply recomputes the same value — but the
@@ -106,6 +112,8 @@ final class APIClient: @unchecked Sendable {
         config.httpAdditionalHeaders = [
             "User-Agent": ClientIdentity.userAgent(version: kBirdoClientVersion),
             "X-Desktop-Client": ClientIdentity.clientHeaderValue,
+            // MR-197 / MR-1754: the contract version this build speaks.
+            "X-Birdo-Contract": ClientIdentity.contractVersion,
         ]
         // SEC: Disable HTTP cookies + URL cache so auth headers and JSON
         // bodies aren't persisted to disk between launches.
@@ -368,18 +376,49 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// Best-effort server-side session revocation — `POST /auth/logout`.
-    /// Never throws: local sign-out proceeds regardless. Takes the bearer
-    /// token explicitly because the caller clears the keychain synchronously
-    /// right after firing this (the stored token would already be gone).
-    func logout(bearerToken: String?) async {
-        guard let token = bearerToken, !token.isEmpty else { return }
+    /// Never throws: local sign-out proceeds regardless. Takes the tokens
+    /// explicitly because the caller clears the keychain synchronously right
+    /// after firing this (the stored ones would already be gone).
+    ///
+    /// MR-2532: it NEVER refreshes (`SignOutRevocation`). The bearer goes only
+    /// while the access token is usable; otherwise, or when the bearer is
+    /// answered 401, the refresh token goes in the body, as /auth/refresh takes
+    /// it, and the server revokes exactly that session and issues nothing. It
+    /// used to send the bearer alone: an expired access token (an hour after
+    /// the last request) got a 401 and the session lived on the server until it
+    /// expired.
+    func signOut(_ tokens: SignOutTokens) async {
+        switch SignOutRevocation.plan(for: tokens, now: Date()) {
+        case .nothing:
+            return
+        case .refreshToken:
+            break
+        case .bearerThenRefreshTokenOn401:
+            let status = await postLogout(bearer: tokens.accessToken, refreshToken: nil)
+            guard SignOutRevocation.refreshTokenAfterBearer(status: status,
+                                                            hasRefreshToken: !(tokens.refreshToken ?? "").isEmpty) else {
+                return
+            }
+        }
+        _ = await postLogout(bearer: nil, refreshToken: tokens.refreshToken)
+    }
+
+    /// One `POST /auth/logout`: the HTTP status, or nil with no answer. The
+    /// client header comes from the session configuration, as for every call.
+    private func postLogout(bearer: String?, refreshToken: String?) async -> Int? {
         guard let url = URL(string: "/auth/logout", relativeTo: baseURL),
-              url.scheme?.lowercased() == "https" else { return }
+              url.scheme?.lowercased() == "https" else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        _ = try? await session.data(for: request)
+        if let bearer, !bearer.isEmpty {
+            request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        }
+        if let refreshToken, !refreshToken.isEmpty {
+            request.httpBody = try? encoder.encode(RefreshBody(refresh_token: refreshToken))
+        }
+        guard let answer = try? await session.data(for: request) else { return nil }
+        return (answer.1 as? HTTPURLResponse)?.statusCode
     }
 
     /// Shared response handling for `/auth/login/desktop`,
@@ -621,9 +660,16 @@ final class APIClient: @unchecked Sendable {
     ///
     /// Owner 2026-11-13: ANDed with the last-known fleet gate, so a preference
     /// set while the gate was on is not sent while it is off or not known.
-    private static var dnsFilteringEnabled: Bool {
-        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey)
-            && UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
+    private static func dnsFilteringEnabled(gateOn: Bool) -> Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey) && gateOn
+    }
+
+    /// The last-known BirdoShield FLEET gate (`ConnectWire.dnsFilteringGateDefaultsKey`),
+    /// read ONCE per connect request: the body is built under it and the
+    /// returned config carries it (`VPNConnectionConfig.dialedShieldGate`,
+    /// MR-2373), so the session knows which gate it was dialled under.
+    private static var dnsFilteringGateOn: Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
     }
 
     /// `rebuildOf`: the server-side key the LIVE tunnel is riding (Mobile-Client
@@ -653,11 +699,17 @@ final class APIClient: @unchecked Sendable {
         if quantumEnabled && pqPk == nil {
             throw APIError.quantumKeyUnavailable
         }
+        // MR-2374: a request that ends before it returns a config (refused,
+        // failed, undecodable) takes its pair with it; one that returns hands
+        // the key to the config, and the dial ends the pair from there.
+        var pairHandedToConfig = false
+        defer { if !pairHandedToConfig { BirdoPQManager.shared.discardHandOff(publicKey: pqPk) } }
         // BirdoShield (D18): per-device DNS filtering, OFF unless the user
         // switched it on (SettingsViewModel persists the same key). Read
         // the raw store at dial time, like quantum above, so the flag a
         // reconnect carries is the one the user set — not a stale VM copy.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         // AUDIT-M-DRIFT: the field is `serverNodeId` (ConnectDto), not `serverId`.
@@ -699,6 +751,9 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
+        config.pqUploadedKey = pqPk
+        pairHandedToConfig = true
         return config
     }
 
@@ -720,8 +775,12 @@ final class APIClient: @unchecked Sendable {
         if quantumEnabled && pqPk == nil {
             throw APIError.quantumKeyUnavailable
         }
+        // MR-2374: see getConnectConfig.
+        var pairHandedToConfig = false
+        defer { if !pairHandedToConfig { BirdoPQManager.shared.discardHandOff(publicKey: pqPk) } }
         // BirdoShield (D18) — the multi-hop twin of getConnectConfig's read.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         let body = try encoder.encode(
@@ -757,7 +816,35 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
+        config.pqUploadedKey = pqPk
+        pairHandedToConfig = true
         return config
+    }
+
+    /// The access token on file, for a sign-out that must read it before the
+    /// keychain wipe (MR-2532, `releasePeerForSignOut`).
+    var storedAccessToken: String? { keychain.accessToken }
+
+    /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
+    /// sign-out's peer release. ONE `DELETE /vpn/connections/{keyId}` with
+    /// `bearer`, never a refresh on its 401, at most
+    /// `SignOutRevocation.peerReleaseTimeout`. Nothing is sent when `bearer`
+    /// is already unusable (expired, or none): the server's stale-connection
+    /// sweep frees the slot in about 5-10 minutes. A refresh here could
+    /// replay a token a lost refresh already consumed, which the server reads
+    /// as theft and answers by revoking every session and every WireGuard
+    /// peer of the account. Never throws.
+    func releasePeerForSignOut(keyId: String, bearer: String?) async {
+        guard SignOutRevocation.releasesPeer(bearer: bearer, now: Date()), let bearer else { return }
+        let encoded = keyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? keyId
+        guard let url = URL(string: "/vpn/connections/\(encoded)", relativeTo: baseURL),
+              url.scheme?.lowercased() == "https" else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = SignOutRevocation.peerReleaseTimeout
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        _ = try? await session.data(for: request)
     }
 
     /// Release the server-side WireGuard peer for a connection. The backend keeps
@@ -947,13 +1034,47 @@ final class APIClient: @unchecked Sendable {
     /// keychain.clear(): it bumps the session generation so a refresh whose
     /// network call was already in flight drops its rotated pair instead of
     /// re-persisting valid tokens over the wiped keychain (finding #1).
+    /// The session's refresh wait, backoff and retry owed go with it (L1,
+    /// `RefreshCoordinator.forgetSession`).
     func invalidateSession() async {
         await sessionGeneration.bump()
+        await refreshActor.forgetSession()
+    }
+
+    /// L1 (review of #653): a sign-in stored a new session's pair. It owes
+    /// nothing to a refresh wait, a backoff or a retry the last session earned,
+    /// with or without a sign-out first. AuthViewModel calls this right after
+    /// each sign-in's keychain save, before the session's first request.
+    func beginSession() async {
+        await refreshActor.forgetSession()
     }
 
     // MARK: - Token Refresh
 
+    /// MR-1771 / MR-2500: the app came to the foreground. A refresh the server
+    /// held (429) or that is backing off (403, 5xx, no answer) is retried now,
+    /// with the same token and through the same single-flight coordinator,
+    /// once its wait is over: never sooner, and never on a timer. Nothing is
+    /// sent when no retry is owed. Throws what the refresh throws
+    /// (`.unauthorized` only for a 401).
+    func retryHeldRefresh() async throws {
+        // #671 review (MR-2580): coming to the foreground, a pair a refresh
+        // rotation could only keep in memory goes to the keychain, if it will
+        // take it now.
+        keychain.persistPendingSession()
+        guard await refreshActor.retryIsDue() else { return }
+        try await refreshActor.refresh { [weak self] in
+            try await self?.refreshTokens()
+        }
+    }
+
     private func refreshTokens() async throws {
+        // #671 review (MR-2580): a pair kept in memory goes in first, if the
+        // keychain takes it now. Then the token to present: the pair kept in
+        // memory, or the stored one, never one the fence marks spent
+        // (`SessionTokenVault`). A fenced token with nothing newer reads as
+        // none, so this throws before any request and the caller signs out.
+        keychain.persistPendingSession()
         guard let refresh = keychain.refreshToken else {
             throw APIError.unauthorized
         }
@@ -967,56 +1088,154 @@ final class APIClient: @unchecked Sendable {
         let body = try encoder.encode(RefreshBody(refresh_token: refresh))
         // Perform the refresh WITHOUT the generic error mapping so we can read
         // the raw HTTP status. Classification is load-bearing (finding #1b):
-        // only a definitive 401/403 from /auth/refresh may become .unauthorized
-        // (→ sign-out, keychain wipe); URLError / 429 / 5xx / pin-cancel are
-        // TRANSIENT and must propagate unchanged so a valid 30-day refresh token
-        // is KEPT and retried on the next cold start. (The backend's rotation
-        // grace window `refresh:rotated:{jti}` makes a retry after a lost
-        // response safe.)
-        let (data, http) = try await rawRefreshRequest(body: body)
+        // only a definitive 401 from /auth/refresh may become .unauthorized
+        // (→ sign-out, keychain wipe); URLError / 403 / 429 / 5xx / pin-cancel
+        // are TRANSIENT and must propagate as their own errors so a valid
+        // 30-day refresh token is KEPT, and presented again once the wait is
+        // over (MR-1771, MR-2500; RefreshAnswer.swift).
+        let answer: (Data, HTTPURLResponse)
+        do {
+            answer = try await rawRefreshRequest(body: body)
+        } catch {
+            // MR-2500: no answer at all (a timeout, no network, a TLS or pin
+            // failure). The token may well be good: keep it, and back off
+            // before it is presented again.
+            await refreshActor.backOff(serverWait: nil)
+            throw error
+        }
+        let (data, http) = answer
+        let tokens: RefreshTokensResponse
         switch RefreshAnswer.classify(status: http.statusCode,
-                                      retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After")) {
+                                      retryAfterHeader: http.value(forHTTPHeaderField: "Retry-After"),
+                                      body: data) {
         case .rotated:
-            break
-        case .dead:
-            throw APIError.unauthorized
-        case .keepSession(let retryAfter):
-            // MR-1771: a 429 (the route's rate limit, answered before the
-            // token is read) or a 5xx during a deploy window etc. The session
-            // is kept, and a server that said when to come back is not asked
-            // again before then.
-            if let retryAfter {
-                await refreshActor.hold(for: retryAfter)
+            // Lead decision L2 (2026-11-19): a 2xx whose pair cannot be read
+            // keeps the session and HOLDS like no answer at all, and its error
+            // surfaces; nothing retries before the wait is over. Before, it
+            // started the backoff over and held nothing, so every request's
+            // 401 sent the token again at once. Only a readable pair starts
+            // the backoff over.
+            do {
+                tokens = try decoder.decode(RefreshTokensResponse.self, from: data)
+            } catch {
+                await refreshActor.backOff(serverWait: nil)
+                throw error
             }
+            await refreshActor.reset()
+        case .dead:
+            await refreshActor.reset()
+            // MR-2581 (I5 of the #653 review): a 401 ends only the session it
+            // answered, as on Android. A sign-out may have landed while this
+            // refresh was on the wire, or a newer pair been stored (a sign-in,
+            // a number rotation's commit): then the token that died is not the
+            // stored one, nothing stored has ended, and the caller's retry
+            // uses whatever is stored now. Otherwise the dead token is recorded
+            // so the sign-out this 401 asks for (`logoutIfUnauthorized`) still
+            // spares a pair stored before it runs.
+            let generationAtAnswer = await sessionGeneration.current
+            guard generationAtAnswer == generationAtStart,
+                  keychain.refreshToken == refresh else {
+                return
+            }
+            deadRefreshToken.record(refresh)
+            throw APIError.unauthorized
+        case .refused:
+            // MR-1771: a 403 is not a verdict on the token (an infrastructure
+            // block answers it too). The session and the keychain stay, and
+            // the refresh backs off. The caller gets a transient 503, never
+            // the 403: an auth failure must not read as a server refusing a
+            // relay (lead, 2026-11-19; Android does the same).
+            await refreshActor.backOff(serverWait: nil)
+            throw APIError.httpError(503)
+        case .rateLimited(let retryAfter):
+            // MR-1771: the route's rate limit, answered before the token is
+            // read. The session is kept, and no refresh is sent before the
+            // server's wait is over.
+            await refreshActor.hold(for: retryAfter)
+            throw APIError.httpError(http.statusCode)
+        case .unavailable(let retryAfter):
+            // MR-2500: a 5xx (a deploy window, a session-store outage; once
+            // the server half of MR-2500 lands, also a rotation that failed
+            // and restored the token), a 426 or an unexpected status. The
+            // session is kept, and the refresh backs off, never sooner than a
+            // Retry-After the server sent (clamped to 1 s ... 60 s).
+            await refreshActor.backOff(serverWait: retryAfter)
             throw APIError.httpError(http.statusCode)
         }
-        let tokens = try decoder.decode(RefreshTokensResponse.self, from: data)
 
         // Compare-and-swap fence (finding #1): only persist if the session the
         // refresh belongs to still exists. Two things must hold —
         // (1) no logout invalidated the session while we were in flight
         //     (generation unchanged), and
-        // (2) the refresh token still on file is the SAME one we presented
-        //     (a concurrent clear() nils it; a concurrent successful refresh
-        //     would have rotated it).
-        // If either fails, drop the rotated pair silently — the caller's retry
-        // will use whatever token is now current (or fail as .unauthorized).
+        // (2) the refresh token on file is still the SAME one we presented (a
+        //     concurrent clear() removed it; a sign-in or another rotation
+        //     replaced it).
+        // #671 review (MR-2580; P1, P2): both are decided INSIDE the keychain's
+        // session lock, with the write (`KeychainService.saveRotation`,
+        // Android's `sessionLock`): a sign-out or a sign-in can no longer land
+        // between the check and the write, and what to do with a rotated pair
+        // nobody will hold is decided there too, never by an early return.
         let generationNow = await sessionGeneration.current
-        guard generationNow == generationAtStart,
-              keychain.refreshToken == refresh else {
-            return
-        }
         // The rotated refresh token replaces the old one; if the server omits
-        // it, the presented token remains current. A failed keychain write is a
-        // HARD failure (findings #433/#60): the server has already rotated the
-        // token, so proceeding on a half-written/unwritten pair would strand the
-        // client on a token it can never replay. Surface it so the retry does
-        // NOT run against a stale/blank Authorization header.
-        guard keychain.save(accessToken: tokens.accessToken,
-                            refreshToken: tokens.refreshToken ?? refresh,
-                            email: keychain.userEmail) else {
-            throw APIError.invalidResponse
+        // it, the presented token remains current. Answering with this pair
+        // spent `refresh` on the server, so it is never stored again.
+        switch keychain.saveRotation(accessToken: tokens.accessToken,
+                                     refreshToken: tokens.refreshToken ?? refresh,
+                                     expectingRefreshToken: refresh,
+                                     sessionEnded: generationNow != generationAtStart) {
+        case .stored, .keptInMemory:
+            // `.keptInMemory`: the keychain refused the pair. This process
+            // works on it in memory (so its requests do not 401 into another
+            // rotation), the spent token is fenced and never presented, and the
+            // pair is stored as soon as the keychain takes it.
+            // MR-2581: either way the session on file is alive.
+            deadRefreshToken.forget()
+            return
+        case .replaced:
+            // P2: a session other than the one this refresh renewed is stored
+            // (a sign-in since). Nothing was written, and the rotated pair is
+            // never revoked: the server ends that session and the device's
+            // older sign-ins; until web #960 D1 is fixed it can also end a
+            // later sign-in that shares `signedInAt` (native SSO), so nothing
+            // is revoked while a session is stored. The caller's retry uses
+            // that session.
+            return
+        case .ended:
+            // P2, P3 (MR-2532): the session this refresh renewed has ended (a
+            // sign-out landed while it was on the wire). Nothing was written.
+            // The rotated pair is a live session nobody holds, and the
+            // sign-out could only present the consumed token, which the server
+            // refuses without a reuse response. So it is revoked here with the
+            // refresh token it was handed, bearer-free (never a stored
+            // session's bearer: Android's M1), and never through a refresh.
+            // Whether a session is stored was decided by the vault under its
+            // lock (`.replaced` or `.ended`), never by the generation alone,
+            // whose bump runs after the wipe (review of #666, L3, L4), nor by
+            // a keychain read outside the lock: `.ended` also revokes when the
+            // generation moved and the wipe left the presented token stored.
+            Task.detached { [weak self] in
+                await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))
+            }
+            return
+        case .signedOut:
+            // P4: nothing durable could fence the spent token, so the session
+            // ends now rather than risk presenting it after a relaunch. The
+            // dropped pair is revoked with ITS OWN tokens, never the stored
+            // ones (#666's Android M1), with no refresh (MR-2532): the bearer
+            // while it is usable, its refresh token on a 401.
+            let dropped = tokens.accessToken
+            Task.detached { [weak self] in
+                await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))
+            }
+            throw APIError.unauthorized
         }
+    }
+
+    /// MR-2581: whether a sign-out for `.unauthorized` may wipe the session now
+    /// on file (`storedRefreshToken`): not when a newer pair was stored after
+    /// the refresh token that got the 401 (`DeadRefreshToken`).
+    func mayEndStoredSession(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayEndSession(stored: storedRefreshToken)
     }
 
     /// Fire `POST /auth/refresh` and return the raw body + response WITHOUT the
@@ -1262,8 +1481,8 @@ final class APIClient: @unchecked Sendable {
                 // expired" (finding #1b, spec §0: network errors / 5xx /
                 // timeouts KEEP the user logged in). refreshTokens() already
                 // maps the DEFINITIVE cases to .unauthorized (no stored token,
-                // or /auth/refresh returned 401/403); everything else (URLError,
-                // 5xx via .httpError, pin-cancel, CancellationError) stays its
+                // or /auth/refresh returned 401); everything else (URLError,
+                // 403/429/5xx via .httpError, pin-cancel, CancellationError) stays its
                 // original TRANSIENT type so logoutIfUnauthorized ignores it and
                 // keeps the still-valid 30-day refresh token.
                 throw error
@@ -1372,37 +1591,9 @@ final class APIClient: @unchecked Sendable {
 }
 
 // MARK: - Refresh Coordinator
-
-/// Serialises concurrent token refreshes. The first 401 starts the refresh;
-/// every subsequent caller awaits the same in-flight task and then retries
-/// with the freshly-stored token.
-private actor RefreshCoordinator {
-    private var inFlight: Task<Void, Error>?
-    /// MR-1771: set by `refreshTokens()` when the server said when to ask
-    /// again (`RefreshHoldOff`).
-    private var holdOff = RefreshHoldOff()
-
-    func refresh(_ work: @escaping @Sendable () async throws -> Void) async throws {
-        if let task = inFlight {
-            try await task.value
-            return
-        }
-        // The server rate limited the last refresh and its wait is not over:
-        // the same transient answer, the session untouched, nothing sent.
-        if holdOff.isHeld(now: Date()) {
-            throw APIError.httpError(429)
-        }
-        let task = Task<Void, Error> { try await work() }
-        inFlight = task
-        defer { inFlight = nil }
-        try await task.value
-    }
-
-    /// Hold every refresh for `wait` seconds from now.
-    func hold(for wait: TimeInterval) {
-        holdOff.hold(for: wait, now: Date())
-    }
-}
+//
+// `RefreshCoordinator` (single flight, and the MR-1771 / MR-2500 waits) lives
+// in RefreshAnswer.swift, which the unit-test bundle compiles.
 
 // MARK: - Session Generation
 
