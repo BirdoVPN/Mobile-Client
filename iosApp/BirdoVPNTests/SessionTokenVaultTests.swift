@@ -435,8 +435,10 @@ final class SessionTokenVaultTests: XCTestCase {
     }
 
     /// A sign-out and then a sign-in: the stored session is the new one, so
-    /// the old session's rotated pair is never revoked (its revoke would end
-    /// the device's lineage, the new session with it).
+    /// the old session's rotated pair is never revoked. The server ends that
+    /// session and the device's older sign-ins; until web #960 D1 is fixed it
+    /// can also end a later sign-in that shares `signedInAt` (native SSO), so
+    /// nothing is revoked while a session is stored.
     func testARotationAfterASignOutAndASignInIsReplacedAndNeverRevoked() {
         let keychain = MemoryKeychain(access: a2, refresh: r2)
         let vault = SessionTokenVault(fence: MemoryFence())
@@ -564,19 +566,17 @@ final class SessionTokenVaultTests: XCTestCase {
         let neverRevoked = refresh[replaced.upperBound..<ended.lowerBound]
         XCTAssertFalse(neverRevoked.contains("logout(") || neverRevoked.contains("signOut("),
                        "a rotation over a stored session revokes, ending the device's lineage")
-        // P3: the late revoke's site, bearer-free (#666's form; its API is not
-        // on main yet, so the site is marked and the pair dropped as on main).
+        // P3: the late revoke, bearer-free (#666, MR-2532).
         let late = refresh[ended.upperBound..<signedOut.lowerBound]
         XCTAssertTrue(late.contains("signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
         XCTAssertFalse(late.contains("logout(bearerToken:"), "the late revoke presents a bearer")
         // P4: signed out because nothing durable could fence the spent token:
-        // the dropped pair is revoked with ITS OWN token (never the stored
-        // one: #666's Android M1), with no refresh handling, and the caller
+        // the dropped pair is revoked with ITS OWN tokens (never the stored
+        // ones: #666's Android M1), with no refresh (MR-2532), and the caller
         // signs out.
         let dropped = refresh[signedOut.upperBound...]
         XCTAssertTrue(dropped.contains("let dropped = tokens.accessToken"))
-        XCTAssertTrue(dropped.contains("logout(bearerToken: dropped)"))
-        XCTAssertTrue(dropped.contains("signOut(SignOutTokens(accessToken: tokens.accessToken"))
+        XCTAssertTrue(dropped.contains("signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))"))
         XCTAssertTrue(dropped.contains("throw APIError.unauthorized"))
         XCTAssertFalse(dropped.contains("keychain.accessToken") || dropped.contains("keychain.refreshToken"),
                        "the dropped pair is revoked with the stored token")

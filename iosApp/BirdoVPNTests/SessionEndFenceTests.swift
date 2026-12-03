@@ -170,7 +170,7 @@ final class SessionEndFenceTests: XCTestCase {
         guard let captured = confirm.range(of: "let session = authVM.sessionEpoch"),
               let sent = confirm.range(of: "api.rotateNumberConfirm("),
               let committed = confirm.range(of: "sentFrom: session, current: authVM.sessionEpoch)"),
-              let revoke = confirm.range(of: "await api.logout(bearerToken: access)") else {
+              let revoke = confirm.range(of: "await api.signOut(SignOutTokens(accessToken: access, refreshToken: tokens.refreshToken))") else {
             return XCTFail("the rotation's commit is not fenced by the session the confirm was sent from")
         }
         XCTAssertLessThan(captured.lowerBound, sent.lowerBound, "the session is read after the confirm was sent")
