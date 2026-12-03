@@ -487,6 +487,10 @@ final class HeldDeletionOriginTests: XCTestCase {
         XCTAssertEqual(step, .signOut(cancelled: .cancelled))
         XCTAssertEqual(unread.server.cancels, ["app1"])
         XCTAssertEqual(unread.server.reads, 1, "the re-read was tried")
+        // MR-2589: the cancel-first and its re-read went once each, by the
+        // Sign Out flow's routes; the failed re-read refreshed nothing.
+        XCTAssertEqual(unread.server.routes, ["cancel-once", "list-once"])
+        XCTAssertEqual(unread.server.refreshes, 0)
         // What the dialog shows while the sign-out runs: no caution, the note.
         XCTAssertEqual(unread.controller.record.signOutNotice(listAnswered: true), .nothingWaiting)
         XCTAssertNil(try line(unread.controller.record.signOutNotice(listAnswered: true)))
@@ -573,6 +577,9 @@ final class HeldDeletionOriginTests: XCTestCase {
         XCTAssertLessThan(start.duration(to: clock.now), .seconds(3), "bounded by the cap, not by the request")
         XCTAssertEqual(step, .blocked(SignOutHold.Blocked(reason: HeldDeletionController.unreachableMessage,
                                                           applyAfter: Self.applyAfterDate)))
+        // MR-2589: the capped cancel-first is the Sign Out flow's: once, no refresh.
+        XCTAssertEqual(h.server.routes, ["cancel-once"])
+        XCTAssertEqual(h.server.refreshes, 0)
         XCTAssertEqual(h.controller.record.pending, filedOnThisDevice, "not said to be cancelled")
         XCTAssertEqual(h.store.heldDeletionFiledHereId, "app1")
         XCTAssertFalse(h.controller.isCancelling)
@@ -648,6 +655,22 @@ final class HeldDeletionOriginTests: XCTestCase {
         let answered2 = await read2.value
         XCTAssertTrue(answered2)
         XCTAssertEqual(after.controller.record.pending, filedElsewhere, "the failed cancel made it stale before R3")
+
+        // The same on the Sign Out flow's routes (MR-2589): the
+        // confirmation's opening read, then a cancel-first that failed.
+        let signingOut = Harness()
+        signingOut.server.scripted = [(answer: filedElsewhere, delay: .milliseconds(100))]
+        signingOut.server.cancelDelay = .milliseconds(400)
+        signingOut.server.cancelError = URLError(.notConnectedToInternet)
+        let read3 = Task { await signingOut.controller.read(forSignOut: true) }
+        while signingOut.server.reads == 0 { await Task.yield() }
+        let outcome3 = await signingOut.controller.cancel(id: "web1", forSignOut: true)
+        let answered3 = await read3.value
+        XCTAssertEqual(outcome3, .failed(HeldDeletionController.unreachableMessage))
+        XCTAssertTrue(answered3)
+        XCTAssertEqual(signingOut.controller.record.pending, filedElsewhere)
+        XCTAssertEqual(signingOut.server.routes, ["list-once", "cancel-once"])
+        XCTAssertEqual(signingOut.server.refreshes, 0)
     }
 
     /// The other half of R3: a read that started before a cancel that
