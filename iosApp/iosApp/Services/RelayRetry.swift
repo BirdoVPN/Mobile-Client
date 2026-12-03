@@ -378,3 +378,58 @@ extension RelayProbeVerdict {
     /// The message when no probe ran: it claims no verdict.
     static let unprobedMessage = "Couldn't establish a secure tunnel to this server. Try another location."
 }
+
+// MARK: - MR-2624: a live switch's one retry (owner, 2026-12-02)
+
+/// MR-2624: what an in-place live rebuild (`VpnViewModel.rebuildLive`) was
+/// started for.
+enum LiveRebuildCause: String, Equatable, Sendable, CaseIterable {
+    /// A tap on another server while connected (`VpnViewModel.selectServerLive`).
+    case serverSwitch
+    /// A settings change rebuilt the same route (`VpnViewModel.reapplySettings`).
+    case settingsReapply
+    /// The one retry of a switch whose new server never answered.
+    case switchRetry
+}
+
+/// MR-2624 SCAFFOLD (the tests land first): today's behaviour, where a live
+/// switch whose new server never answers is swapped back and never retried.
+enum LiveSwitchRetry {
+    /// The switch's ending today, word for word.
+    static let revertedMessage = "Couldn't reach that server. You're still connected to your previous location."
+
+    /// Today: never.
+    static func applies(after event: LiveRebuildEvent, cause: LiveRebuildCause, multiHop: Bool) -> Bool {
+        false
+    }
+
+    /// Today: nothing is chosen.
+    static func plan<S: RelayRetryCandidate>(after switchedTo: String, leaving current: String?,
+                                             fresh: [S]?, cached: [S]?,
+                                             budget: inout RelayRetryBudget) -> RelayRetry.Choice<S>? {
+        nil
+    }
+
+    /// Today: the switch's table.
+    static func directive(for event: LiveRebuildEvent, cause: LiveRebuildCause) -> LiveRebuildDirective {
+        LiveRebuildPolicy.directive(for: event)
+    }
+
+    /// Today: no line.
+    static func logLine<S: RelayRetryCandidate>(for choice: RelayRetry.Choice<S>?, alreadySpent: Bool,
+                                                listed: Bool, sessionUp: Bool) -> String {
+        ""
+    }
+}
+
+/// MR-2624 SCAFFOLD: today nothing is counted.
+struct LiveSwitchRetryCounts: Equatable, Sendable {
+    private(set) var made = 0
+    private(set) var answered = 0
+
+    init() {}
+
+    mutating func settle(answered didAnswer: Bool) -> String {
+        ""
+    }
+}
