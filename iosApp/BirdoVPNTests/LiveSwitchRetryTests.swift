@@ -183,6 +183,25 @@ final class LiveSwitchRetryTests: XCTestCase {
                                             budget: &budget)?.server.id, "lax")
     }
 
+    /// Review of #689 (F2, F3): the retry dials, and speaks, only on the
+    /// session it was planned for: the previous peer the revert put back,
+    /// under its key, single-hop. A Multi-Hop dial or the heartbeat's move can
+    /// replace that session inside the list wait without moving the
+    /// generation; then the retry neither rebuilds it (a pair rebuilt to one
+    /// hop, a revert labelled with the wrong server) nor says "still
+    /// connected to your previous location" over it.
+    func testTheRetryActsOnlyOnTheSessionItWasPlannedFor() {
+        XCTAssertTrue(LiveSwitchRetry.ridesPlannedSession(activeKeyId: "key-o", ridingKey: "key-o", multiHop: false))
+        // The heartbeat moved the session to another server's key.
+        XCTAssertFalse(LiveSwitchRetry.ridesPlannedSession(activeKeyId: "key-z", ridingKey: "key-o", multiHop: false))
+        // A Multi-Hop pair came up: its own key, and a pair.
+        XCTAssertFalse(LiveSwitchRetry.ridesPlannedSession(activeKeyId: "key-mh", ridingKey: "key-o", multiHop: true))
+        // A pair, however its key reads, is never rebuilt to one hop.
+        XCTAssertFalse(LiveSwitchRetry.ridesPlannedSession(activeKeyId: "key-o", ridingKey: "key-o", multiHop: true))
+        // No handle at all: nothing the retry could defer against.
+        XCTAssertFalse(LiveSwitchRetry.ridesPlannedSession(activeKeyId: nil, ridingKey: "key-o", multiHop: false))
+    }
+
     // MARK: - Which rebuilds retry at all
 
     /// Exactly one ending of exactly one kind of rebuild: a single-hop switch
@@ -324,23 +343,45 @@ final class LiveSwitchRetryTests: XCTestCase {
         let release = try XCTUnwrap(revert.range(of: "if let newId = ctx.newConfig?.keyId { release(keyId: newId) }"))
         let gate = try XCTUnwrap(revert.range(of:
             "if LiveSwitchRetry.applies(after: event, cause: ctx.cause, multiHop: activeMultiHop != nil),"))
+        let riding = try XCTUnwrap(revert.range(of: "let ridingKey = ctx.oldKeyId"))
         let generation = try XCTUnwrap(revert.range(of: "let generation = relayRetryGeneration"))
         let task = try XCTUnwrap(revert.range(of: "Task { [weak self] in"))
-        let retry = try XCTUnwrap(revert.range(of:
-            "await self?.retrySilentSwitch(to: switchedTo, revertingTo: previous, generation: generation)"))
+        let retry = try XCTUnwrap(revert.range(of: "await self?.retrySilentSwitch(to: switchedTo, "
+            + "revertingTo: previous, ridingKey: ridingKey, generation: generation)"))
         let today = try XCTUnwrap(revert.range(of: "error = LiveSwitchRetry.revertedMessage"))
         XCTAssertLessThan(restore.lowerBound, gate.lowerBound, "the retry runs only once the previous peer is back")
         XCTAssertLessThan(release.lowerBound, gate.lowerBound, "the silent server's key is released first")
         XCTAssertLessThan(gate.lowerBound, generation.lowerBound)
-        XCTAssertLessThan(generation.lowerBound, task.lowerBound, "the generation is read after a suspension")
-        XCTAssertLessThan(task.lowerBound, retry.lowerBound, "the retry runs under the switch's rebuild flag")
+        XCTAssertLessThan(riding.lowerBound, task.lowerBound, "the riding key must be read before the task")
+        XCTAssertLessThan(generation.lowerBound, task.lowerBound, "the generation must be read before the task")
+        XCTAssertLessThan(task.lowerBound, retry.lowerBound, "the retry must run after the switch's rebuild, as a task")
         XCTAssertLessThan(retry.lowerBound, today.lowerBound, "without a retry the switch ends as before")
         XCTAssertTrue(revert.contains("case .single(let switchedTo) = ctx.target"))
         XCTAssertEqual(vm.components(separatedBy: "retrySilentSwitch(to: ").count - 1, 1,
                        "one call, from the revert only")
         XCTAssertFalse(vm.contains("\"Couldn't reach that server."), "the ending's words live in one place")
-        let end = slice(vm, from: "private func endSilentSwitch() {", to: "\n    }\n")
-        XCTAssertTrue(end.contains("if isConnected { error = LiveSwitchRetry.revertedMessage }"))
+    }
+
+    /// Review of #689 (F3): the retry's own ending says "still connected to
+    /// your previous location", and clears its "Trying another server…", only
+    /// while the session is still the one it was planned for. A heartbeat
+    /// move, a settings change or a Multi-Hop dial that took the session over
+    /// keeps its own words and its own recovery.
+    func testTheRetrysEndingSpeaksOnlyOverItsOwnSession() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let end = slice(vm, from: "private func endSilentSwitch(ridingKey: String) {", to: "\n    }\n")
+        let guarded = try XCTUnwrap(end.range(of:
+            "LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,"))
+        let quiet = try XCTUnwrap(end.range(of: "multiHop: activeMultiHop != nil) else { return }"))
+        let cleared = try XCTUnwrap(end.range(of: "if relayRecovery == .tryingAnotherServer { relayRecovery = nil }"))
+        let said = try XCTUnwrap(end.range(of: "error = LiveSwitchRetry.revertedMessage"))
+        XCTAssertLessThan(guarded.lowerBound, quiet.lowerBound)
+        XCTAssertLessThan(quiet.lowerBound, cleared.lowerBound, "another action's recovery is cleared")
+        XCTAssertLessThan(quiet.lowerBound, said.lowerBound, "the sentence is said over another action's session")
+        XCTAssertTrue(end.contains("guard isConnected,"), "said over a session that went down")
+        let body = slice(vm, from: "private func retrySilentSwitch(", to: "\n    }\n")
+        XCTAssertEqual(body.components(separatedBy: "endSilentSwitch(ridingKey: ridingKey)").count - 1, 2,
+                       "nothing chosen, and a rebuild that could not start")
     }
 
     /// The switch and the settings change say what they are; the user's
@@ -402,15 +443,20 @@ final class LiveSwitchRetryTests: XCTestCase {
         let cached = try XCTUnwrap(body.range(of: "let cached = servers\n"))
         let fetch = try XCTUnwrap(body.range(of: "let fresh = await freshServerList(within: Self.retryListCap)"))
         let fence = try XCTUnwrap(body.range(of: "guard generation == relayRetryGeneration else { return }"))
+        // Review of #689 (F2): the session must still be the one planned for.
+        let own = try XCTUnwrap(body.range(of:
+            "LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,"))
         let free = try XCTUnwrap(body.range(of: "TunnelDialGate.mayStartDial(isConnecting: isConnecting,"))
         let plan = try XCTUnwrap(body.range(of: "LiveSwitchRetry.plan(after: switchedTo.id, leaving: "
             + "previous?.id ?? connectedServerId, fresh: fresh,"))
-        let none = try XCTUnwrap(body.range(of: "endSilentSwitch()"))
+        let none = try XCTUnwrap(body.range(of: "endSilentSwitch(ridingKey: ridingKey)"))
         let target = try XCTUnwrap(body.range(of: "selectedServer = next.server"))
         let rebuild = try XCTUnwrap(body.range(of:
             "let event = await rebuildLive(.single(next.server), cause: .switchRetry, revertSelectionTo: previous)"))
         for (earlier, later, why) in [(cached, fetch, "the list the switch was chosen from is read first"),
                                       (fetch, fence, "the user acting during the wait is not checked"),
+                                      (fence, own, ""),
+                                      (own, plan, "a session someone else replaced is still rebuilt"),
                                       (fence, free, ""),
                                       (free, plan, "a session busy with something else still retries"),
                                       (plan, none, ""),
@@ -423,6 +469,7 @@ final class LiveSwitchRetryTests: XCTestCase {
         XCTAssertFalse(body.contains(".automatic"), "a switch is the user's location")
         XCTAssertFalse(body.contains("RelayRetry.next("), "a second choosing rule")
         XCTAssertFalse(body.contains("isRebuildingLive = true"), "the retry's rebuild raises its own flag")
+        XCTAssertFalse(body.contains("activeKeyId != nil"), "any session with a handle is taken as the planned one")
     }
 
     /// KS ON: nothing on the retry's path stops the session, disarms
@@ -432,7 +479,7 @@ final class LiveSwitchRetryTests: XCTestCase {
     func testTheRetryNeverStopsTheSessionOrTouchesTheKillSwitch() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let body = slice(vm, from: "private func retrySilentSwitch(", to: "\n    }\n")
-        let end = slice(vm, from: "private func endSilentSwitch() {", to: "\n    }\n")
+        let end = slice(vm, from: "private func endSilentSwitch(", to: "\n    }\n")
         let steps = slice(vm, from: "private func attemptRebuild(", to: "\n    }\n")
         XCTAssertFalse(body.isEmpty)
         XCTAssertFalse(end.isEmpty)

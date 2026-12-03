@@ -732,6 +732,12 @@ enum LiveSwitchRetry {
         return RelayRetry.plan(after: switchedTo, in: others, cached: known, origin: .user, budget: &budget)
     }
 
+    /// Review of #689 (F2, F3) SCAFFOLD (the tests land first): today the
+    /// retry acts on any session that has a handle.
+    static func ridesPlannedSession(activeKeyId: String?, ridingKey: String, multiHop: Bool) -> Bool {
+        activeKeyId != nil
+    }
+
     /// The table a rebuild's ending is read from. A user's switch and a
     /// settings change keep `LiveRebuildPolicy` exactly. The retry never
     /// stops the tunnel: where a switch would go disconnect-first (the
