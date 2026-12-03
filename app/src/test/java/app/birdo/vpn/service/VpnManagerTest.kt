@@ -2717,6 +2717,260 @@ class VpnManagerTest {
         }
     }
 
+    // ── MR-2625: the Stealth fallback follows the kill-switch setting ──────
+    //
+    // Review of #675 (INFO): the Stealth fallback still forced its own block
+    // at its teardown (fallbackInFlight in teardownLiveSession), with the kill
+    // switch off too. A fallback refused before its START then left that block
+    // up with no tunnel in the two cases #675 M1 fixed for the relay retry: a
+    // system start (a HEADLESS start never releases a block, A1-003) and a
+    // switch from a live session (a switch keeps a block it finds). Owner: with
+    // the kill switch off nothing may force a block that can be left stranded;
+    // with it on the block holds with no leak window. Like the relay retry, the
+    // fallback forces nothing: with the kill switch on, the kill switch's own
+    // block holds it from the blocked probe to the Stealth tunnel.
+
+    /** The Stealth fallback's own /connect to [serverId]: the dial that names the blocked handshake. */
+    private fun stealthFallbackDials(serverId: String, times: Int) = coVerify(exactly = times) {
+        repository.connectVpn(
+            serverId, any(), any(), TransportFallbackReason.HANDSHAKE_TIMEOUT, any(), any(), any(), any(), any(),
+        )
+    }
+
+    /** The server refuses the Stealth fallback's /connect to [serverId] inside its 200: a terminal REFUSED. */
+    private fun stealthFallbackRefusedBy(serverId: String) {
+        coEvery {
+            repository.connectVpn(
+                serverId, any(), any(), TransportFallbackReason.HANDSHAKE_TIMEOUT, any(), any(), any(), any(), any(),
+            )
+        } returns ApiResult.Success(makeConnectResponse(success = false))
+    }
+
+    /** The tunnel came up and the probe found no handshake on plain WireGuard; the fallback's teardown wait runs out. */
+    private fun TestScope.probeFindsTransportBlocked() {
+        serviceEmits(VpnState.Connecting)
+        emitTransportBlocked()
+        advanceTimeBy(6_000)
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch on, the Stealth fallback holds the block by the kill switch to the Stealth tunnel`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            ApiResult.Success(makeConnectResponse())
+        try {
+            vpnManager.connect("fra")
+            val firstStart = dispatchedActions.indexOf(BirdoVpnService.ACTION_START)
+            assertTrue(firstStart >= 0)
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            // Between the two tunnels: one fail-closed teardown that keeps the
+            // kill switch's block; no STOP, no release.
+            assertEquals(
+                listOf(BirdoVpnService.ACTION_SWITCH_TEARDOWN, BirdoVpnService.ACTION_START),
+                dispatchedActions.drop(firstStart + 1),
+            )
+            // Held by the kill switch the user turned on, not by a force.
+            assertTrue(booleanExtras.toString(), teardownExtras(killSwitch = true, forceBlock = false))
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch off, the Stealth fallback forces no block`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            ApiResult.Success(makeConnectResponse())
+        try {
+            vpnManager.connect("fra")
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            assertTrue(booleanExtras.toString(), teardownExtras(killSwitch = false, forceBlock = false))
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch off, a system start whose Stealth fallback is refused leaves nothing blocked`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        stealthFallbackRefusedBy("fra")
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // Nothing armed a block the refused system start would have kept
+            // (a HEADLESS start never releases one: A1-003).
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch off, a switch from a live Stealth session whose Stealth fallback is refused leaves nothing blocked`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        coEvery { repository.connectVpn("ber", any()) } returns ApiResult.Success(makeConnectResponse())
+        stealthFallbackRefusedBy("ber")
+        try {
+            vpnManager.connect("fra")
+            serverAnswers()
+            // A Stealth session is never rebuilt in place: the switch takes the teardown path.
+            every { BirdoVpnService.stealthActive } returns true
+
+            vpnManager.connect("ber")
+            coVerify(exactly = 1) { repository.connectVpn("ber", any()) }
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("ber", times = 1)
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // A switch keeps a block it finds (A1-003): none may have been forced up for it.
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch off, a Multi-Hop session's Stealth fallback forces no block either`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        coEvery {
+            repository.connectMultiHop(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } returns ApiResult.Success(makeMultiHopResponse())
+        try {
+            vpnManager.connectMultiHop("de-1", "nl-1")
+
+            probeFindsTransportBlocked()
+
+            coVerify(exactly = 1) {
+                repository.connectMultiHop(
+                    "de-1", "nl-1", any(), any(), TransportFallbackReason.HANDSHAKE_TIMEOUT, any(), any(), any(), any(), any(),
+                )
+            }
+            assertTrue(booleanExtras.toString(), teardownExtras(killSwitch = false, forceBlock = false))
+            assertFalse(booleanExtras.toString(), (BirdoVpnService.EXTRA_FORCE_BLOCK to true) in booleanExtras)
+            assertFalse(BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    // Pins: what MR-2625 does not change (they hold before and after it).
+
+    @Test
+    fun `MR-2625 the Stealth fallback still re-dials the same server over Stealth, once, after a teardown that gives its peer back`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns false
+        keepLastServer()
+        coEvery { repository.connectVpn(any(), any(), any(), any(), any(), any(), any(), any(), any()) } returns
+            ApiResult.Success(makeConnectResponse())
+        try {
+            vpnManager.connect("fra")
+            val firstStart = dispatchedActions.indexOf(BirdoVpnService.ACTION_START)
+            assertTrue(firstStart >= 0)
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            coVerify(exactly = 2) { repository.connectVpn(any(), any(), any(), any(), any(), any(), any(), any(), any()) }
+            coVerify(exactly = 1) { repository.disconnectVpn("key-123") }
+            // A teardown and the Stealth tunnel's START: never a STOP that ends the session.
+            assertEquals(
+                listOf(BirdoVpnService.ACTION_SWITCH_TEARDOWN, BirdoVpnService.ACTION_START),
+                dispatchedActions.drop(firstStart + 1),
+            )
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch on, a system start whose Stealth fallback is refused keeps the block`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer("fra", autoPicked = false)
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        stealthFallbackRefusedBy("fra")
+        try {
+            assertTrue(vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON))
+            runCurrent()
+            // The kill switch's block, armed at the fallback's teardown.
+            every { BirdoVpnService.killSwitchActive } returns true
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // A1-003: a system start keeps the block the user's kill switch holds.
+            assertFalse(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 with the kill switch on, a connect from idle whose Stealth fallback is refused releases the block it put up`() = runTest {
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        keepLastServer()
+        coEvery { repository.connectVpn("fra", any()) } returns ApiResult.Success(makeConnectResponse())
+        stealthFallbackRefusedBy("fra")
+        try {
+            vpnManager.connect("fra")
+            // The kill switch's block, armed at the fallback's teardown.
+            every { BirdoVpnService.killSwitchActive } returns true
+
+            probeFindsTransportBlocked()
+
+            stealthFallbackDials("fra", times = 1)
+            assertEquals(FailureKind.REFUSED, (vpnManager.state.value as? VpnState.Error)?.kind)
+            // A1-003: a dial from an unprotected state takes down the block it put up.
+            assertTrue(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-2625 a settings reapply on the teardown path still forces its block with the kill switch off`() = runTest {
+        mockkStatic(android.widget.Toast::class)
+        every { android.widget.Toast.makeText(any(), any<CharSequence>(), any()) } returns mockk(relaxed = true)
+        every { prefs.killSwitchEnabled } returns false
+        connectAndEstablish()
+        // A Stealth session is never rebuilt in place: the reapply takes the teardown path.
+        every { BirdoVpnService.stealthActive } returns true
+
+        vpnManager.requestSettingsReapply()
+        advanceTimeBy(10_000)
+
+        // The reapply's blip is fail-closed whatever the kill switch, and it
+        // releases its own block when the rebuild does not come up (reapplySettingsNow).
+        assertTrue(booleanExtras.toString(), teardownExtras(killSwitch = false, forceBlock = true))
+        quiesce()
+    }
+
     // ── MR-2595 review of #675, L1: the one move is spent on a server chosen ──
 
     @Test
