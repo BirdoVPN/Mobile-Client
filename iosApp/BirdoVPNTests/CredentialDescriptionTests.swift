@@ -179,6 +179,13 @@ final class CredentialDescriptionTests: XCTestCase {
                       "DeleteAccountBody hides that a code was sent")
     }
 
+    /// MR-179 hold fallback: the method shows; the password and code riding with it do not.
+    func testDeletionHoldBodyPrintsTheMethodButNoCredential() {
+        let hold = DeleteAccountBody(password: "hunter2-password", twoFactorCode: "otp-424242", stepUpMethod: "hold")
+        assertNoSecret(hold)
+        XCTAssertTrue(hold.description.contains("stepUpMethod: hold"), "DeleteAccountBody hides which method was asked for")
+    }
+
     // MARK: - App Store purchases
 
     func testStoreModelsPrintNoTransactionOrAccountToken() throws {
@@ -234,6 +241,25 @@ final class CredentialDescriptionTests: XCTestCase {
         let signedIn = AccountIdentity.Resolved(isAnonymous: false, accountNumber: nil).description
         XCTAssertTrue(signedIn.contains("isAnonymous: false") && signedIn.contains("accountNumber: nil"),
                       "Resolved hides whether the account is anonymous or had a number")
+    }
+
+    // MARK: - Post-quantum plan (MR-2287)
+
+    func testDecapsulationPlanPrintsNoNonce() {
+        let nonce = Data("apple-nonce-stu".utf8)
+        let plan = PQDecapsulationPlan.derive(ciphertext: Data(repeating: 7, count: 1568), nonce: nonce, confirmTag: nil)
+        assertNoSecret(plan)
+        XCTAssertEqual(plan.description,
+                       "PQDecapsulationPlan(plan: derive, ciphertext: 1568 bytes, nonce: [REDACTED], confirmTag: absent)")
+        // MR-2597: the key-confirmation tag prints as present, never as bytes.
+        let tagged = PQDecapsulationPlan.derive(ciphertext: Data(repeating: 7, count: 1568), nonce: nonce,
+                                                confirmTag: Data("wg-preshared-key-789".utf8))
+        assertNoSecret(tagged)
+        XCTAssertTrue(tagged.description.hasSuffix("confirmTag: [REDACTED])"), "the tag's presence is lost")
+        var dumped = ""
+        dump(plan, to: &dumped)
+        XCTAssertFalse(dumped.contains("\(nonce.count) bytes"), "dump walked into the nonce's bytes")
+        XCTAssertEqual(PQDecapsulationPlan.classical.description, "PQDecapsulationPlan(plan: classical)")
     }
 
     // MARK: - Codable is untouched

@@ -9,7 +9,8 @@ name: Android CI
 #
 # REQUIRED CHECKS (branch protection on main, strict). The job NAMES below are
 # the contract; do not rename them:
-#   "Lint Check", "Unit Tests", "Analyze (java-kotlin)"   (here)
+#   "Lint Check", "Unit Tests", "Analyze (java-kotlin)", "Build APK",
+#   "R8 (minified release)", "Native crates (fmt, clippy, tests, audit, ISA gate)"   (here)
 #   "Gitleaks"                                             (secret-scan.yml)
 # There is deliberately no workflow-level `paths:` filter: a required check
 # that never starts blocks the merge. Work a change cannot affect is skipped
@@ -19,19 +20,26 @@ name: Android CI
 # branch gets the same checks as one into main. Pushes run only for main, so a
 # PR branch never runs everything twice.
 #
-# `edited` is included so that RETARGETING a pull request (changing its base)
-# re-runs everything against the new base: the change classification and the
-# required results were computed against the old one. Every edited event runs
-# the full workflow, title and body edits included, on purpose. Skipping them
-# would not be free: a job skipped by `if:` still posts a check run, a skipped
+# No `edited`. It fires on every title and body edit as well as on a base
+# change, and each one ran the full workflow (emulator, CodeQL and QEMU
+# included) at an unchanged head, cancelling a run still in flight: #675's run
+# 46974872623 (2026-12-02 21:29Z, head 8f2f603f) was a body edit that then
+# went red on two infrastructure flakes. It cannot be narrowed to base changes
+# at job level: a job skipped by `if:` still posts a check run, a skipped
 # required check counts as PASSING, and the newest check run of a name is the
-# one branch protection reads -- so an edit after a red run would turn it
-# green. Same-PR runs share one concurrency group, so an edit replaces an
-# in-flight run instead of adding one.
+# one branch protection reads, so a skipped edit run after a red run would turn
+# it green. And a base change needs no run of its own here. main merges by
+# squash only and deletes the merged branch, so a stacked PR that GitHub
+# retargets to main does not contain main's new squash commit; protection is
+# strict, so it cannot merge until it is brought up to date, and that
+# update's `synchronize` run tests it against the new base. A retarget to any
+# other branch gates nothing. The one case left is a hand retarget to main of
+# a PR whose head already contains main's tip: close and reopen it (or push)
+# to re-run the checks against main.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
@@ -59,6 +67,9 @@ jobs:
   # (Swift sources, fdroid/, store-assets/, distribution/, contract/, the
   # workflows themselves), so only docs/, *.md and LICENSE are inert for them;
   # iosApp/ is additionally inert for the Android build, lint and CodeQL.
+  #
+  # It also names the month's Gradle cache lineage (MR-2536), which every job
+  # with a setup-gradle step sets as GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX.
   changes:
     name: Detect changes
     runs-on: ubuntu-24.04
@@ -68,13 +79,30 @@ jobs:
     outputs:
       android: ${{ steps.classify.outputs.android }}
       jvm: ${{ steps.classify.outputs.jvm }}
+      gradle_cache_prefix: ${{ steps.gradle-cache.outputs.gradle_cache_prefix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # The PR merge commit plus its first parent (the base tip) is all
-          # the diff needs.
+          # the diff and the cache lineage need.
           fetch-depth: 2
+
+      # MR-2536: the month's Gradle cache lineage. The jobs that save main's
+      # Gradle cache run no cleanup (MR-2511), so a lineage only grows; a new
+      # one starts every month: the committer month of the main commit this
+      # run builds on (for a pull request, its base tip, HEAD^1). The prefix
+      # keys only setup-gradle's Gradle User Home entry; the extracted
+      # entries (dependencies, transforms, ...) are restored only through it,
+      # so they are bounded too, and an old month's stop being read once no
+      # run builds on that month's base; GitHub then evicts them. It runs
+      # right after checkout, before classify: the fail-open (!cancelled())
+      # jobs below run even when classify fails, and must never get an empty
+      # prefix, the unprefixed lineage. Never fails; see the script.
+      - id: gradle-cache
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: bash .github/scripts/gradle-cache-prefix.sh "$EVENT_NAME"
 
       # .github/scripts/classify-changes.sh diffs with --no-renames: with git's
       # rename detection, `git mv app/src/Foo.kt docs/Foo.md` would list only
@@ -106,6 +134,9 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      # The month's Gradle cache lineage (MR-2536; see `changes`).
+      GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX: ${{ needs.changes.outputs.gradle_cache_prefix }}
     permissions:
       contents: read
     steps:
@@ -179,6 +210,36 @@ jobs:
           fi
           echo "::warning file=$props::distributionSha256Sum is not set yet, so the wrapper would run any distribution served at $url. Mobile #459 adds it; from then on removing it fails this check."
 
+      # MR-2434: gradle/verification-metadata.xml (MR-1794) protects only a
+      # build that verifies. This fails if the file is gone, or if any
+      # .properties file, workflow, script or build script turns verification
+      # lenient or off (baseline-profile.yml's recording line excepted; the
+      # script says why). On a pull request the BASE commit's copy of the guard
+      # runs as well as the pull request's (MR-2437): a pull request cannot
+      # loosen the check it is judged by. Its self-test runs first, so a guard
+      # that could never fail does not pass.
+      - name: Gradle dependency verification stays on
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_dependency_verification_on.py
+          python3 scripts/tests/check_dependency_verification_on_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no
@@ -203,13 +264,20 @@ jobs:
       # window below (MR-1669), the XCTest suite assertion that gates the Mac
       # App Store and Apple CI (MR-2102, MR-1802), and the reading of
       # `am instrument` output that decides the emulator job (MR-1410), and
-      # the R8 job's worker check, which passes on every real build (MR-2129).
+      # the R8 job's worker check, which passes on every real build (MR-2129),
+      # and the APK/AAB check that Play Billing's log uploader stays removed
+      # from the manifest, which does too (MR-2379), and the month the Gradle
+      # cache lineage turns over, with its wiring into every Gradle job
+      # (MR-2536).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
           bash scripts/tests/check_xctest_suites_ran_test.sh
           bash scripts/tests/check_instrumentation_result_test.sh
           python3 scripts/tests/check_r8_keeps_test.py
+          python3 scripts/tests/verify_android_release_apk_test.py
+          bash .github/scripts/gradle-cache-prefix-test.sh
+          bash .github/scripts/gradlew-offline-first-test.sh
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
@@ -276,15 +344,30 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
+      # cache-cleanup: never (MR-2511), as in Unit Tests and Build APK, the
+      # jobs that save a Gradle cache from main. The default cleanup deletes
+      # what the job did not "access", and a warm build reads POMs, Gradle
+      # module files and plugin markers from Gradle's descriptor cache without
+      # touching them, so every second main save lost ~620 of them and each
+      # job restoring it fetched them again from Maven Central, whose rate
+      # limit failed the first one ("Plugin [id:
+      # 'org.jetbrains.kotlin.multiplatform' ...] was not found", 2026-11-19).
+      # So an entry only grows; the job's GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX
+      # starts a new lineage every month instead (MR-2536, see `changes`).
       - name: Set up Gradle
         if: ${{ needs.changes.outputs.android != 'false' }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: never
 
+      # Every Gradle step in this file (and :app:buildRustLibs in
+      # android-native-libs) runs through gradlew-offline-first.sh: --offline
+      # against the cache setup-gradle restored, so a warm job asks Maven
+      # Central nothing; online only when that cache lacks something.
       - name: Run Lint
         if: ${{ needs.changes.outputs.android != 'false' }}
-        run: ./gradlew lintDebug
+        run: bash .github/scripts/gradlew-offline-first.sh lintDebug
 
       - name: Upload Lint Report
         if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
@@ -300,6 +383,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.jvm != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      # The month's Gradle cache lineage (MR-2536; see `changes`).
+      GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX: ${{ needs.changes.outputs.gradle_cache_prefix }}
     permissions:
       contents: read
     steps:
@@ -317,15 +403,18 @@ jobs:
       # purpose: 23 test classes read repo files (Swift sources, workflows,
       # fdroid/, store-assets/) that are not declared test-task inputs, so a
       # cached test result would be replayed after exactly the change it guards.
+      # cache-cleanup: never (MR-2511): the default cleanup drops the metadata
+      # a warm build reads from Gradle's descriptor cache. See Lint Check.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: never
 
       # :shared:testAndroidHostTest is named explicitly: the root
       # testDebugUnitTest compiles :shared but runs no test task in it.
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest :shared:testAndroidHostTest
+        run: bash .github/scripts/gradlew-offline-first.sh testDebugUnitTest :shared:testAndroidHostTest
 
       - name: Upload Test Results
         if: ${{ !cancelled() }}
@@ -344,6 +433,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.android != 'false' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      # The month's Gradle cache lineage (MR-2536; see `changes`).
+      GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX: ${{ needs.changes.outputs.gradle_cache_prefix }}
     permissions:
       security-events: write
       packages: read
@@ -360,10 +452,17 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
+      # Reads the Gradle cache, never writes it, on main too (MR-2438 L2).
+      # Every writing job saves its OWN dependencies and transforms entries
+      # whenever a dependency changes -- 538 MB from this job on 2026-11-18 --
+      # and what this job resolves (the debug compile) is a subset of what
+      # "Build APK" saves, so with the repo at the 10 GB cache cap the copy
+      # only evicted other entries. It restores its own last entry, or the
+      # newest one another job wrote.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: true
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
@@ -377,7 +476,7 @@ jobs:
       # silently empty for every module the cache served.
       - name: Build Android for CodeQL
         run: |
-          ./gradlew :app:compileDebugKotlin :shared:compileAndroidMain \
+          bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
             -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
@@ -456,7 +555,15 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Sum of the bounds before the proof (MR-2438 L1): the plan's apt-get
+    # update 120+15 s, the fetch 180 s (its step is cut at 4 min), the
+    # action's update 300+30 s and install 600+30 s: about 21.5 min. At 20
+    # (with the plan's update then bounded at 300 s, apt's bounds alone came
+    # to 20 min) the job timeout could fire first and hide the install's own
+    # "mirror problem" error; at 25 that error is what a dead mirror reports,
+    # and an install that just makes its ceiling still leaves time for the
+    # proof itself (~35 s on 2026-11-18).
+    timeout-minutes: 25
     permissions:
       contents: read
     # WHY A WHOLE JOB FOR THIS
@@ -484,19 +591,106 @@ jobs:
         with:
           persist-credentials: false
 
+      # The proof's `apt-get install` downloads 54.8 MB of .debs (qemu-user
+      # and the aarch64 cross toolchain). On a runner hosted in AWS us-east-2
+      # the image's mirrors (us-east-2.ec2.archive.ubuntu.com,
+      # security.ubuntu.com) served that at 100-224 kB/s: 4-9 minutes, in 6 of
+      # 21 runs on 2026-11-17/18, against 2 s on every other runner (MR-2347).
+      # So the archives the last main run installed are restored and put in
+      # apt's archive directory, where the action's install finds them.
+      #
+      # apt reuses a file there on its NAME and SIZE alone, with no hash check
+      # (apt 2.7.x, pkgAcqArchive), so what .github/scripts/pq-apt-cache.sh
+      # protects is that directory: `plan` reads each archive's SHA-256 from
+      # the Packages index that `apt-get update` verified against the signed
+      # InRelease, and `stage` puts a restored file there only when it hashes
+      # to that value. Anything else apt downloads, as without a cache. The
+      # cache ENTRY is not verified as a whole (a missing or altered file is
+      # just not staged); it is trusted only because main alone writes it.
+      # Every failure leaves the cache out and the install as it was. The
+      # action is unchanged and stays cache-free: android.yml runs it before a
+      # release.
+      #
+      # On a miss, `fetch` gets what the restore did not bring (MR-2438):
+      # main writes the cache only from a run whose install finished, so
+      # while the mirror trickled it was never written, and every run then
+      # waited out apt, which cannot leave a slow mirror. See the script.
+      - name: Plan the .deb cache (apt-get update; each archive the proof installs, with its SHA-256 from the signed index)
+        id: apt-plan
+        run: bash .github/scripts/pq-apt-cache.sh plan
+
+      - name: Restore the .deb cache
+        id: apt-restore
+        if: ${{ steps.apt-plan.outputs.key != '' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/birdo-pq-apt-archives
+          key: ${{ steps.apt-plan.outputs.key }}
+          restore-keys: ${{ steps.apt-plan.outputs.prefix }}
+
+      - name: Self-test - the .deb cache stages only what the signed index vouches for
+        run: bash .github/scripts/pq-apt-cache-test.sh
+
+      # Bounded by the script (180 s) and cut here at 4 min. It only ever
+      # adds files that hash to the plan; when it fails or stops, apt
+      # downloads the rest, so its failure never fails the proof.
+      - name: Fetch the .debs the cache lacks (speed floor, mirror fallback, each checked against the signed index)
+        if: ${{ steps.apt-plan.outputs.key != '' }}
+        timeout-minutes: 4
+        continue-on-error: true
+        run: bash .github/scripts/pq-apt-cache.sh fetch ~/.cache/birdo-pq-apt-archives
+
+      - name: Stage the restored .debs that hash to the signed index (apt downloads the rest)
+        if: ${{ steps.apt-plan.outputs.key != '' }}
+        run: bash .github/scripts/pq-apt-cache.sh stage ~/.cache/birdo-pq-apt-archives
+
       # The same proof android.yml runs before any release is published.
       - uses: ./.github/actions/pq-cpu-proof
+
+      # Main only, and only when the exact archive set was not restored. Only
+      # the planned archives are collected -- the versions this run installed,
+      # each re-hashed against the plan -- so an entry never grows, and the
+      # key changes (a new, complete entry) only when Ubuntu ships a new
+      # version of one of them. Also after a failed proof (MR-2438): the
+      # archives are judged by their hashes, not by the proof's result, and
+      # until this ran only on success a slow mirror kept the cache from ever
+      # being written. A failed install leaves the set incomplete, so nothing
+      # is saved then.
+      - name: Collect the installed .debs for the cache (main)
+        id: apt-collect
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.apt-plan.outputs.key != '' && steps.apt-restore.outputs.cache-hit != 'true' }}
+        run: bash .github/scripts/pq-apt-cache.sh collect ~/.cache/birdo-pq-apt-archives
+
+      - name: Save the .deb cache (main)
+        if: ${{ !cancelled() && steps.apt-collect.outputs.complete == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/birdo-pq-apt-archives
+          key: ${{ steps.apt-plan.outputs.key }}
 
   # The debug APK -- the only Android artifact a pull request can produce --
   # with the real native payload, checked the way the release job checks its
   # artifacts. R8 runs in its own job (`r8`) in parallel: it compiles the
   # release variant, which shares nothing with this one but the native libs.
+  #
+  # REQUIRED CHECK ("Build APK"): green only when the APK built, carries every
+  # ABI's engine set and passed the ISA gate, all in this one job. Both APKs
+  # are uploaded BEFORE the gate (~2-4 min): the emulator job below boots
+  # while this job builds and starts testing as soon as they are uploaded, so
+  # the gate runs beside the tests instead of in front of them. A gate failure
+  # still fails this job; the uploads then hold an APK that failed it, for the
+  # emulator only (retention 7 days, never a release input).
   build:
     name: Build APK
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
     runs-on: ubuntu-24.04
+    # The emulator job's wait outlasts this (its BUILD_TIMEOUT_MIN): keep in
+    # step; .github/scripts/wait-build-apks-test.sh fails when they differ.
     timeout-minutes: 40
+    env:
+      # The month's Gradle cache lineage (MR-2536; see `changes`).
+      GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX: ${{ needs.changes.outputs.gradle_cache_prefix }}
     permissions:
       contents: read
     steps:
@@ -510,10 +704,13 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
+      # cache-cleanup: never (MR-2511): the default cleanup drops the metadata
+      # a warm build reads from Gradle's descriptor cache. See Lint Check.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-cleanup: never
 
       # Go module + build caches for the two 32-bit Xray engines built from
       # source. Never the engines themselves (see the action). Restored on
@@ -528,6 +725,25 @@ jobs:
           key: xray-go-${{ runner.os }}-${{ hashFiles('scripts/provision_xray_engines.sh') }}
           restore-keys: xray-go-${{ runner.os }}-
 
+      # The Rosenpass JNI crate's compiled DEPENDENCIES for the four Android
+      # ABIs, and the crate downloads (MR-2347: ~27 s of every run went on
+      # recompiling them). Same rules as the Go cache: restored on every run,
+      # saved only from main, and never the shipped library. The crate itself
+      # is rebuilt on every run (its checked-out sources are newer than any
+      # cached artifact), buildRustLibs writes jniLibs afresh, and the ISA
+      # gates judge the library built in this job. Exact key only, so an entry
+      # never accumulates artifacts of an older lockfile, profile or toolchain.
+      # android.yml's release build stays cache-free.
+      - name: Restore the Rosenpass JNI Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/rosenpass-jni/target
+          key: rosenpass-jni-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'native/ndk-version.txt', 'native/build.sh', 'native/rosenpass-jni/Cargo.toml', 'native/rosenpass-jni/Cargo.lock', 'native/rosenpass-jni/.cargo/config.toml', '.github/actions/install-cargo-ndk/action.yml') }}
+
       - uses: ./.github/actions/android-native-libs
 
       - name: Save the Go cache for the Xray engines
@@ -538,6 +754,17 @@ jobs:
             ~/.cache/go-build
             ~/go/pkg/mod
           key: xray-go-${{ runner.os }}-${{ hashFiles('scripts/provision_xray_engines.sh') }}
+
+      # Saved from this job only; "R8" restores the same entry.
+      - name: Save the Rosenpass JNI Rust cache
+        if: ${{ github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/rosenpass-jni/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
       # Owner decision L1 (2026-10-14): every release publishes the complete
       # corresponding source of libxray.so -- the Xray source, EVERY Go module
@@ -572,7 +799,7 @@ jobs:
       # The androidTest APK too, for the emulator job below (MR-1410): it then
       # tests exactly the app APK this job verifies and uploads.
       - name: Build Debug APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest
+        run: bash .github/scripts/gradlew-offline-first.sh assembleDebug assembleDebugAndroidTest
 
       # Same ABI x engine contract the release job enforces, run here on the
       # artifact a PR can actually build. --native-libs-only because a debug APK
@@ -581,6 +808,29 @@ jobs:
         run: |
           python3 scripts/verify_android_release_apk.py --native-libs-only \
             app/build/outputs/apk/debug/app-debug.apk
+
+      # Uploaded before the ISA gate, so the emulator job (already booted) can
+      # start; see the job comment. overwrite: a re-run of this job after a
+      # gate failure replaces the APKs its first attempt uploaded.
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
+
+      - name: Upload androidTest APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-android-test-apk
+          path: app/build/outputs/apk/androidTest/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
 
       # The native libraries in the debug APK are byte-identical to the ones the
       # release build packages (native/build.sh builds the release profile, and
@@ -595,24 +845,6 @@ jobs:
           unzip -q -o app/build/outputs/apk/debug/app-debug.apk 'lib/*' -d "$RUNNER_TEMP/debug-apk-libs"
           bash .github/scripts/isa-gate.sh "$RUNNER_TEMP/debug-apk-libs/lib"
 
-      - name: Upload Debug APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
-      - name: Upload androidTest APK
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: debug-android-test-apk
-          path: app/build/outputs/apk/androidTest/debug/*.apk
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-
   # -- Instrumented tests (androidTest) on an emulator --------------------
   #
   # MR-1410: app/src/androidTest ran in NO workflow, so
@@ -620,38 +852,41 @@ jobs:
   # labels the globe's frames, which no JVM test can reach -- was an on-device
   # proof that no device ran. It runs here on every pull request that can
   # affect the app, on an x86_64 emulator, against the debug APK "Build APK"
-  # just built and verified (every ABI's native stack included, so the app
-  # process is the real one). Not a required check.
+  # just built and checked for every ABI's engine set (every ABI's native
+  # stack included, so the app process is the real one). Not a required check.
+  #
+  # It does not `needs: build`: a job cannot start before every job it needs
+  # has ENDED, and "Build APK" ends with the ISA gate (~2-4 min), after the
+  # emulator install and boot (~2 min) that need no APK at all. So it starts
+  # with the other jobs, installs and boots the emulator while "Build APK"
+  # builds, then waits for the two APKs that job uploads before its gate, and
+  # fails if that job ends without them (a build failure is never a pass
+  # here). The required check is unchanged: the same single job, the same
+  # steps, nothing queued after it.
   #
   # The image is the one baseline-profile.yml records on (API 34, google_apis,
   # x86_64; docs/BASELINE-PROFILE.md says why not aosp_atd). The tests assert
   # labelling and delivery, never frame times: an emulator's are not a phone's.
   instrumented:
     name: Instrumented tests (emulator)
-    needs: [changes, build]
-    if: ${{ !cancelled() && needs.changes.outputs.android != 'false' && needs.build.result == 'success' }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 30 as before, plus the wait for "Build APK". That wait ends at the latest
+    # 45 minutes after "Build APK" starts: its 40-minute timeout, plus 5. And
+    # "Build APK" must start within 20 minutes of the wait (MR-2512), so the
+    # wait itself ends within 20 + 45 = 65 (the self-test checks both).
+    timeout-minutes: 75
     permissions:
       contents: read
+      # Read this run's artifact list and "Build APK"'s state while waiting.
+      actions: read
     env:
       SYSTEM_IMAGE: 'system-images;android-34;google_apis;x86_64'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Download the debug APK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: debug-apk
-          path: ${{ runner.temp }}/apk/app
-
-      - name: Download the androidTest APK
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: debug-android-test-apk
-          path: ${{ runner.temp }}/apk/test
 
       # Same as baseline-profile.yml: /dev/kvm is there but only for the kvm
       # group, and without it the emulator boots in software and times out.
@@ -747,6 +982,69 @@ jobs:
           "$adb" shell input keyevent 82 || true
           echo "booted: $("$adb" shell getprop ro.build.fingerprint | tr -d '\r')"
 
+      # "Build APK" uploads both APKs before its ISA gate. Wait for them, or for
+      # that job to end without them (then this job fails: a build that failed
+      # is nothing tested, never a pass). The gate's verdict is not awaited
+      # here: it is the required check's to give.
+      #
+      # Matched by run AND attempt (ANDROID-CI-619-LOWS). A run's artifact list
+      # spans all its attempts, and an artifact records no attempt number. So
+      # on "Re-run all jobs", the names alone matched the previous attempt's
+      # APKs at once, and the download by name then tested those. Now an APK
+      # counts only if it was uploaded after the start of the "Build APK" that
+      # this attempt reports, and it is downloaded by that artifact's id, never
+      # by name. The start time counts only once that job runs or has ended
+      # (MR-2402): while a re-run "Build APK" is queued, waiting or pending it
+      # has uploaded nothing, and the start it reports need not be this
+      # attempt's. Of two matches, the newer upload wins (by time: artifact ids
+      # do not grow with time).
+      # On "Re-run failed jobs", a "Build APK" that passed is not re-run, and
+      # this attempt reports it with its original start time (seen in run
+      # 44154693443, attempt 2). Its APKs, which are that job's, are then the
+      # ones tested.
+      #
+      # Whose "Build APK" it is (MR-2512): the attempt's run_started_at is read
+      # once. A job counts as this attempt's if it started then or later, or
+      # as carried over if it is completed and ended before then (re-run
+      # failed jobs, or one job: then whatever its conclusion). Anything else,
+      # such as in_progress with an older start, is not matched. A plain
+      # "started >= run_started_at" would refuse every carried-over job.
+      # It must start within 20 minutes of this wait (a job no runner takes
+      # held this one for 75), and every `gh api` call runs under
+      # `timeout 60` (a hung call did too).
+      #
+      # The deadline is anchored to that job's start and outlasts its own
+      # timeout-minutes (BUILD_TIMEOUT_MIN below; the self-test fails when the
+      # two differ). A slow but healthy build is never cut off. Before, 30
+      # minutes from this step's start could end the wait while "Build APK"
+      # still had time left.
+      #
+      # A re-run's race cannot be staged on demand, so the self-test replays
+      # what the API reports during one (stubbed gh, sleep and clock), before
+      # this job relies on the script.
+      - name: Self-test - the APK wait takes only this attempt's uploads
+        run: bash .github/scripts/wait-build-apks-test.sh
+
+      - name: Wait for the APKs "Build APK" uploads
+        id: apks
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_TIMEOUT_MIN: 40   # = jobs.build.timeout-minutes
+        run: bash .github/scripts/wait-build-apks.sh
+
+      # By id: the exact artifacts matched above, never the newest by name.
+      - name: Download the debug APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.apks.outputs.app_id }}
+          path: ${{ runner.temp }}/apk/app
+
+      - name: Download the androidTest APK
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.apks.outputs.test_id }}
+          path: ${{ runner.temp }}/apk/test
+
       # `am instrument` exits 0 whatever happened, so the verdict comes from
       # scripts/check_instrumentation_result.sh: "OK (N tests)" with N equal to
       # the @Test methods in app/src/androidTest, and no failure or crash.
@@ -818,6 +1116,9 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # The month's Gradle cache lineage (MR-2536; see `changes`).
+      GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX: ${{ needs.changes.outputs.gradle_cache_prefix }}
     permissions:
       contents: read
     steps:
@@ -831,10 +1132,14 @@ jobs:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
+      # Reads the Gradle cache, never writes it, on main too (MR-2438 L2): the
+      # release variant resolves the same libraries "Build APK" saves, and
+      # this job's own copy (572 MB on 2026-11-18, at every dependency change)
+      # only evicted other entries at the repo's 10 GB cap. See CodeQL's.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: true
 
       - name: Restore the Go cache for the Xray engines
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -845,6 +1150,17 @@ jobs:
           key: xray-go-${{ runner.os }}-${{ hashFiles('scripts/provision_xray_engines.sh') }}
           restore-keys: xray-go-${{ runner.os }}-
 
+      # Restore-only; "Build APK" saves it from main. See that job for why
+      # this cannot reach the library the hash check below reads.
+      - name: Restore the Rosenpass JNI Rust cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/rosenpass-jni/target
+          key: rosenpass-jni-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'native/ndk-version.txt', 'native/build.sh', 'native/rosenpass-jni/Cargo.toml', 'native/rosenpass-jni/Cargo.lock', 'native/rosenpass-jni/.cargo/config.toml', '.github/actions/install-cargo-ndk/action.yml') }}
+
       # The native payload is needed here too: the release BuildConfig carries
       # the NATIVE_HASH_* constants of the stripped .so files, and the hash
       # check below compares them against those files.
@@ -852,7 +1168,7 @@ jobs:
 
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
-          ./gradlew :app:minifyReleaseWithR8 \
+          bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
             -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
             -PallowMissingSentryDsn=true
 

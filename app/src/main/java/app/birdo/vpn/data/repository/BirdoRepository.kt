@@ -3,8 +3,10 @@ package app.birdo.vpn.data.repository
 import androidx.annotation.StringRes
 import app.birdo.vpn.R
 import app.birdo.vpn.billing.GooglePlayLinkRequest
+import app.birdo.vpn.billing.GooglePlayLinkResponse
 import app.birdo.vpn.billing.GooglePurchaseIntentResponse
 import app.birdo.vpn.billing.StoreErrorEnvelope
+import app.birdo.vpn.billing.StoreLinkOrigin
 import app.birdo.vpn.billing.StoreLinkOutcome
 import app.birdo.vpn.billing.StoreLinkRefusal
 import app.birdo.vpn.data.api.AnonymousRegisterRequest
@@ -60,10 +62,13 @@ sealed class ApiResult<out T> {
 
 /**
  * Outcome of a token refresh. Distinguishing these is load-bearing (parity with
- * the iOS APIClient): only a DEFINITIVE 401/403 should force the user to
- * re-login; a transient failure (429, 5xx, timeout, network) must keep the
- * session, and an ABORTED refresh (a logout/delete landed while the refresh was
- * in flight) must neither resurrect the session nor trigger a second logout.
+ * the iOS APIClient): only a 401 forces the user to re-login (UNAUTHORIZED); a
+ * transient failure (403, 429, 5xx, timeout, network) must keep the session,
+ * and an ABORTED refresh (a logout/delete landed while the refresh was in
+ * flight) must neither resurrect the session nor trigger a second logout (both
+ * TRANSIENT). A refused refresh (403) is TRANSIENT on purpose (MR-1771): an
+ * auth failure must never read as a server refusing a relay, which is what
+ * makes Auto-Connect pick another server (VpnViewModel.fallsBackToQuickConnect).
  */
 internal enum class RefreshOutcome { SUCCESS, UNAUTHORIZED, TRANSIENT }
 
@@ -109,8 +114,11 @@ class BirdoRepository @Inject constructor(
      * (birdo-web backend/contract/README.md, "Token refresh"); its Retry-After
      * says when to ask again. Before, the next 401 — the heartbeat's, 30 s
      * later, or any of the cold-start calls — asked again at once and earned
-     * another 429. Clamped by [RetryAfter] to ten minutes at most, well inside
-     * an access token's hour, so a sign-in never needs it cleared.
+     * another 429. Clamped to 1 s .. 60 s ([RefreshRetry.serverWaitMs]).
+     * MR-2500: a refresh that got no verdict holds the next one too, for its
+     * backoff ([backOffRefresh], 30 s at most unless the server named longer).
+     * The hold is the session's: a sign-out or a sign-in forgets it
+     * ([forgetRefreshState], L1 of the #653 review).
      */
     @Volatile private var refreshHold: Pair<Long, Long>? = null
 
@@ -123,6 +131,84 @@ class BirdoRepository @Inject constructor(
         val (since, wait) = refreshHold ?: return null
         val elapsed = clock() - since
         return if (elapsed in 0L until wait) wait - elapsed else null
+    }
+
+    /**
+     * MR-2500: refreshes in a row that got no verdict (a 5xx, a 403, an
+     * unexpected status, no answer at all): the exponent of their backoff
+     * ([RefreshRetry.backoffMs]). A 2xx or a 401 starts it over, and so does
+     * a sign-out or a sign-in ([forgetRefreshState]). Written under
+     * [refreshMutex] or [sessionLock] (the sign-in or sign-out side), hence
+     * volatile.
+     */
+    @Volatile private var refreshFailures = 0
+
+    /** The jitter for [RefreshRetry.backoffMs], in [0, 1]. Replaced by tests. */
+    internal var jitter: () -> Double = { RefreshRetry.jitter() }
+
+    /**
+     * MR-2500: after a refresh that got no verdict, hold the next one for the
+     * backoff, and never for less than a [serverWaitMs] the server named. The
+     * token stays exactly as it is: the next refresh presents it again. Run
+     * through [holdIfSameSession].
+     */
+    private fun backOffRefresh(serverWaitMs: Long?) {
+        refreshFailures += 1
+        refreshHold = clock() to maxOf(serverWaitMs ?: 0L, RefreshRetry.backoffMs(refreshFailures, jitter()))
+        refreshPending = true
+    }
+
+    /**
+     * Whether the last refresh got no verdict (a 403, a 429, a 5xx, no answer)
+     * and nothing has rotated or ended the session since: a retry is owed.
+     * [retryHeldRefresh] pays it when the app comes to the foreground.
+     */
+    @Volatile private var refreshPending = false
+
+    /**
+     * L1 (review of #653), as Desktop's `RetryGate::forget_session`: the hold,
+     * the backoff count and the retry owed belong to the session that earned
+     * them. A sign-out or a sign-in forgets them, so the next session's first
+     * refresh is sent, its first failure waits the first step, and its first
+     * foreground owes nothing. Before, a sign-out during a hold left the next
+     * sign-in's refreshes held, and its foreground spent a rotation of the new
+     * pair on the old session's debt. Called under [sessionLock], with the
+     * clear or the write it belongs to.
+     */
+    private fun forgetRefreshState() {
+        refreshHold = null
+        refreshFailures = 0
+        refreshPending = false
+    }
+
+    /**
+     * Records what a refresh that kept the session left behind ([hold]: a
+     * hold, a backoff, a retry owed) only while the session is still the one
+     * the refresh was sent for: the generation it started in ([genAtStart]),
+     * and the refresh token it [presented] still the stored one. A refresh
+     * outlives its caller, so a sign-out and a sign-in ([forgetRefreshState])
+     * can land while it is on the wire; its answer then says nothing about the
+     * new session, which must not inherit its hold (L1). Under [sessionLock],
+     * so a sign-out or a sign-in comes wholly before the check or wholly after
+     * the hold, which it then forgets.
+     */
+    private inline fun holdIfSameSession(genAtStart: Long, presented: String, hold: () -> Unit) {
+        synchronized(sessionLock) {
+            if (sessionGeneration.get() == genAtStart && tokenManager.getRefreshToken() == presented) hold()
+        }
+    }
+
+    /**
+     * MR-1771 / MR-2500: the app came to the foreground. A refresh that was
+     * held (429) or is backing off (403, 5xx, no answer) is retried now, with
+     * the same token and through the same single-flight path, once its wait
+     * is over: never sooner, and never on a timer, so an idle app sends
+     * nothing. Null when no retry is owed or its wait still runs. The caller
+     * signs the UI out on UNAUTHORIZED, as for any other refresh.
+     */
+    internal suspend fun retryHeldRefresh(): RefreshOutcome? {
+        if (!refreshPending || refreshHoldMs() != null) return null
+        return refreshToken(tokenManager.getAccessToken())
     }
 
     /**
@@ -155,10 +241,14 @@ class BirdoRepository @Inject constructor(
      * outside it could land between the check and the write, and a refresh of
      * the previous session then wrote its rotated pair over the one just
      * signed in (review of #463). BirdoRepositoryTest pins that each sign-in path holds
-     * the lock while it writes.
+     * the lock while it writes. A new session owes nothing to a hold the last
+     * one earned ([forgetRefreshState], L1), with or without a sign-out first.
      */
     private fun storeSignInTokens(accessToken: String, refreshToken: String) {
-        synchronized(sessionLock) { tokenManager.setTokens(accessToken, refreshToken) }
+        synchronized(sessionLock) {
+            tokenManager.setTokens(accessToken, refreshToken)
+            forgetRefreshState()
+        }
     }
 
     // ── Server cache ─────────────────────────────────────────────
@@ -196,6 +286,10 @@ class BirdoRepository @Inject constructor(
         internal const val CLIENT_CONFIG_PATH = "/api/client-config"
 
         private const val SERVER_CACHE_TTL_MS = 60_000L
+
+        /** The status [deleteAccount] reports when the server held the deletion instead (MR-179). */
+        internal const val HTTP_ACCEPTED = 202
+        private const val HTTP_OK = 200
 
         /** `algorithm` of the only proof-of-work the server issues. */
         private const val POW_ALGORITHM = "sha256-leading-zero-bits"
@@ -359,7 +453,17 @@ class BirdoRepository @Inject constructor(
     /**
      * FIX C-1: Persist rotated refresh token from refresh response.
      * Fences against a concurrent logout/delete (finding #6) and separates a
-     * definitive 401/403 from a transient failure (finding #7).
+     * definitive 401 from a transient failure (finding #7).
+     *
+     * THE REFRESH RULE (MR-1771, MR-2500; birdo-web backend/contract/README.md,
+     * "Token refresh"). Only a 401 ends the session and clears the tokens. A
+     * 429 holds the next refresh for the server's wait ([RefreshRetry]); a
+     * 5xx, a 403 or no answer holds it for a capped, jittered backoff. A held
+     * refresh sends nothing and answers TRANSIENT at once; once the hold is
+     * over, the next refresh (the next 401, or the app coming to the
+     * foreground: [retryHeldRefresh]) presents the SAME stored refresh token,
+     * which no answer but a 2xx or a 401 has touched. Nothing retries on a
+     * timer.
      *
      * SINGLE-FLIGHT (A2-007). [staleAccessToken] is the access token the failed
      * request carried. Every caller that got a 401 queues on [refreshMutex]; the
@@ -386,8 +490,10 @@ class BirdoRepository @Inject constructor(
             if (current != null && current != staleAccessToken) return@withLock RefreshOutcome.SUCCESS
         }
         val presented = tokenManager.getRefreshToken() ?: return@withLock RefreshOutcome.UNAUTHORIZED
-        // MR-1771: the server said when to ask again; asking sooner only earns
-        // another 429. The session stays as it is.
+        // MR-1771 / MR-2500: the server said when to ask again, or the last
+        // refresh got no verdict and is backing off; asking sooner only earns
+        // another refusal. The session stays as it is. A queued caller lands
+        // here too, so one failed refresh is not re-sent by every 401 behind it.
         if (refreshHoldMs() != null) return@withLock RefreshOutcome.TRANSIENT
         // Captured BEFORE the network round-trip; compared after, so a sign-out
         // that lands mid-flight is detected.
@@ -403,6 +509,10 @@ class BirdoRepository @Inject constructor(
         try {
             val response = api.refreshToken(RefreshRequest(presented))
             if (response.isSuccessful && response.body() != null) {
+                // The server answered with a pair: whatever the fence below
+                // decides, the backoff starts over (MR-2500).
+                refreshFailures = 0
+                refreshPending = false
                 val body = response.body()!!
                 // Logout fence + CAS: if a logout/delete bumped the generation,
                 // or the stored refresh token no longer matches the one we
@@ -462,40 +572,72 @@ class BirdoRepository @Inject constructor(
                 // the one this refresh started in and the stored token is still
                 // the one presented; otherwise there is nothing of ours to clear,
                 // and TRANSIENT neither signs the new session out nor touches it.
+                //
+                // The ONLY answer that ends a session (MR-1771, MR-2500).
+                refreshFailures = 0
+                refreshPending = false
                 synchronized(sessionLock) {
                     if (sessionGeneration.get() == genAtStart &&
                         tokenManager.getRefreshToken() == presented
                     ) {
                         sessionGeneration.incrementAndGet()
                         tokenManager.clearAll()
+                        forgetRefreshState()
                         RefreshOutcome.UNAUTHORIZED
                     } else {
                         RefreshOutcome.TRANSIENT
                     }
                 }
             } else if (response.code() == 403) {
-                // Also non-retryable, but deliberately does NOT destroy the tokens.
-                // A 403 on this path is not always the token's fault: an
-                // infrastructure-level block returns it too — the Caddy client-ip
-                // regression put every user into one rate-limit bucket and the API
-                // answered 403 across the board. Wiping credentials on that would
-                // have irrecoverably signed out the entire userbase during an
-                // outage that had nothing to do with their tokens. Sign out, but
-                // leave the tokens alone so recovery is possible.
-                RefreshOutcome.UNAUTHORIZED
+                // Deliberately does NOT destroy the tokens, and (MR-1771) no
+                // longer signs out either. A 403 on this path is not always the
+                // token's fault: an infrastructure-level block returns it too —
+                // the Caddy client-ip regression put every user into one
+                // rate-limit bucket and the API answered 403 across the board.
+                // Wiping credentials on that would have irrecoverably signed out
+                // the entire userbase during an outage that had nothing to do
+                // with their tokens. The caller gets a transient failure: not a
+                // 401, so nothing signs the user out, and not a 403, so
+                // Auto-Connect does not read it as the server refusing the relay.
+                // The refresh backs off like a 5xx instead of being re-sent by
+                // every request's 401.
+                holdIfSameSession(genAtStart, presented) { backOffRefresh(null) }
+                RefreshOutcome.TRANSIENT
+            } else if (response.code() == 429) {
+                // MR-1771: every limiter on the route answers before the token
+                // is read, so the 429 is never a verdict on it: nothing is
+                // cleared, no refresh is sent before the wait is over (the
+                // Retry-After header, else `details.retryAfter`, else 60 s), and
+                // the next one presents the same token. A named wait is
+                // clamped to 1 s .. 60 s, and a 0 is 1 s (one table with
+                // Desktop #467).
+                val wait = RefreshRetry.rateLimitedWaitMs(
+                    runCatching { response.headers()["Retry-After"] }.getOrNull(),
+                    runCatching { response.errorBody()?.string() }.getOrNull(),
+                )
+                holdIfSameSession(genAtStart, presented) {
+                    refreshHold = clock() to wait
+                    refreshPending = true
+                }
+                RefreshOutcome.TRANSIENT
             } else {
-                // 429 / 5xx / unexpected status — the credentials may still be
-                // valid. A 429 is every limiter on the route answering before the
-                // token is read (MR-1771): never a verdict on it, so nothing is
-                // cleared, and no refresh is sent again before its Retry-After
-                // (the retryable default when it named none; see [refreshHold]).
-                val wait = RetryAfter.fromHeader(runCatching { response.headers()["Retry-After"] }.getOrNull())
-                    ?: RetryAfter.RETRYABLE_DEFAULT_MS.takeIf { response.code() == 429 }
-                if (wait != null) refreshHold = clock() to wait
+                // MR-2500: a 5xx, an unexpected status (a 426 included), or a
+                // 2xx without a pair in it. The credentials may still be valid,
+                // and a 503 says the token is intact (a session-store outage;
+                // once the server half of MR-2500 lands, also a failed rotation
+                // that restored the token): keep it, and back off, never sooner
+                // than a Retry-After the server sent (clamped to 1 s .. 60 s).
+                // The caller is told it is transient, and nothing retries until
+                // the next request or the foreground after the hold.
+                val serverWait = RefreshRetry.headerWaitMs(runCatching { response.headers()["Retry-After"] }.getOrNull())
+                holdIfSameSession(genAtStart, presented) { backOffRefresh(serverWait) }
                 RefreshOutcome.TRANSIENT
             }
-        } catch (_: Exception) {
-            // Network error / timeout — transient, keep the session.
+        } catch (e: Exception) {
+            // Network error / timeout / a pin failure / a body that would not
+            // parse — transient, keep the session, and back off before the
+            // same token is presented again (MR-2500).
+            if (e !is CancellationException) holdIfSameSession(genAtStart, presented) { backOffRefresh(null) }
             RefreshOutcome.TRANSIENT
         }
     }
@@ -693,6 +835,7 @@ class BirdoRepository @Inject constructor(
         synchronized(sessionLock) {
             sessionGeneration.incrementAndGet()
             tokenManager.clearAll()
+            forgetRefreshState()
         }
         invalidateServerCache()
         invalidateSubscriptionCache()
@@ -716,34 +859,163 @@ class BirdoRepository @Inject constructor(
      * sign-in prompt for an account that no longer existed. The VPN is still
      * torn down only after this succeeds (A2-005).
      */
-    suspend fun deleteAccount(password: String?, twoFactorCode: String? = null): ApiResult<DeleteAccountResponse> {
-        val result = withAutoRefresh(R.string.error_delete_failed, ErrorContext.DELETE_ACCOUNT) {
-            api.deleteAccount(DeleteAccountRequest(password, twoFactorCode), AroundTunnel)
+    suspend fun deleteAccount(
+        password: String?,
+        twoFactorCode: String? = null,
+        accountNumber: String? = null,
+        emailCode: String? = null,
+    ): ApiResult<DeleteAccountResponse> =
+        when (val answer = sendDeletion(DeleteAccountRequest(password, twoFactorCode, accountNumber, emailCode))) {
+            is DeletionAnswer.Refused -> answer.error
+            is DeletionAnswer.Deleted -> ApiResult.Success(answer.response)
+            // MR-179: a 202 hold is never a deletion, whatever asked for it.
+            // Nothing local was cleared; the caller re-reads the holds.
+            is DeletionAnswer.Held -> errors.unexpected().copy(code = HTTP_ACCEPTED)
         }
-        if (result is ApiResult.Success) {
-            // Clear local state — account no longer exists on the server.
-            // Bump the generation to fence any in-flight refresh (finding #6),
-            // and invalidate BOTH caches so the next account on this device can
-            // never briefly read the deleted account's plan (finding #15) — the
-            // server cache was already cleared, the subscription cache was not.
-            synchronized(sessionLock) {
-                sessionGeneration.incrementAndGet()
-                tokenManager.clearAll()
+
+    /**
+     * MR-179 hold fallback (birdo-web #883): ask the server to delete the
+     * account in 24 hours, for a user who cannot present the step-up factor
+     * (a lost account number). Same route, method and body as [deleteAccount],
+     * with `stepUpMethod: "hold"`; the password and 2FA code still go where
+     * the account has them.
+     *
+     * Nothing a hold request answers clears anything (review of #616): a
+     * [DeletionHoldResult.Held] (202 `change_pending`, or 409
+     * `change_already_pending`) leaves the account, the session, the tokens
+     * and the tunnel as they are, and so does every other answer. A 2xx that
+     * is not the hold (the server never deletes at once for a hold) is an
+     * unexpected answer, never a deletion. Every refusal comes back as the
+     * mapped error.
+     */
+    suspend fun requestDeletionHold(password: String?, twoFactorCode: String? = null): ApiResult<DeletionHoldResult.Held> =
+        when (
+            val answer = sendDeletion(
+                DeleteAccountRequest(password = password, twoFactorCode = twoFactorCode, stepUpMethod = DeletionHoldWire.METHOD_HOLD),
+            )
+        ) {
+            is DeletionAnswer.Refused -> answer.error
+            is DeletionAnswer.Held -> ApiResult.Success(answer.held)
+            // Unreachable: sendDeletion never confirms a deletion for a hold.
+            is DeletionAnswer.Deleted -> errors.unexpected().copy(code = HTTP_OK)
+        }
+
+    /** What one deletion request answered, before the caller's mapping. */
+    private sealed interface DeletionAnswer {
+        data class Deleted(val response: DeleteAccountResponse) : DeletionAnswer
+        data class Held(val held: DeletionHoldResult.Held) : DeletionAnswer
+        data class Refused(val error: ApiResult.Error) : DeletionAnswer
+    }
+
+    /**
+     * One `DELETE api/v1/gdpr/delete`, classified by STATUS as well as body:
+     * a 2xx is a deletion only for a PLAIN request and only when it is not
+     * the hold's 202. A hold whose `stepUp` cannot be read, and any other 2xx
+     * to a hold request, is an error: never a success, never a deletion. The
+     * local clean-up of a confirmed deletion runs here, once.
+     */
+    private suspend fun sendDeletion(request: DeleteAccountRequest): DeletionAnswer {
+        val isHold = request.stepUpMethod == DeletionHoldWire.METHOD_HOLD
+        val response = when (val sent = send { api.deleteAccount(request, AroundTunnel) }) {
+            is Sent.Failed -> return DeletionAnswer.Refused(sent.error)
+            is Sent.Answered -> sent.response
+        }
+        if (response.isSuccessful) {
+            val body = response.body()
+            if (DeletionHoldWire.isHoldAnswer(response.code(), body)) {
+                val held = DeletionHoldWire.holdOf(body?.stepUp)
+                    ?: return DeletionAnswer.Refused(errors.unexpected().copy(code = response.code()))
+                return DeletionAnswer.Held(DeletionHoldResult.Held(held, alreadyPending = false))
             }
-            invalidateServerCache()
-            invalidateSubscriptionCache()
-            // PRIVACY: the deviceId would otherwise survive the deletion and
-            // link the NEXT account registered on this handset to the one just
-            // erased. Mint a fresh random identity so the erased account's
-            // device fingerprint dies with it. (Since P1-dk-ssaid-device-linkage
-            // the id is already random rather than SSAID-derived, so this is now
-            // a rotation of a value nothing can recompute, not an escape from
-            // one that can.)
-            deviceInfoProvider.resetDeviceIdentity()
-            // Same reasoning for the ML-KEM keypair (audit D-15).
-            forgetPostQuantumKeypair()
+            // Review of #616: a hold request is never answered with an
+            // erasure, so `{}`, an empty or an odd 2xx assumes nothing.
+            if (isHold) return DeletionAnswer.Refused(errors.unexpected().copy(code = response.code()))
+            body ?: return DeletionAnswer.Refused(errors.unexpected())
+            clearAfterErasure()
+            return DeletionAnswer.Deleted(body)
         }
-        return result
+        val raw = runCatching { response.errorBody()?.string() }.getOrNull()
+        if (response.code() == 409 &&
+            DeletionHoldWire.errorCodeOf(raw) == DeletionHoldWire.ERROR_CHANGE_ALREADY_PENDING
+        ) {
+            // The hold that already waits: from `stepUp`, else `details`
+            // (the API's exception filter passes only `details` through),
+            // else from the list.
+            val held = DeletionHoldWire.holdOfErrorBody(raw)
+                ?: when (val listed = pendingDeletion()) {
+                    is ApiResult.Success -> listed.data
+                    is ApiResult.Error -> null
+                }
+            if (held != null) return DeletionAnswer.Held(DeletionHoldResult.Held(held, alreadyPending = true))
+        }
+        val mapped = errorFromBody(response, raw, ErrorContext.DELETE_ACCOUNT, R.string.error_delete_failed)
+        // MR-179 (#883 final): a hold's 409 hold_unavailable, 429 (3 holds a
+        // day) and 503 step_up_unavailable say more than the deletion mapping;
+        // their `stepUp` is the factor ARRAY, never a hold.
+        if (isHold) {
+            errors.deletionHold(response.code(), raw)?.let {
+                return DeletionAnswer.Refused(it.copy(retryAfterMs = mapped.retryAfterMs, serverCode = mapped.serverCode))
+            }
+        }
+        return DeletionAnswer.Refused(mapped)
+    }
+
+    /**
+     * What a CONFIRMED deletion (a 2xx erasure answer) clears. Never run from
+     * an inference such as a session dying after a hold's applyAfter (review
+     * of #616): that hold may have been cancelled elsewhere.
+     */
+    private fun clearAfterErasure() {
+        // Clear local state — account no longer exists on the server.
+        // Bump the generation to fence any in-flight refresh (finding #6),
+        // and invalidate BOTH caches so the next account on this device can
+        // never briefly read the deleted account's plan (finding #15) — the
+        // server cache was already cleared, the subscription cache was not.
+        synchronized(sessionLock) {
+            sessionGeneration.incrementAndGet()
+            tokenManager.clearAll()
+            forgetRefreshState()
+        }
+        invalidateServerCache()
+        invalidateSubscriptionCache()
+        // PRIVACY: the deviceId would otherwise survive the deletion and
+        // link the NEXT account registered on this handset to the one just
+        // erased. Mint a fresh random identity so the erased account's
+        // device fingerprint dies with it. (Since P1-dk-ssaid-device-linkage
+        // the id is already random rather than SSAID-derived, so this is now
+        // a rotation of a value nothing can recompute, not an escape from
+        // one that can.)
+        deviceInfoProvider.resetDeviceIdentity()
+        // Same reasoning for the ML-KEM keypair (audit D-15).
+        forgetPostQuantumKeypair()
+    }
+
+    /**
+     * MR-179: the account's deletion on hold, from `GET auth/pending-changes`,
+     * or null when there is none. Read only.
+     */
+    suspend fun pendingDeletion(): ApiResult<PendingDeletion?> =
+        when (val result = withAutoRefresh(R.string.error_unexpected) { api.pendingChanges() }) {
+            is ApiResult.Error -> result
+            is ApiResult.Success -> ApiResult.Success(DeletionHoldWire.accountDeletionIn(result.data.pendingChanges))
+        }
+
+    /**
+     * MR-179: cancel a held change. Success(true) when this call cancelled it,
+     * Success(false) for 404 `pending_change_not_found` (already applied,
+     * cancelled elsewhere or expired: the caller re-reads the list). Cancelling
+     * keeps the account as it is, so it needs no step-up.
+     */
+    suspend fun cancelPendingChange(id: String): ApiResult<Boolean> {
+        val response = when (val sent = send { api.cancelPendingChange(id) }) {
+            is Sent.Failed -> return sent.error
+            is Sent.Answered -> sent.response
+        }
+        return when {
+            response.isSuccessful -> ApiResult.Success(true)
+            response.code() == 404 -> ApiResult.Success(false)
+            else -> errorFrom(response, ErrorContext.GENERAL, R.string.error_unexpected)
+        }
     }
 
     /**
@@ -753,6 +1025,14 @@ class BirdoRepository @Inject constructor(
      */
     suspend fun deletionPreflight(): ApiResult<DeletionPreflightResponse> =
         withAutoRefresh(R.string.error_unexpected) { api.deletionPreflight() }
+
+    /**
+     * MR-179: e-mail the one-time deletion code to an SSO account (no password,
+     * no 2FA). The refusals (429 past 3 an hour, 503 not sent) map under
+     * [ErrorContext.DELETE_ACCOUNT].
+     */
+    suspend fun sendDeletionCode(): ApiResult<DeletionCodeResponse> =
+        withAutoRefresh(R.string.error_delete_failed, ErrorContext.DELETE_ACCOUNT) { api.sendDeletionCode() }
 
     /** Never lets a keystore/file error turn a sign-out or deletion into a failure. */
     private fun forgetPostQuantumKeypair() {
@@ -988,6 +1268,15 @@ class BirdoRepository @Inject constructor(
         }
         return result
     }
+
+    /**
+     * MR-2492 (owner decision 2026-11-19): server [id] as the last list this
+     * process fetched had it, whatever its age, or null. A server deleted
+     * from the fleet is gone from the next /vpn/servers; its country, which
+     * keeps a location the user picked inside that country, is only here.
+     * Memory only: read it BEFORE a refresh replaces the list.
+     */
+    fun lastKnownServer(id: String): VpnServer? = cachedServers?.firstOrNull { it.id == id }
 
     /**
      * Fetch a single-use Play Integrity nonce from the backend. Returns null on
@@ -1314,28 +1603,29 @@ class BirdoRepository @Inject constructor(
      * replayed token as THEFT and revokes the family, so that mistake does not
      * end in a harmless extra request — it ends in the user being signed out.
      * The coded 401 is therefore never allowed to reach the refresh path.
+     *
+     * [origin] goes on the wire as `origin` (F-967-02); see [postGoogleLink]
+     * for a server that predates the field.
      */
-    suspend fun linkGooglePurchase(purchaseToken: String): StoreLinkOutcome {
-        val body = GooglePlayLinkRequest(purchaseToken = purchaseToken)
+    suspend fun linkGooglePurchase(purchaseToken: String, origin: StoreLinkOrigin): StoreLinkOutcome {
+        val body = GooglePlayLinkRequest(purchaseToken = purchaseToken, origin = origin.wire)
         return try {
             val presented = tokenManager.getAccessToken()
-            val first = api.linkGooglePurchase(body)
+            val (first, parsed) = postGoogleLink(body)
             if (first.isSuccessful) {
                 first.body()?.let { return StoreLinkOutcome.Accepted(it) }
                     ?: return refusal(StoreLinkRefusal.TRANSIENT, null)
             }
 
-            val parsed = parseStoreError(first)
             // ONLY an UNCODED 401 is a session problem. See the doc comment.
             if (first.code() == 401 && parsed.code == null) {
                 return when (refreshToken(presented)) {
                     RefreshOutcome.SUCCESS -> {
-                        val retry = api.linkGooglePurchase(body)
+                        val (retry, retryParsed) = postGoogleLink(body)
                         if (retry.isSuccessful) {
                             retry.body()?.let { StoreLinkOutcome.Accepted(it) }
                                 ?: refusal(StoreLinkRefusal.TRANSIENT, null)
                         } else {
-                            val retryParsed = parseStoreError(retry)
                             refusal(
                                 StoreLinkRefusal.classify(retry.code(), retryParsed.code),
                                 retryParsed.message,
@@ -1352,6 +1642,30 @@ class BirdoRepository @Inject constructor(
             // Transport failure: no status, no code. The purchase is still real.
             refusal(StoreLinkRefusal.TRANSIENT, null)
         }
+    }
+
+    /**
+     * One POST of [body], with its error envelope parsed here because
+     * `errorBody()` can be read only once.
+     *
+     * A server that predates `origin` refuses the field with an UNCODED 400:
+     * its ValidationPipe runs forbidNonWhitelisted. That answer is re-sent once
+     * without the field, which is byte for byte the old request, so this build
+     * does not depend on the web deploy landing first. Bounded: the re-sent
+     * body has no origin. A CODED 400 is the server's decision and is returned.
+     * Guards run before pipes there, so an expired session still shows up as
+     * the uncoded 401 first, and the refreshed retry comes back through here.
+     */
+    private suspend fun postGoogleLink(
+        body: GooglePlayLinkRequest,
+    ): Pair<Response<GooglePlayLinkResponse>, ParsedStoreError> {
+        val response = api.linkGooglePurchase(body)
+        if (response.isSuccessful) return response to ParsedStoreError(null, null)
+        val parsed = parseStoreError(response)
+        if (response.code() == 400 && parsed.code == null && body.origin != null) {
+            return postGoogleLink(body.copy(origin = null))
+        }
+        return response to parsed
     }
 
     /**

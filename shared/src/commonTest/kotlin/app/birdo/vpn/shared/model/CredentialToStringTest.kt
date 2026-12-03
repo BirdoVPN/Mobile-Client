@@ -1,5 +1,6 @@
 package app.birdo.vpn.shared.model
 
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -35,6 +36,8 @@ class CredentialToStringTest {
         "xray-short-id-456",
         "pq-ciphertext-789",
         "attestation-nonce-abc",
+        // MR-2597: public by design, still never printed.
+        "pq-confirm-tag-000",
     )
 
     private val tokens = TokenPair(accessToken = "access-secret-abc", refreshToken = "refresh-secret-def")
@@ -132,6 +135,24 @@ class CredentialToStringTest {
     }
 
     @Test
+    fun deleteAccountRequestPrintsNoAccountNumberOrEmailedCode() {
+        val printed = DeleteAccountRequest(accountNumber = "123456789012345678901234", emailCode = "654321").toString()
+        assertTrue(!printed.contains("123456789012345678901234"), "DeleteAccountRequest printed the account number")
+        assertTrue(!printed.contains("654321"), "DeleteAccountRequest printed the emailed code")
+        assertTrue(printed.contains("accountNumber=[REDACTED]"), "DeleteAccountRequest hides that a number was sent")
+        assertTrue(printed.contains("emailCode=[REDACTED]"), "DeleteAccountRequest hides that a code was sent")
+    }
+
+    /** MR-179 hold fallback: the method shows, the password and code that ride with it do not. */
+    @Test
+    fun deleteAccountHoldRequestPrintsTheMethodButNoCredential() {
+        val printed = DeleteAccountRequest(password = "hunter2-password", twoFactorCode = "otp-424242", stepUpMethod = "hold").toString()
+        assertTrue(!printed.contains("hunter2-password"), "DeleteAccountRequest printed the password")
+        assertTrue(!printed.contains("otp-424242"), "DeleteAccountRequest printed the code")
+        assertTrue(printed.contains("stepUpMethod=hold"), "DeleteAccountRequest hides which method was asked for")
+    }
+
+    @Test
     fun voucherRequestPrintsNoCode() {
         assertNoSecret(RedeemVoucherRequest(code = "voucher-code-pqr").toString())
     }
@@ -174,6 +195,7 @@ class CredentialToStringTest {
             xrayUuid = "xray-uuid-123",
             xrayShortId = "xray-short-id-456",
             rosenpassPublicKey = "pq-ciphertext-789",
+            pqKeyConfirmTag = JsonPrimitive("pq-confirm-tag-000"),
         )
         assertNoSecret(single.toString())
         assertTrue(single.toString().contains("endpoint=203.0.113.7:51820"), "ConnectResponse lost endpoint")
@@ -187,6 +209,7 @@ class CredentialToStringTest {
             xrayUuid = "xray-uuid-123",
             xrayShortId = "xray-short-id-456",
             rosenpassPublicKey = "pq-ciphertext-789",
+            pqKeyConfirmTag = JsonPrimitive("pq-confirm-tag-000"),
         )
         assertNoSecret(multi.toString())
         assertTrue(multi.toString().contains("keyId=key-1"), "MultiHopConnectResponse lost keyId")

@@ -13,6 +13,8 @@ runs:
     # The runner image sets ANDROID_NDK_HOME. Each step below falls back to
     # the versioned ANDROID_NDK_LATEST_HOME itself (no GITHUB_ENV write), so a
     # script never fails later with a bare "not set".
+    - uses: ./.github/actions/setup-android-ndk
+
     - name: Check the Android NDK
       shell: bash
       run: |
@@ -37,7 +39,9 @@ runs:
         ROSENPASS_ISA_GATE_REQUIRED: "1"
       run: |
         export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
-        ./gradlew :app:buildRustLibs
+        # Offline first against a restored Gradle cache, online when there is
+        # none (android.yml) or it lacks something: see the script.
+        bash .github/scripts/gradlew-offline-first.sh :app:buildRustLibs
 
     # XTLS ships an Android binary for arm64-v8a and amd64 only, so the two
     # 32-bit ABIs are built from the same pinned Xray-core commit with the NDK's
