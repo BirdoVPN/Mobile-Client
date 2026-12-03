@@ -31,6 +31,12 @@ import Foundation
 //     refuses a token that carries a nonce claim when no nonce is sent),
 //     which `DeleteAccountBody` enforces.
 //
+// TEST-FIRST COMMIT (review of #688, round 2): the API the new tests call
+// is added with f2b07d5c's behaviour (always the server's nonce, no code
+// path, the handler's 401 read as an expired session, no new sentences), so
+// DeletionAppleNonceTests compiles and fails against it. The next commit is
+// the fix.
+//
 // Foundation + CryptoKit only, so DeletionAppleNonceTests runs the real flow
 // and the real wire over stubs: APIClient, AuthViewModel and
 // AppleSignInService cannot be compiled into the test bundle.
@@ -94,6 +100,8 @@ enum DeletionAppleFlow {
     /// Apple's sheet with `request.nonce` set to the given HASH; nil when the
     /// user cancelled it (`AppleSignInService.credentialForAccountDeletion`).
     typealias PresentApple = @Sendable (_ hashedNonce: String) async throws -> DeletionAppleCredential?
+    /// Round-2 stub: Apple's sheet with no nonce.
+    typealias PresentAppleWithoutNonce = @Sendable () async throws -> String?
 
     enum Outcome: Equatable, Sendable {
         /// Send the deletion with this proof, once.
@@ -122,6 +130,11 @@ enum DeletionAppleFlow {
                                          identityToken: credential.identityToken,
                                          nonce: issued.nonce))
     }
+
+    /// Round-2 stub: f2b07d5c has no code path.
+    static func runWithoutNonce(presentApple: PresentAppleWithoutNonce) async -> Outcome {
+        .appleFailed
+    }
 }
 
 /// The deletion dialog's Apple step (owner item 97, MR-179, MR-2627).
@@ -142,6 +155,22 @@ struct DeletionAppleState: Equatable, Sendable {
     }
 
     private(set) var step: Step = .notRun
+    /// Round-2 stub.
+    private(set) var identityTokenRequired = false
+
+    /// Round-2 stub: f2b07d5c always fetches the server's nonce.
+    func usesServerNonce(preflightNeedsAppleReauth: Bool) -> Bool {
+        _ = preflightNeedsAppleReauth
+        return true
+    }
+
+    /// Round-2 stub.
+    mutating func requireIdentityToken() {}
+
+    /// Round-2 stub.
+    mutating func clear() {
+        step = .notRun
+    }
 
     /// Whether this tap runs the Apple step before sending.
     func needsStep(appleWanted: Bool) -> Bool {
@@ -266,6 +295,8 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     /// deletion that carried the Apple proof. Such a deletion is never sent
     /// again: the next attempt fetches a new nonce (which renews the session).
     case sessionExpired
+    /// Round-2 stub: never produced at f2b07d5c.
+    case notConfirmed(byApple: Bool)
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
         switch answer.status {
@@ -284,7 +315,7 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
             return wait.userMessage
         case .notChecked:
             return "Nothing was deleted: the server could not check your sign-in just now. Please try again in a minute."
-        case .sessionExpired:
+        case .sessionExpired, .notConfirmed:
             return "Nothing was deleted: your session had to be renewed. Tap Delete My Account to sign in with Apple again."
         }
     }

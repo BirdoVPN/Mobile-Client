@@ -211,6 +211,8 @@ struct DeletionStepUp: Decodable, Sendable, Equatable {
     var needsAccountNumber: Bool { factors?.contains("account_number") ?? false }
     var needsEmailCode: Bool { factors?.contains("email_code") ?? false }
     var needsAppleReauth: Bool { factors?.contains("apple_reauth") ?? false }
+    /// Round-2 stub: f2b07d5c does not read `two_factor`.
+    var needsTwoFactor: Bool { false }
 }
 
 /// `POST /api/v1/gdpr/delete/code` reply: the masked address the code went to.
@@ -228,7 +230,7 @@ struct DeletionCodeSent: Decodable, Sendable, Equatable {
 struct DeletionAppleProof: Equatable, Sendable {
     let authorizationCode: String
     let identityToken: String?
-    let nonce: String
+    let nonce: String?
 }
 
 // MARK: - MR-179 hold fallback (birdo-web #883)
@@ -287,6 +289,19 @@ extension AccountDeletion {
         }
         if outcomeIsUnknown(error) { return .outcomeUnknown }
         return .failed
+    }
+}
+
+/// Round-2 stub: f2b07d5c's sentences.
+enum DeletionCopy {
+    static let incorrectPassword = "Incorrect password"
+    static let tooManyAttempts = "Too many attempts. Please wait a moment."
+    static let unreachable = "Unable to reach server. Check your connection."
+    static let nothingSent = "Account deletion failed. Please try again."
+
+    static func failed(status: Int?) -> String {
+        _ = status
+        return "Account deletion failed. Please try again."
     }
 }
 

@@ -455,7 +455,132 @@ final class DeletionAppleNonceTests: XCTestCase {
         }
     }
 
-    // MARK: - #989 F3: never a nonce-bearing token without appleNonce
+    // MARK: - Review of #688, M2: the server's nonce only on the identity-token path
+
+    /// Only an account whose factor is `apple_reauth` (the preflight says so,
+    /// or the server asked) fetches the server's nonce; every other Apple
+    /// account takes the code path, so a failed nonce request cannot block it.
+    func testOnlyAnAppleReauthAccountFetchesTheServerNonce() {
+        var state = DeletionAppleState()
+        XCTAssertFalse(state.usesServerNonce(preflightNeedsAppleReauth: false),
+                       "a code-path account (e-mail code, 2FA, password) asks for a nonce")
+        XCTAssertTrue(state.usesServerNonce(preflightNeedsAppleReauth: true))
+        // The server answered apple_reauth_required / _invalid: the nonce path from then on.
+        state.requireIdentityToken()
+        state.reset()
+        XCTAssertTrue(state.usesServerNonce(preflightNeedsAppleReauth: false))
+        XCTAssertTrue(state.needsStep(appleWanted: true))
+        // The dialog closed or the user signed out: forgotten.
+        state.clear()
+        XCTAssertFalse(state.usesServerNonce(preflightNeedsAppleReauth: false))
+    }
+
+    /// The code path: Apple's sheet with no nonce request and no nonce, and a
+    /// DELETE that carries Apple's code alone, as iOS 1.4.40 sends it.
+    func testTheCodePathAsksAppleWithoutANonceAndSendsTheCodeAlone() async throws {
+        let outcome = await DeletionAppleFlow.runWithoutNonce(presentApple: { "code-only-1" })
+        XCTAssertEqual(outcome, .proof(DeletionAppleProof(authorizationCode: "code-only-1",
+                                                          identityToken: nil, nonce: nil)))
+        var state = DeletionAppleState()
+        state.record(outcome)
+        let wire = Wire(token: "access-1", answers: [answer(200, #"{"success":true}"#)])
+        _ = try await send(deletionBody(state.takeForSending()), over: wire)
+        XCTAssertEqual(wire.body(0), ["appleAuthorizationCode": "code-only-1"],
+                       "a code-path request carried a nonce or an identity token")
+
+        let cancelled = await DeletionAppleFlow.runWithoutNonce(presentApple: { nil })
+        XCTAssertEqual(cancelled, .cancelled)
+        let failed = await DeletionAppleFlow.runWithoutNonce(presentApple: { throw Refused(tag: "apple") })
+        XCTAssertEqual(failed, .appleFailed)
+    }
+
+    // MARK: - Review of #688, M1: the handler's 401 is a refusal, not an expired session
+
+    /// "Unable to verify identity" (the server's code path, and its last
+    /// identity check) comes without `details.stepUp` until the server half of
+    /// M1 is deployed, and with it after. Either way it is the handler's
+    /// answer: no "tap again", no renewal, and the refused proof is not sent
+    /// again, so the user does not loop through Apple sheets until the 429.
+    func testTheHandlersUnableToVerifyIdentity401IsARefusalNotAnExpiredSession() async {
+        let refusals = [
+            #"{"statusCode":401,"message":"Unable to verify identity","error":"Unauthorized"}"#,
+            #"{"statusCode":401,"message":"Unable to verify identity","error":"Unauthorized","details":{"stepUp":["email_code"]}}"#,
+        ]
+        let bodies = [
+            appleBody,                                                                 // the identity-token path
+            DeleteAccountBody(password: nil, appleAuthorizationCode: "code-only-1"),   // the code path (M2)
+        ]
+        for refusal in refusals {
+            for body in bodies {
+                let wire = Wire(token: "access-1", answers: [answer(401, refusal), answer(401, refusal), answer(200)])
+                do {
+                    _ = try await send(body, over: wire)
+                    XCTFail("expected the handler's refusal")
+                } catch {
+                    XCTAssertEqual(error as? DeletionStepUpFailure, .notConfirmed(byApple: true))
+                }
+                XCTAssertEqual(wire.sent.count, 1, "the refused proof was sent again")
+                XCTAssertEqual(wire.renewals, 0)
+            }
+        }
+        XCTAssertEqual(DeletionStepUpFailure.notConfirmed(byApple: true).userMessage,
+                       "Apple could not confirm this Apple ID for this account. Nothing was deleted.")
+
+        // Without Apple's proof the same 401 is still the answer, and the sentence does not name Apple.
+        let wire = Wire(token: "access-1", answers: [answer(401, refusals[0]), answer(200)])
+        do {
+            _ = try await send(DeleteAccountBody(password: nil), over: wire)
+            XCTFail("expected the handler's refusal")
+        } catch {
+            XCTAssertEqual(error as? DeletionStepUpFailure, .notConfirmed(byApple: false))
+        }
+        XCTAssertEqual(wire.sent.count, 1)
+        XCTAssertFalse(DeletionStepUpFailure.notConfirmed(byApple: false).userMessage.contains("Apple"))
+        XCTAssertTrue(DeletionStepUpFailure.notConfirmed(byApple: false).userMessage.contains("Nothing was deleted"))
+    }
+
+    /// The password check's 401 is the answer for a body without the proof
+    /// too: shown as before, with no wasted renewal and no resend.
+    func testThePasswordChecks401IsNeverResent() async {
+        let refusal = #"{"statusCode":401,"error":"Unauthorized","message":"Incorrect password","details":{"stepUp":["password"]}}"#
+        let wire = Wire(token: "access-1", answers: [answer(401, refusal), answer(401, refusal)])
+        do {
+            _ = try await send(DeleteAccountBody(password: "wrong"), over: wire)
+            XCTFail("expected the password refusal")
+        } catch {
+            XCTAssertEqual(error as? Generic, Generic(status: 401, afterRenewal: false))
+        }
+        XCTAssertEqual(wire.sent.count, 1)
+        XCTAssertEqual(wire.renewals, 0)
+    }
+
+    // MARK: - Review of #688, N1 / N2: the sentences
+
+    /// N2: nothing renewed the session when this is shown.
+    func testTheExpiredSessionSentenceClaimsNoRenewal() {
+        let text = DeletionStepUpFailure.sessionExpired.userMessage
+        XCTAssertFalse(text.contains("renewed"), "nothing has renewed the session yet")
+        XCTAssertTrue(text.contains("Nothing was deleted"))
+    }
+
+    /// N1: every deletion failure says "Nothing was deleted" where that is
+    /// certain (a 4xx or a 503, or a request that never left), and not where
+    /// the erasure may have run.
+    func testEveryDeletionFailureSaysNothingWasDeletedWhereItIsCertain() {
+        for status in [400, 401, 403, 404, 409, 422, 503] {
+            XCTAssertTrue(DeletionCopy.failed(status: status).contains("Nothing was deleted"), "\(status)")
+        }
+        let unknown: [Int?] = [500, 502, 504, nil]
+        for status in unknown {
+            XCTAssertFalse(DeletionCopy.failed(status: status).contains("Nothing was deleted"), "\(String(describing: status))")
+        }
+        for sentence in [DeletionCopy.incorrectPassword, DeletionCopy.tooManyAttempts,
+                         DeletionCopy.unreachable, DeletionCopy.nothingSent] {
+            XCTAssertTrue(sentence.contains("Nothing was deleted"), sentence)
+        }
+    }
+
+    // MARK: - The identity token travels with its nonce, or not at all
 
     func testATokenNeverTravelsWithoutItsNonce() async throws {
         func keys(_ body: DeleteAccountBody) throws -> Set<String> {
@@ -559,6 +684,55 @@ final class DeletionAppleNonceTests: XCTestCase {
         let delete = slice(vm, from: "func deleteAccount(password: String?,", to: "\n    }\n")
         XCTAssertTrue(delete.contains("deletionApple.takeForSending()"))
         XCTAssertFalse(vm.contains("private var deletionAppleNonce"), "the nonce is kept for a resend again")
+    }
+
+    /// M2 in the view model: the server's nonce only behind the gate; the
+    /// code path otherwise; a server's apple_reauth answer switches to the
+    /// nonce path; closing the dialog forgets it.
+    func testTheViewModelFetchesANonceOnlyForTheIdentityTokenPath() throws {
+        let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded() async -> Bool {", to: "\n    }\n")
+        let gate = try XCTUnwrap(step.range(of: "if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {"))
+        let nonce = try XCTUnwrap(step.range(of: "api.deletionAppleNonce()"))
+        let otherwise = try XCTUnwrap(step.range(of: "} else {"))
+        let codeOnly = try XCTUnwrap(step.range(of: "apple.authorizationCodeForAccountDeletion()"))
+        XCTAssertTrue(gate.lowerBound < nonce.lowerBound && nonce.lowerBound < otherwise.lowerBound
+                      && otherwise.lowerBound < codeOnly.lowerBound, "the nonce is fetched outside the gate")
+        XCTAssertTrue(step.contains("DeletionAppleFlow.runWithoutNonce("))
+        let delete = slice(vm, from: "func deleteAccount(password: String?,", to: "\n    }\n")
+        XCTAssertTrue(delete.contains("deletionApple.requireIdentityToken()"))
+        XCTAssertTrue(slice(vm, from: "func resetDeletionFlow() {", to: "\n    }\n").contains("deletionApple.clear()"))
+    }
+
+    /// L1: the preflight's `two_factor` asks for the code up front, and the
+    /// code is checked before the Apple step runs, so Apple's sheet comes
+    /// last, once.
+    func testTheTwoFactorCodeIsAskedBeforeTheAppleSheet() throws {
+        let twoFactor = try JSONDecoder().decode(DeletionStepUp.self,
+                                                 from: Data(#"{"factors":["two_factor"],"enforced":false}"#.utf8))
+        XCTAssertTrue(twoFactor.needsTwoFactor)
+        let alias = try JSONDecoder().decode(DeletionStepUp.self, from: Data(#"{"factors":["apple_reauth"]}"#.utf8))
+        XCTAssertFalse(alias.needsTwoFactor)
+
+        let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let preflight = slice(vm, from: "func loadDeletionPreflight() {", to: "\n    }\n")
+        XCTAssertTrue(preflight.contains("if result?.stepUp?.needsTwoFactor == true { self.deleteRequiresTwoFactor = true }"),
+                      "the preflight's two_factor is not asked up front")
+        let delete = slice(vm, from: "func deleteAccount(password: String?,", to: "\n    }\n")
+        let codeCheck = try XCTUnwrap(delete.range(of: "if deleteRequiresTwoFactor {"))
+        let appleStep = try XCTUnwrap(delete.range(of: "await runAppleReauthStepIfNeeded()"))
+        XCTAssertTrue(codeCheck.lowerBound < appleStep.lowerBound)
+    }
+
+    /// N1 in the view model: the dialog's sentences come from `DeletionCopy`.
+    func testTheDeletionDialogsSentencesComeFromDeletionCopy() throws {
+        let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let map = slice(vm, from: "private static func mapDeleteError(_ error: Error) -> String {", to: "\n    }\n")
+        XCTAssertFalse(map.contains("\"Incorrect password\""))
+        XCTAssertFalse(map.contains("\"Account deletion failed. Please try again.\""))
+        XCTAssertFalse(map.contains("\"Too many attempts. Please wait a moment.\""))
+        XCTAssertTrue(map.contains("DeletionCopy.incorrectPassword"))
+        XCTAssertTrue(map.contains("DeletionCopy.failed(status:"))
     }
 
     func testTheTestsRunTheRealFile() throws {
