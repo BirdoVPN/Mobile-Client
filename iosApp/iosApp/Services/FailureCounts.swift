@@ -19,6 +19,8 @@ enum DialFailure: String, CaseIterable, Codable, Sendable {
     case pqNonceInvalid = "pq_nonce_invalid"
     case pqKeypairUnavailable = "pq_keypair_unavailable"
     case pqDeriveFailed = "pq_derive_failed"
+    /// MR-2597: the server's key-confirmation tag did not match.
+    case pqKeyMismatch = "pq_key_mismatch"
     /// This device could not make the connect's ML-KEM keypair
     /// (`APIError.quantumKeyUnavailable`).
     case pqKeygenFailed = "pq_keygen_failed"
@@ -41,6 +43,7 @@ enum DialFailure: String, CaseIterable, Codable, Sendable {
         case .nonceInvalid: self = .pqNonceInvalid
         case .keypairUnavailable: self = .pqKeypairUnavailable
         case .deriveFailed: self = .pqDeriveFailed
+        case .keyMismatch: self = .pqKeyMismatch
         }
     }
 }

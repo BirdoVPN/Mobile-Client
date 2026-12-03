@@ -12,7 +12,117 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * What [BirdoPqManager.performKeyExchange] came to for one post-quantum
+ * connect (MR-2597). Every outcome but [Derived] fails the connect closed;
+ * none of them is a reason to take a classical PSK.
+ */
+sealed class PqExchange {
+    /** The bilateral PSK, Base64, or null when there is none. */
+    open val pskB64: String? get() = null
+
+    /** The PSK this client derived itself. Never printed (MR-1870). */
+    class Derived(override val pskB64: String) : PqExchange() {
+        override fun toString(): String = "Derived([REDACTED])"
+    }
+
+    /**
+     * MR-2597: the server's key-confirmation tag (`pqKeyConfirmTag`) does not
+     * match the key this client derived, or is not a tag. No PSK was derived.
+     * The service refuses the connect hard (`connect_refused_pq_key_mismatch`,
+     * FailureKind.PQ_KEY_MISMATCH, which is terminal, with Desktop's
+     * "Security handshake mismatch… Update BirdoVPN" sentence and the update
+     * action); a live rebuild keeps the live session.
+     */
+    data object KeyMismatch : PqExchange()
+
+    /** No PSK for any other reason; [BirdoPqManager] reported which. */
+    data object Failed : PqExchange()
+}
+
+/**
+ * MR-2597: the BirdoPQ wire fields, read byte for byte as Desktop-Client reads
+ * them (`src-tauri/src/vpn/birdo_pq.rs`, `server_nonce` and
+ * `server_confirm_tag`, Desktop-Client #476), so the clients accept and refuse
+ * exactly the same answers.
+ *
+ * The nonce and the tag are each padded standard Base64 of exactly 32 bytes,
+ * 44 characters, as birdo-web mints them (`Buffer.toString('base64')`). The
+ * text is checked before it is decoded, and only the canonical form is taken:
+ * 43 alphabet characters, then `=`, re-encoding to itself. That is what Rust's
+ * `base64` STANDARD engine accepts on Desktop; `java.util.Base64` and
+ * `android.util.Base64` would also take missing padding, line breaks or
+ * non-zero padding bits, and the three clients must not differ.
+ */
+internal object BirdoPqWire {
+    /** The per-connect nonce birdo-web mints (`PQ_NONCE_BYTES`); MR-2417 review L1. */
+    const val NONCE_BYTES = 32
+
+    /** The key-confirmation tag, one SHA-256 output (`PQ_CONFIRM_TAG_BYTES`). */
+    const val CONFIRM_TAG_BYTES = 32
+
+    /** Padded Base64 of 32 bytes: 44 characters. */
+    const val BASE64_CHARS_OF_32 = 44
+
+    /** 32 bytes as padded standard Base64: 43 alphabet characters and one `=`. */
+    private val BASE64_OF_32 = Regex("[A-Za-z0-9+/]{43}=")
+
+    /** [text] as canonical, padded standard Base64 of exactly 32 bytes, or null. */
+    fun decode32(text: String): ByteArray? {
+        if (!BASE64_OF_32.matches(text)) return null
+        // Cannot throw: the alphabet and the padding were checked above.
+        val raw = java.util.Base64.getDecoder().decode(text)
+        // Canonical only: the last character's two spare bits must be zero.
+        if (raw.size != 32 || java.util.Base64.getEncoder().encodeToString(raw) != text) return null
+        return raw
+    }
+
+    /** Why [text] is not Base64 of 32 bytes: lengths only, never the text. */
+    fun refusal(what: String, text: String): String =
+        if (text.length != BASE64_CHARS_OF_32) {
+            "$what is ${text.length} base64 characters, not $BASE64_CHARS_OF_32"
+        } else {
+            "$what is not canonical base64 of 32 bytes"
+        }
+
+    /** `pqKeyConfirmTag`, read. */
+    sealed class ConfirmTag {
+        /** No tag, or JSON null: an older server. The PSK is derived unchecked, as before. */
+        data object Absent : ConfirmTag()
+
+        /** The 32 tag bytes. Public by design, still never printed. */
+        class Present(val bytes: ByteArray) : ConfirmTag() {
+            override fun toString(): String = "Present([REDACTED])"
+        }
+
+        /** Anything else: a mismatch, never the no-tag path. [reason] names lengths only. */
+        data class NotATag(val reason: String) : ConfirmTag()
+    }
+
+    /**
+     * The server's `pqKeyConfirmTag`, read as Desktop reads it (review L2 of
+     * #476): absent or `null` is no tag; a string must be canonical Base64 of
+     * exactly 32 bytes; anything else (a number, a bool, an object, an array,
+     * an empty or malformed string) is not a tag.
+     */
+    fun confirmTag(field: JsonElement?): ConfirmTag = when {
+        field == null || field is JsonNull -> ConfirmTag.Absent
+        field is JsonPrimitive && field.isString -> {
+            val bytes = decode32(field.content)
+            if (bytes != null) {
+                ConfirmTag.Present(bytes)
+            } else {
+                ConfirmTag.NotATag(refusal("key-confirmation tag", field.content))
+            }
+        }
+        else -> ConfirmTag.NotATag("key-confirmation tag is not a string")
+    }
+}
 
 /**
  * Coordinates BirdoPQ v1 post-quantum WireGuard PSK derivation.
@@ -37,6 +147,19 @@ import java.util.concurrent.atomic.AtomicBoolean
  * protocol. There is no server-PSK "partial" mode: a classical PSK the server
  * sends for a non-PQ session is applied by the service directly, and is not
  * post-quantum (A1-039 removed the unreachable SERVER_PROVIDED mode).
+ *
+ * ## Key confirmation (MR-2597)
+ *
+ * Since contract 1.1.0 (birdo-web #968) the server also sends
+ * `pqKeyConfirmTag`, `HKDF-SHA-256(ss, salt "BirdoPQ-v1-PSK", info
+ * "BirdoPQ-v1-KeyConfirm" || nonce, 32)`. The native derivation compares it with
+ * its own in constant time BEFORE the PSK exists, and a tag that does not
+ * match ends the connect with [PqExchange.KeyMismatch]: no PSK, no classical
+ * fallback. Without the tag, ML-KEM's implicit rejection showed a key the two
+ * sides disagree on only as a WireGuard handshake that never completed. No tag
+ * (an older server) derives the PSK unchecked, as before. Desktop-Client #476
+ * runs the same check; the nonce must be exactly 32 bytes on all three
+ * clients (MR-2417 review L1).
  *
  * ## Lifecycle
  *
@@ -83,8 +206,14 @@ object BirdoPqManager {
     /** WireGuard PresharedKey is exactly 32 bytes. */
     private const val PSK_LENGTH_BYTES = 32
 
-    /** Upper bound for the server-supplied per-connect nonce (server mints 32 B). */
-    private const val MAX_NONCE_BYTES = 64
+    /**
+     * The server-supplied per-connect nonce: exactly what the server mints.
+     * MR-2597 (MR-2417 review L1) narrowed it from 1..64 bytes.
+     */
+    private const val NONCE_BYTES = BirdoPqWire.NONCE_BYTES
+
+    /** What a refused decapsulation hands back (the cause is already reported). */
+    private val FAILED = RosenpassNative.Derivation.Failed(RosenpassNative.DERIVE_FAILED)
 
     enum class Mode { DISABLED, BILATERAL }
 
@@ -209,8 +338,9 @@ object BirdoPqManager {
     }
 
     /**
-     * Performs the BirdoPQ v1 derivation and returns the PSK as Base64, or
-     * `null` when none can be derived.
+     * Performs the BirdoPQ v1 derivation: [PqExchange.Derived] with the PSK as
+     * Base64, [PqExchange.KeyMismatch] when the server's key-confirmation tag
+     * does not match (MR-2597), or [PqExchange.Failed].
      *
      * Called only for a session the server enabled BirdoPQ for
      * (`quantumEnabled`): the ciphertext (in the `rosenpassPublicKey` field)
@@ -220,7 +350,7 @@ object BirdoPqManager {
      * value [getClientPublicKeyB64] returned): only that pair is taken, so a
      * request can never decapsulate with, or consume, another request's pair.
      * Null, or a key with no pending pair, fails closed. Anything less fails
-     * closed (`null`): a
+     * closed: a
      * classical PSK would not match the peer the server configured with the
      * derived one.
      */
@@ -228,19 +358,25 @@ object BirdoPqManager {
         context: Context,
         config: ConnectResponse,
         uploadedPk: String?,
-    ): String? = withContext(Dispatchers.IO) {
-        val bilateralPsk = tryDecapsulate(context, config, uploadedPk)
-        if (bilateralPsk != null) {
+    ): PqExchange = withContext(Dispatchers.IO) {
+        val derivation = tryDecapsulate(context, config, uploadedPk)
+        if (derivation is RosenpassNative.Derivation.Derived) {
+            val bilateralPsk = derivation.psk
             // Zero the prior PSK before swapping (defence-in-depth).
             currentPsk?.fill(0)
             currentPsk = bilateralPsk
             _modeFlow.value = Mode.BILATERAL
             Log.i(TAG, "BirdoPQ v1 BILATERAL — quantum-resistant PSK derived (${bilateralPsk.size} B)")
-            return@withContext Base64.encodeToString(bilateralPsk, Base64.NO_WRAP)
+            return@withContext PqExchange.Derived(Base64.encodeToString(bilateralPsk, Base64.NO_WRAP))
         }
         currentPsk?.fill(0)
         currentPsk = null
         _modeFlow.value = Mode.DISABLED
+        if (derivation is RosenpassNative.Derivation.KeyMismatch) {
+            // MR-2597: reported where it was found (pq_key_mismatch); the
+            // service refuses the connect hard and reports the refusal.
+            return@withContext PqExchange.KeyMismatch
+        }
         // tryDecapsulate reported the specific cause (or logged at debug
         // level for the two by-design nulls: lib not loaded, no ciphertext);
         // this is the abort itself. The service then refuses the connect and
@@ -250,7 +386,7 @@ object BirdoPqManager {
             "pq_abort_no_bilateral_psk",
             "Server enabled BirdoPQ but no bilateral PSK could be derived — aborting",
         )
-        return@withContext null
+        return@withContext PqExchange.Failed
     }
 
     /**
@@ -326,7 +462,9 @@ object BirdoPqManager {
     /**
      * Decapsulates the server-supplied ciphertext into the per-session PSK.
      *
-     * Returns null when:
+     * Returns [RosenpassNative.Derivation.KeyMismatch] when the server's
+     * key-confirmation tag does not match, or is not a tag (MR-2597), and a
+     * [RosenpassNative.Derivation.Failed] when:
      *   - the native lib isn't loaded (built without Rust toolchain),
      *   - the server response doesn't include a ciphertext (`rosenpassPublicKey` field),
      *   - there is no pair for [uploadedPk] (null, consumed, or wiped by
@@ -335,11 +473,15 @@ object BirdoPqManager {
      *   - the native call rejects the input (wrong-sized, etc.),
      *   - the derived PSK is wrong-sized (defensive).
      *
-     * On `null` the connect fails closed; on crypto errors we report and
-     * bail out cleanly so a misconfigured peer is never masked by a silent
-     * downgrade.
+     * On anything but a derived PSK the connect fails closed; on crypto
+     * errors we report and bail out cleanly so a misconfigured peer is never
+     * masked by a silent downgrade.
      */
-    private suspend fun tryDecapsulate(context: Context, config: ConnectResponse, uploadedPk: String?): ByteArray? {
+    private suspend fun tryDecapsulate(
+        context: Context,
+        config: ConnectResponse,
+        uploadedPk: String?,
+    ): RosenpassNative.Derivation {
         // MR-2117: take the hand-off before anything can return, so every
         // exit below (the by-design nulls included) zeroes it.
         val handedOff = uploadedPk?.let { key -> synchronized(pending) { pending.remove(key)?.keypair } }
@@ -360,24 +502,24 @@ object BirdoPqManager {
         context: Context,
         config: ConnectResponse,
         handedOff: RosenpassNative.StaticKeypair?,
-    ): ByteArray? {
+    ): RosenpassNative.Derivation {
         // PFA-H7: integrity-verify FIRST (which also performs the hash-then-load
         // sequence). isLoaded only becomes true after the hash matches.
         if (!RosenpassNative.verifyIntegrity(context)) {
             // Reported at the root, RosenpassNative.verifyIntegrity
             // (pq_disabled_integrity), which all three callers share.
             Log.w(TAG, "rosenpass-jni integrity unverified — bilateral PQ DISABLED")
-            return null
+            return FAILED
         }
         if (!RosenpassNative.isLoaded) {
             Log.d(TAG, "rosenpass-jni not loaded — bilateral PQ unavailable")
-            return null
+            return FAILED
         }
         // Field name re-used: rosenpassPublicKey now carries the ML-KEM ciphertext.
         val ctB64 = config.rosenpassPublicKey
         if (ctB64.isNullOrBlank()) {
             Log.d(TAG, "no PQ ciphertext in response — bilateral PQ skipped")
-            return null
+            return FAILED
         }
         // Field name re-used: rosenpassEndpoint now carries the per-connect nonce.
         // PFA-M5: refuse to derive a PSK against a missing nonce. ML-KEM
@@ -393,28 +535,29 @@ object BirdoPqManager {
                 "pq_nonce_missing",
                 "Server omitted the per-connect PQ nonce — bilateral PQ aborted (PFA-M5)",
             )
-            return null
+            return FAILED
         }
-        val nonce = try { Base64.decode(nonceB64, Base64.NO_WRAP) }
-        catch (e: Exception) {
-            FaultReporter.report(
-                FaultReporter.PATH_QUANTUM,
-                "pq_nonce_malformed",
-                "Malformed PQ nonce — bilateral PQ aborted",
-                e,
-            )
-            return null
-        }
-        // Bound the server-supplied nonce before it crosses the JNI boundary —
-        // an empty or arbitrarily large buffer must not rely on Rust-side
-        // validation alone.
-        if (nonce.isEmpty() || nonce.size > MAX_NONCE_BYTES) {
+        // MR-2597 (MR-2417 review L1): exactly the 32 bytes the server mints,
+        // read as Desktop reads it (BirdoPqWire). The text is checked before it
+        // is decoded, so a large one never is. With the tag stripped, a nonce of
+        // "BirdoPQ-v1-KeyConfirm" || N0 would make the PSK the published tag.
+        if (nonceB64.length != BirdoPqWire.BASE64_CHARS_OF_32) {
             FaultReporter.report(
                 FaultReporter.PATH_QUANTUM,
                 "pq_nonce_out_of_bounds",
-                "PQ nonce out of bounds (${nonce.size} B) — bilateral PQ aborted",
+                "PQ nonce out of bounds (${nonceB64.length} base64 characters, " +
+                    "not $NONCE_BYTES bytes) — bilateral PQ aborted",
             )
-            return null
+            return FAILED
+        }
+        val nonce = BirdoPqWire.decode32(nonceB64)
+        if (nonce == null || nonce.size != NONCE_BYTES) {
+            FaultReporter.report(
+                FaultReporter.PATH_QUANTUM,
+                "pq_nonce_malformed",
+                "Malformed PQ nonce (${BirdoPqWire.refusal("nonce", nonceB64)}) — bilateral PQ aborted",
+            )
+            return FAILED
         }
         val ciphertext = try {
             Base64.decode(ctB64, Base64.NO_WRAP)
@@ -425,7 +568,7 @@ object BirdoPqManager {
                 "Malformed PQ ciphertext — bilateral PQ aborted",
                 e,
             )
-            return null
+            return FAILED
         }
         if (ciphertext.size != RosenpassNative.CIPHERTEXT_BYTES) {
             FaultReporter.report(
@@ -433,7 +576,7 @@ object BirdoPqManager {
                 "pq_ciphertext_wrong_size",
                 "PQ ciphertext has the wrong size (${ciphertext.size} B) — bilateral PQ aborted",
             )
-            return null
+            return FAILED
         }
 
         // MR-703: the hand-off is the only holder. The server encapsulated to
@@ -446,7 +589,7 @@ object BirdoPqManager {
                 "pq_keypair_not_the_uploaded_one",
                 "No ML-KEM keypair from this connect's upload is available to decapsulate with — bilateral PQ aborted",
             )
-            return null
+            return FAILED
         }
         try {
             // Defensive: the pair came from the native generator, which sizes it.
@@ -456,11 +599,31 @@ object BirdoPqManager {
                     "pq_secret_key_wrong_size",
                     "ML-KEM secret key has the wrong size (${keypair.secretKey.size} B) — bilateral PQ aborted",
                 )
-                return null
+                return FAILED
             }
 
-            val psk = try {
-                RosenpassNative.deriveSharedPsk(keypair.secretKey, ciphertext, nonce)
+            // MR-2597: the key-confirmation tag, read as Desktop reads it. A
+            // field that cannot be a tag is a mismatch: never the no-tag path,
+            // which would quietly skip the check. Reasons name lengths only.
+            val confirmTag = when (val field = BirdoPqWire.confirmTag(config.pqKeyConfirmTag)) {
+                is BirdoPqWire.ConfirmTag.Absent -> null
+                is BirdoPqWire.ConfirmTag.Present -> field.bytes
+                is BirdoPqWire.ConfirmTag.NotATag -> {
+                    // Its own code: fault codes are unique (one throttle bucket each).
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "pq_key_confirm_not_a_tag",
+                        "${field.reason}; key confirmation impossible, connect aborted (MR-2597)",
+                    )
+                    return RosenpassNative.Derivation.KeyMismatch
+                }
+            }
+            if (confirmTag == null) {
+                Log.i(TAG, "BirdoPQ: the server sent no key-confirmation tag (an older server); PSK derived without the check")
+            }
+
+            val derivation = try {
+                RosenpassNative.deriveSharedPsk(keypair.secretKey, ciphertext, nonce, confirmTag)
             } catch (e: Throwable) {
                 FaultReporter.report(
                     FaultReporter.PATH_QUANTUM,
@@ -468,28 +631,44 @@ object BirdoPqManager {
                     "Native deriveSharedPsk threw — bilateral PQ aborted",
                     e,
                 )
-                return null
+                return FAILED
             }
-            if (psk == null) {
-                // The native side rejected the input it was given: a server
-                // ciphertext that does not decapsulate against our key.
-                FaultReporter.report(
-                    FaultReporter.PATH_QUANTUM,
-                    "pq_derive_no_result",
-                    "Native deriveSharedPsk returned null — bilateral PQ aborted",
-                )
-                return null
+            return when (derivation) {
+                is RosenpassNative.Derivation.KeyMismatch -> {
+                    // MR-2597: the server's tag is not the one this client
+                    // derives. The native side derived no PSK. Neither tag is
+                    // in the report.
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "pq_key_mismatch",
+                        "Key confirmation FAILED: the server's tag does not match this client's key; " +
+                            "no PSK derived, connect aborted (MR-2597)",
+                    )
+                    derivation
+                }
+                is RosenpassNative.Derivation.Failed -> {
+                    // The native side rejected the input it was given: a server
+                    // ciphertext that does not decapsulate against our key.
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "pq_derive_no_result",
+                        "Native deriveSharedPsk refused the input (status ${derivation.status}) — bilateral PQ aborted",
+                    )
+                    derivation
+                }
+                is RosenpassNative.Derivation.Derived -> if (derivation.psk.size != PSK_LENGTH_BYTES) {
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "pq_derived_psk_wrong_size",
+                        "Native deriveSharedPsk returned a wrong-sized PSK (${derivation.psk.size} B) — bilateral PQ aborted",
+                    )
+                    derivation.psk.fill(0)
+                    FAILED
+                } else {
+                    if (confirmTag != null) Log.i(TAG, "BirdoPQ: key confirmation verified (MR-2597)")
+                    derivation
+                }
             }
-            if (psk.size != PSK_LENGTH_BYTES) {
-                FaultReporter.report(
-                    FaultReporter.PATH_QUANTUM,
-                    "pq_derived_psk_wrong_size",
-                    "Native deriveSharedPsk returned a wrong-sized PSK (${psk.size} B) — bilateral PQ aborted",
-                )
-                psk.fill(0)
-                return null
-            }
-            return psk
         } finally {
             // Zero the connect's secret key once the derivation is done. There
             // is no other copy: this was the only one (MR-703).

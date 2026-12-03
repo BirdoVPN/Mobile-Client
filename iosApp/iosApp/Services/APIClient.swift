@@ -72,6 +72,10 @@ final class APIClient: @unchecked Sendable {
     /// lands AFTER sign-out can never resurrect the wiped session (finding #1).
     private let sessionGeneration = SessionGeneration()
 
+    /// MR-2581: the refresh token the server last answered 401 to while it was
+    /// the stored one, so a sign-out for that 401 spares a pair stored after it.
+    private let deadRefreshToken = DeadRefreshToken()
+
     /// Memoised device identity — see `deviceContext()`. Idempotent, so a
     /// concurrent double-COMPUTE simply recomputes the same value — but the
     /// read/write themselves cross concurrency domains, so they go through
@@ -613,9 +617,16 @@ final class APIClient: @unchecked Sendable {
     ///
     /// Owner 2026-11-13: ANDed with the last-known fleet gate, so a preference
     /// set while the gate was on is not sent while it is off or not known.
-    private static var dnsFilteringEnabled: Bool {
-        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey)
-            && UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
+    private static func dnsFilteringEnabled(gateOn: Bool) -> Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey) && gateOn
+    }
+
+    /// The last-known BirdoShield FLEET gate (`ConnectWire.dnsFilteringGateDefaultsKey`),
+    /// read ONCE per connect request: the body is built under it and the
+    /// returned config carries it (`VPNConnectionConfig.dialedShieldGate`,
+    /// MR-2373), so the session knows which gate it was dialled under.
+    private static var dnsFilteringGateOn: Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
     }
 
     /// `rebuildOf`: the server-side key the LIVE tunnel is riding (Mobile-Client
@@ -654,7 +665,8 @@ final class APIClient: @unchecked Sendable {
         // switched it on (SettingsViewModel persists the same key). Read
         // the raw store at dial time, like quantum above, so the flag a
         // reconnect carries is the one the user set — not a stale VM copy.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         // AUDIT-M-DRIFT: the field is `serverNodeId` (ConnectDto), not `serverId`.
@@ -696,6 +708,7 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
         config.pqUploadedKey = pqPk
         pairHandedToConfig = true
         return config
@@ -723,7 +736,8 @@ final class APIClient: @unchecked Sendable {
         var pairHandedToConfig = false
         defer { if !pairHandedToConfig { BirdoPQManager.shared.discardHandOff(publicKey: pqPk) } }
         // BirdoShield (D18) — the multi-hop twin of getConnectConfig's read.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         let body = try encoder.encode(
@@ -759,6 +773,7 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
         config.pqUploadedKey = pqPk
         pairHandedToConfig = true
         return config
@@ -1041,6 +1056,20 @@ final class APIClient: @unchecked Sendable {
             await refreshActor.reset()
         case .dead:
             await refreshActor.reset()
+            // MR-2581 (I5 of the #653 review): a 401 ends only the session it
+            // answered, as on Android. A sign-out may have landed while this
+            // refresh was on the wire, or a newer pair been stored (a sign-in,
+            // a number rotation's commit): then the token that died is not the
+            // stored one, nothing stored has ended, and the caller's retry
+            // uses whatever is stored now. Otherwise the dead token is recorded
+            // so the sign-out this 401 asks for (`logoutIfUnauthorized`) still
+            // spares a pair stored before it runs.
+            let generationAtAnswer = await sessionGeneration.current
+            guard generationAtAnswer == generationAtStart,
+                  keychain.refreshToken == refresh else {
+                return
+            }
+            deadRefreshToken.record(refresh)
             throw APIError.unauthorized
         case .refused:
             // MR-1771: a 403 is not a verdict on the token (an infrastructure
@@ -1091,6 +1120,8 @@ final class APIClient: @unchecked Sendable {
             // works on it in memory (so its requests do not 401 into another
             // rotation), the spent token is fenced and never presented, and the
             // pair is stored as soon as the keychain takes it.
+            // MR-2581: either way the session on file is alive.
+            deadRefreshToken.forget()
             return
         case .replaced:
             // P2: a session other than the one this refresh renewed is stored
@@ -1118,6 +1149,13 @@ final class APIClient: @unchecked Sendable {
             Task.detached { [weak self] in await self?.logout(bearerToken: dropped) }
             throw APIError.unauthorized
         }
+    }
+
+    /// MR-2581: whether a sign-out for `.unauthorized` may wipe the session now
+    /// on file (`storedRefreshToken`): not when a newer pair was stored after
+    /// the refresh token that got the 401 (`DeadRefreshToken`).
+    func mayEndStoredSession(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayEndSession(stored: storedRefreshToken)
     }
 
     /// Fire `POST /auth/refresh` and return the raw body + response WITHOUT the
