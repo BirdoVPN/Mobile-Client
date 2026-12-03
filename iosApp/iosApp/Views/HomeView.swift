@@ -125,6 +125,8 @@ struct HomeView: View {
         // MR-179 (hold origin): the confirmation also says what signing out
         // does to a deletion on hold, by where it came from, and waits for
         // the list read when no hold is known yet (SignOutConfirmation).
+        // MR-2589 (owner 2026-11-24, "never refresh at sign-out"): that read
+        // and the cancel-first go once, never through a refresh.
         .overlay {
             ZStack {
                 if showLogoutConfirm {
@@ -135,8 +137,9 @@ struct HomeView: View {
                         listAnswered: authVM.pendingDeletion != nil ? true : nil,
                         signOut: {
                             // Order is load-bearing: disconnectForSignOut() tears the
-                            // tunnel down and AWAITS the server-side slot release
-                            // BEFORE logout() wipes the keychain the extension reads.
+                            // tunnel down and reads the access token for the slot
+                            // release BEFORE logout() wipes the keychain the extension
+                            // reads. The release itself is not awaited (MR-2532).
                             await vpnVM.disconnectForSignOut()
                             authVM.logout()
                         },
@@ -405,6 +408,9 @@ struct HomeView: View {
         // A live server switch tears the tunnel down and rebuilds it on the new
         // node — never show "Protected" over the new name until it lands.
         if vpnVM.isSwitching { return "Switching server…" }
+        // MR-2212: the automatic retry on another server, or the check that
+        // follows a dial no relay answered.
+        if let recovery = vpnVM.relayRecovery { return recovery.label }
         // Guests can never be connected; say what is true rather than the bare
         // "Not Connected", which reads like a failure the user should fix.
         // Not "Not signed in": nothing needs signing in to any more, and the
@@ -424,7 +430,9 @@ struct HomeView: View {
     }
 
     private var statusTone: StatusBadgePill.Tone {
-        if vpnVM.isSwitching || vpnVM.connectionPhase == .reconnecting { return .warning }
+        if vpnVM.isSwitching || vpnVM.relayRecovery != nil || vpnVM.connectionPhase == .reconnecting {
+            return .warning
+        }
         switch vpnVM.tunnelPhase {
         case .protected: return .success
         case .connecting: return .warning
@@ -433,7 +441,9 @@ struct HomeView: View {
     }
 
     private var statusIcon: String? {
-        if vpnVM.isSwitching || vpnVM.connectionPhase == .reconnecting { return "arrow.triangle.2.circlepath" }
+        if vpnVM.isSwitching || vpnVM.relayRecovery != nil || vpnVM.connectionPhase == .reconnecting {
+            return "arrow.triangle.2.circlepath"
+        }
         switch vpnVM.tunnelPhase {
         case .protected: return nil // pulse dot instead
         case .connecting: return "arrow.triangle.2.circlepath"
@@ -542,6 +552,14 @@ struct HomeView: View {
                 // missing sentence the generic one (ConnectRefusal.swift).
                 // ErrorBanner announces assertively.
                 ErrorBanner(message, icon: "exclamationmark.circle")
+                // MR-2493 (design §3.2 step 4): a location the user picked did
+                // not answer and no relay in its city or country could be
+                // tried, or the one retry there did not answer either. One
+                // tap to the best other location; Birdo never moves
+                // there on its own. Only beside the message it was made for.
+                if let offer = vpnVM.relayOffer, offer.isShown(beside: message) {
+                    relayOfferButton(offer)
+                }
                 // MR-139: keyed on the refusal's reason, never its wording.
                 // The plan or the Free allowance is what stands in the way, so
                 // the way out is one tap away (Android: View plans).
@@ -588,6 +606,28 @@ struct HomeView: View {
                 )
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("home_device_notice")
+            }
+
+            // MR-2343 (birdo-web #590): the Free allowance is used and the
+            // server ends the session when its grace window does. Not an error:
+            // nothing has failed yet. A notice with the way out, as on Android.
+            if vpnVM.isConnected, let grace = vpnVM.quotaGrace {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(grace.message)
+                        .birdoFont(13)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("View plans") { showPlans = true }
+                        .birdoFont(13, weight: .semibold)
+                }
+                .foregroundStyle(BirdoTheme.accentSoft)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: BirdoTheme.Radius.md, style: .continuous)
+                        .fill(BirdoTheme.accentBg)
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("home_quota_grace")
             }
 
             if let advisory = vpnVM.updateAdvisory {
@@ -875,6 +915,36 @@ struct HomeView: View {
         .accessibilityHint("Select server")
     }
 
+    /// MR-2493: the offer's one tap, "Try <location>". One accessibility
+    /// element (the button) whose label names the place and its country.
+    /// Scaled with Dynamic Type through `.birdoFont`, never a fixed size, and
+    /// the words wrap instead of truncating at the largest sizes.
+    private func relayOfferButton(_ offer: RelayOffer) -> some View {
+        Button {
+            vpnVM.acceptRelayOffer()
+        } label: {
+            Text(offer.title)
+                .birdoFont(14, weight: .semibold)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(BirdoTheme.onSurface)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(
+                    RoundedRectangle(cornerRadius: BirdoTheme.Radius.sub, style: .continuous)
+                        .fill(BirdoTheme.white05)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: BirdoTheme.Radius.sub, style: .continuous)
+                        .strokeBorder(BirdoTheme.hairlineSoft, lineWidth: 1)
+                )
+        }
+        .buttonStyle(PressScaleButtonStyle())
+        .accessibilityLabel(offer.accessibilityLabel)
+        .accessibilityIdentifier("home_relay_offer")
+    }
+
     /// Honest about what is known: the count only after the public list has
     /// actually loaded, never a placeholder number.
     private var guestLocationsSubtitle: String {
@@ -887,21 +957,32 @@ struct HomeView: View {
 
     // MARK: - Connect CTA (Android §3.4 CompactConnectButton)
 
-    private enum ConnectCTA: Equatable { case idle, busy, connected }
+    /// `reconnecting`: the session is being brought back (MR-2371). The
+    /// button offers Disconnect, enabled, in the busy colours: the pill says
+    /// "Reconnecting…", and this is the way out of a recovery that is not
+    /// coming back (Android `HomeConnectionModel.ctaModel`).
+    private enum ConnectCTA: Equatable { case idle, busy, connected, reconnecting }
+
+    /// What a tap does, from the pure `ConnectAction` (ConnectionPhaseTests).
+    private var ctaAction: ConnectAction {
+        ConnectAction.resolve(phase: vpnVM.connectionPhase,
+                              isSwitching: vpnVM.isSwitching,
+                              isConnected: vpnVM.isConnected,
+                              isConnecting: vpnVM.isConnecting)
+    }
 
     private var cta: ConnectCTA {
         // A live switch is a busy state — the button must not offer
         // "Disconnect" over a half-torn-down tunnel mid-switch.
-        if vpnVM.isSwitching { return .busy }
-        if vpnVM.connectionPhase == .reconnecting { return .busy }
-        if vpnVM.isConnected { return .connected }
-        if vpnVM.isConnecting { return .busy }
-        return .idle
+        switch ctaAction {
+        case .busy: return .busy
+        case .connect: return .idle
+        case .disconnect: return vpnVM.connectionPhase == .reconnecting ? .reconnecting : .connected
+        }
     }
 
     private var ctaLabel: String {
         if vpnVM.isSwitching { return "Switching…" }
-        if vpnVM.connectionPhase == .reconnecting { return ConnectionPhase.reconnectingLabel }
         // Say what the tap will actually do. A guest tapping "Connect" gets a
         // sign-in sheet, and a button that hides that is the kind of thing App
         // Review calls misleading.
@@ -910,10 +991,15 @@ struct HomeView: View {
         // barrier that was removed.
         if isGuest && cta == .idle { return "Connect" }
         switch cta {
-        case .connected: return "Disconnect"
+        case .connected, .reconnecting: return "Disconnect"
         case .busy:      return "Connecting…"
         case .idle:      return "Connect"
         }
+    }
+
+    /// MR-2371: what Disconnect does while reconnecting, for VoiceOver.
+    private var ctaHint: String {
+        cta == .reconnecting ? "Stops reconnecting" : ""
     }
 
     private var connectButton: some View {
@@ -944,7 +1030,7 @@ struct HomeView: View {
                     RoundedRectangle(cornerRadius: BirdoTheme.Radius.card,
                                      style: .continuous)
                         .fill(BirdoTheme.Gradients.connectBusy)
-                        .opacity(cta == .busy ? 1 : 0)
+                        .opacity(cta == .busy || cta == .reconnecting ? 1 : 0)
                     RoundedRectangle(cornerRadius: BirdoTheme.Radius.card,
                                      style: .continuous)
                         .fill(BirdoTheme.Gradients.connectConnected)
@@ -965,6 +1051,7 @@ struct HomeView: View {
                 radius: 16, x: 0, y: 14)
         .animation(anim(BirdoTheme.Motion.decel(BirdoTheme.Motion.emphasis)), value: cta)
         .accessibilityLabel(ctaLabel)
+        .accessibilityHint(ctaHint)
     }
 
     private func handleConnectTap() {
@@ -976,14 +1063,21 @@ struct HomeView: View {
             // guideline 5.1.1(v) requires: the user enters no personal
             // information to reach a non-account-based feature.
             authVM.provisionAnonymously(reason: .connect)
-        } else if vpnVM.isConnected {
-            disconnectHapticTick += 1
-            vpnVM.disconnect()
-        } else if !vpnVM.isConnecting {
-            connectHapticTick += 1
-            // Refusals ("Select a server first", device caps, plan gates,
-            // offline nodes, 426) land in vpnVM.error → banner above.
-            vpnVM.connect()
+        } else {
+            switch ctaAction {
+            case .disconnect:
+                // Also while reconnecting (MR-2371): it stops the system's
+                // re-dial too (VPNManager.disconnect disarms on-demand first).
+                disconnectHapticTick += 1
+                vpnVM.disconnect()
+            case .connect:
+                connectHapticTick += 1
+                // Refusals ("Select a server first", device caps, plan gates,
+                // offline nodes, 426) land in vpnVM.error → banner above.
+                vpnVM.connect()
+            case .busy:
+                break
+            }
         }
     }
 }

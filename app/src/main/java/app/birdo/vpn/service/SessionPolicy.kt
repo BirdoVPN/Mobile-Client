@@ -93,6 +93,15 @@ enum class FailureKind(val terminal: Boolean) {
     /** Quantum Protection was requested and could not be completed. Fail-closed by design. */
     QUANTUM_FAILED(true),
 
+    /**
+     * MR-2597: the server's post-quantum key-confirmation tag does not match
+     * this client's key: a regression or tampering between the app and the
+     * API, not something turning Quantum Protection off should fix. Never
+     * re-dialled, never a classical fallback; the way out is an update
+     * ([SessionCopy.PQ_KEY_MISMATCH], Remedy.UPDATE), as on Desktop.
+     */
+    PQ_KEY_MISMATCH(true),
+
     /** Stealth Mode was requested and could not start. Fail-closed by design. */
     STEALTH_FAILED(true),
 
@@ -710,15 +719,85 @@ internal object SessionCopy {
     /** The heartbeat said "evicted" (WEB-HB's canonical sentence). */
     const val EVICTED =
         "Another device on your account connected, so this one was disconnected. Tap Connect to take it back."
-    /** The heartbeat said a Multi-Hop node went away for good ("server_offline", valid = false). */
+    /**
+     * The heartbeat said the server went away for good ("server_offline",
+     * valid = false), and the client chose it: it moves (MR-2492). Never for
+     * a location the user picked, see [serverOffline].
+     */
     const val SERVER_OFFLINE = "This server went offline. Reconnecting to another location…"
     const val MULTI_HOP_ROUTE_OFFLINE =
         "A server on your Multi-Hop route went offline. Choose another entry or exit."
+
+    /**
+     * MR-2492 round 2: what a location the user picked hears while the app
+     * finds out whether another server in its country can take over. It may
+     * not move at all, so nothing here promises a move. iOS's words for the
+     * same wait (RelayRecovery.checkingNetwork, Mobile #645).
+     */
+    const val CHECKING_CONNECTION = "Checking the connection…"
+
+    /**
+     * MR-2492 round 2: what the server-offline teardown says, by who chose
+     * the server. "Another location" only for the client's own pick, which
+     * may move anywhere; a location the user picked hears [CHECKING_CONNECTION].
+     */
+    fun serverOffline(pickedBy: SelectionOrigin): String =
+        if (pickedBy == SelectionOrigin.AUTOMATIC) SERVER_OFFLINE else CHECKING_CONNECTION
+
+    /**
+     * MR-2492: the server went offline and nothing reachable is left to move
+     * to: a location the user picked has no other server in its country (it
+     * never leaves its country without a tap), or the server is no longer
+     * listed at all. Home offers Choose server beside it (homeRemedy). The
+     * call to action is Desktop #464's. When nothing the plan can use is left
+     * anywhere, it is [NO_SERVERS] instead (lead vpn-c6, round 2).
+     * Owner wording sign-off pending; this is the one place the sentence lives.
+     */
+    const val SERVER_UNREACHABLE = "This server isn't reachable right now. Choose a server to connect."
+
+    /**
+     * MR-2595: the one retry after a server never answered its first
+     * handshake stays in the country: always so for a location the user
+     * picked, and for a server the client chose whose retry found one there.
+     * Desktop #470's sentence, word for word.
+     */
+    const val RELAY_RETRY_SAME_COUNTRY =
+        "That server didn't answer, so BirdoVPN is trying another server in the same country."
+
+    /** MR-2595: the same, for a server the client chose whose retry goes abroad (Desktop #470). */
+    const val RELAY_RETRY_ANYWHERE =
+        "That server didn't answer, so BirdoVPN is trying the best other server, which may be in another country."
+
+    /**
+     * MR-2595: Home's notice while the one retry runs, from who chose the
+     * server that did not answer and how far the retry goes (classes, never a
+     * server). A location the user picked only ever moves inside its country,
+     * and so does a retry that stays in its city or country; only the client's
+     * pick that goes abroad hears that it MAY be another country. Desktop's
+     * relayRetryCopy, decision for decision.
+     */
+    fun relayRetry(origin: SelectionOrigin, reach: RelayRetry.Reach): String =
+        if (origin == SelectionOrigin.USER || reach != RelayRetry.Reach.OTHER_COUNTRY) {
+            RELAY_RETRY_SAME_COUNTRY
+        } else {
+            RELAY_RETRY_ANYWHERE
+        }
     const val REAPED = "The server dropped this connection while the device was idle. Reconnecting…"
     const val NO_TUNNEL = "Couldn't establish a secure tunnel to this server. Try another location."
     const val QUANTUM_FAILED =
         "Quantum-protected handshake failed. Not connecting, because continuing would fall back to " +
             "weaker encryption. Try again, or turn off Quantum Protection in Settings to connect without it."
+    /**
+     * MR-2597 review L1: a key-confirmation mismatch. Desktop-Client #476's
+     * shipped sentence, verbatim (`src/lib/errors.ts` PQ_KEY_MISMATCH_COPY,
+     * action `update`). Unlike [QUANTUM_FAILED] it never suggests turning
+     * Quantum Protection off: a mismatch is the wrong moment to downgrade.
+     * iOS shows the same sentence (PQFailure.keyMismatchCopy).
+     */
+    const val PQ_KEY_MISMATCH =
+        "Security handshake mismatch: BirdoVPN and the server didn't agree on the quantum-protected " +
+            "key, so BirdoVPN didn't connect. Update BirdoVPN to the latest version. If that doesn't " +
+            "help, contact support."
     /**
      * Fail-closed, so it has to name the way out, as [QUANTUM_FAILED] does: a
      * node that cannot run Stealth refuses every connect until the user

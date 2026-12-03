@@ -20,6 +20,7 @@ import app.birdo.vpn.service.BirdoVpnService
 import app.birdo.vpn.service.MultiHopPolicy
 import app.birdo.vpn.service.QuotaGrace
 import app.birdo.vpn.service.BirdoPqManager
+import app.birdo.vpn.service.SelectionOrigin
 import app.birdo.vpn.service.SessionCopy
 import app.birdo.vpn.service.VpnManager
 import app.birdo.vpn.service.VpnState
@@ -93,6 +94,8 @@ data class VpnUiState(
     val stealthChosen: Boolean = false,
     /** Asked for Stealth, connected without it for the plan (VpnManager.stealthNotice). */
     val stealthNotice: String? = null,
+    /** MR-2595: the one retry on another server after no first handshake is running (VpnManager.relayRetryNotice). */
+    val relayRetryNotice: String? = null,
     /** MR-2221: what the last refused connect said about a restricted account (VpnManager.accountRestriction). */
     val accountRestriction: AccountRestriction? = null,
     /** MR-2220: the server's notice on a successful connect (VpnManager.deviceNotice). */
@@ -135,6 +138,13 @@ data class VpnUiState(
      * treats unknown as AVAILABLE. See [nextDnsFilteringAvailable].
      */
     val dnsFilteringAvailable: Boolean? = null,
+    /**
+     * MR-2373: the fleet gate the current session was dialled under
+     * (VpnManager.sessionShieldGate), or null with no session. A gate the
+     * server flips while connected does not re-dial (owner 2026-11-20); the
+     * BirdoShield row reads this to say "Applies when you next connect".
+     */
+    val sessionShieldGate: Boolean? = null,
     /**
      * MR-1980: the free plan's monthly cap as `GET /api/client-config`
      * publishes it (`plans.RECON.bandwidthLimitGb`, birdo-web#708), or null —
@@ -306,6 +316,16 @@ class VpnViewModel @Inject constructor(
     /** See [PendingDial]. Cleared when the permission is granted or denied. */
     private var pendingDial: PendingDial? = null
 
+    /**
+     * MR-2492 (MR-2212's rule; iOS VpnViewModel.selectionOrigin): the id of
+     * the selection the CLIENT made, not the user ([preselect]). Connect dials
+     * it as [SelectionOrigin.AUTOMATIC], which may move to another country
+     * once if its server goes offline. Any pick of the user's clears it, the
+     * pre-selected server included, so a location the user chose never leaves
+     * its country without a tap.
+     */
+    private var automaticPickId: String? = null
+
     /** The stats poll, alive only while connected (A1-036). */
     private var statsJob: Job? = null
 
@@ -323,6 +343,7 @@ class VpnViewModel @Inject constructor(
         startStateSync()
         startPrivateDnsSync()
         startQuotaSync()
+        startRelayRetrySync()
         // Pre-publish any cached subscription so Profile tab is never empty on first paint.
         repository.cachedSubscriptionOrNull()?.let {
             _uiState.value = _uiState.value.copy(subscription = it)
@@ -418,7 +439,9 @@ class VpnViewModel @Inject constructor(
 
             if (lastServerId != null) {
                 tracing("Auto-connecting to last server: $lastServerId")
-                when (val result = vpnManager.connect(lastServerId)) {
+                // MR-2492: as whoever chose it, which the dial that landed on it recorded.
+                val pickedBy = SelectionOrigin.ofLastServer(prefs.lastServerAutoPicked)
+                when (val result = vpnManager.connect(lastServerId, pickedBy = pickedBy)) {
                     is ApiResult.Success -> { /* state syncs via startStateSync */ }
                     is ApiResult.Error -> if (fallsBackToQuickConnect(result)) {
                         tracing("Auto-connect: the saved server is gone or locked, trying quick connect")
@@ -500,6 +523,36 @@ class VpnViewModel @Inject constructor(
         viewModelScope.launch {
             vpnManager.deviceNotice.collect { notice ->
                 _uiState.value = _uiState.value.copy(deviceNotice = notice)
+            }
+        }
+        viewModelScope.launch {
+            vpnManager.sessionShieldGate.collect { gate ->
+                _uiState.value = _uiState.value.copy(sessionShieldGate = gate)
+            }
+        }
+    }
+
+    /**
+     * MR-2595: the one retry on another server after no first handshake.
+     * Home says it is running, and once it lands the card names where the
+     * tunnel is, while who chose the location it replaced stays as it was:
+     * the client's pick stays the client's ([automaticPickId]), a location the
+     * user picked stays theirs. Desktop #470's M1 was a moved user pick
+     * relabelled as the client's, which a later retry could take abroad.
+     */
+    private fun startRelayRetrySync() {
+        viewModelScope.launch {
+            vpnManager.relayRetryNotice.collect { notice ->
+                _uiState.value = _uiState.value.copy(relayRetryNotice = notice)
+            }
+        }
+        viewModelScope.launch {
+            vpnManager.relayRetryLanded.collect { landing ->
+                automaticPickId = landing.server.id.takeIf { landing.origin == SelectionOrigin.AUTOMATIC }
+                // The listed entry when the screen has it, else the retry's own
+                // (from the fresh list), so the card never names the server that failed.
+                val server = _uiState.value.servers.firstOrNull { it.id == landing.server.id } ?: landing.server
+                _uiState.value = _uiState.value.copy(selectedServer = server, pendingSwitchServerId = null)
             }
         }
     }
@@ -590,9 +643,7 @@ class VpnViewModel @Inject constructor(
                         // Connect tap moved the user — São Paulo became Toronto
                         // on the emulator — and an Always-on boot then dialled
                         // Toronto as "the last server".
-                        selectedServer = _uiState.value.selectedServer
-                            ?: lastUsableServer(servers)
-                            ?: VpnManager.bestServer(servers),
+                        selectedServer = _uiState.value.selectedServer ?: preselect(servers),
                     )
                     pruneRetiredMultiHopNodes(servers)
                 }
@@ -609,6 +660,19 @@ class VpnViewModel @Inject constructor(
     private fun lastUsableServer(servers: List<VpnServer>): VpnServer? {
         val last = prefs.lastServerId ?: return null
         return servers.firstOrNull { it.id == last && it.accessible && it.isOnline }
+    }
+
+    /**
+     * The selection a screen with none starts with: the user's last server,
+     * else the best one (K10, above). MR-2492: records whether that is the
+     * client's own pick ([automaticPickId]): the best server always is; the
+     * last server is when the client had picked it too.
+     */
+    private fun preselect(servers: List<VpnServer>): VpnServer? {
+        val last = lastUsableServer(servers)
+        val pick = last ?: VpnManager.bestServer(servers)
+        automaticPickId = pick?.id?.takeIf { last == null || prefs.lastServerAutoPicked }
+        return pick
     }
 
     /** The server a single-hop recovery re-dials (VpnManager.redial: prefs.lastServerId), if listed. */
@@ -724,7 +788,11 @@ class VpnViewModel @Inject constructor(
         // The next account must not dial this one's server or inherit its plan
         // (REVIEW-AND-007).
         prefs.lastKnownPlan = null
+        // MR-2492 (review of #652, L2): nor who chose it. The flag first, so a
+        // death between the two writes leaves the safe side, the user's.
+        prefs.lastServerAutoPicked = false
         prefs.lastServerId = null
+        automaticPickId = null
         _uiState.value = _uiState.value.copy(
             servers = emptyList(),
             selectedServer = null,
@@ -749,6 +817,10 @@ class VpnViewModel @Inject constructor(
      * `false` (owner 2026-11-13): the row shows only once a fetch said the gate
      * is on. The dial reads the same last-known answer, persisted in
      * [AppPreferences.dnsFilteringGateOn].
+     *
+     * A change while connected never re-dials (owner 2026-11-20, MR-2373): the
+     * session keeps the gate it was dialled under ([VpnUiState.sessionShieldGate])
+     * and the BirdoShield row says "Applies when you next connect".
      *
      * The same response carries the free plan's cap for the paywall (MR-1980,
      * [nextFreePlanCapGb]) and the plan-gating table (MR-1517), which the
@@ -863,6 +935,9 @@ class VpnViewModel @Inject constructor(
         // actually accepted, so a banner cannot outlive the tap that caused it.
         val relabelOnly = !onTunnel || prev?.id == server.id
         val seq = ++switchSeq
+        // MR-2492: the user chose this location, even when it is the one the
+        // client had pre-selected; a live switch below dials it as theirs.
+        automaticPickId = null
         _uiState.value = _uiState.value.copy(
             selectedServer = server,
             connectError = null,
@@ -1013,9 +1088,12 @@ class VpnViewModel @Inject constructor(
         }
 
         _uiState.value = _uiState.value.copy(connectError = null)
+        // MR-2492: the client's own pick may move country once if its server
+        // goes offline; anything else is the user's and never leaves its country.
+        val pickedBy = if (server.id == automaticPickId) SelectionOrigin.AUTOMATIC else SelectionOrigin.USER
         // A failure is published by VpnManager as the session's Error, with
         // the canonical copy (426 included); nothing to copy here.
-        viewModelScope.launch { vpnManager.connect(server.id) }
+        viewModelScope.launch { vpnManager.connect(server.id, pickedBy = pickedBy) }
     }
 
     fun quickConnect() {

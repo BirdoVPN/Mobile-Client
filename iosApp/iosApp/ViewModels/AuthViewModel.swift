@@ -422,7 +422,15 @@ final class AuthViewModel: ObservableObject {
         let controller = HeldDeletionController(
             server: HeldDeletionController.Server(
                 list: { try await api.pendingDeletion() },
-                cancel: { id in try await api.cancelPendingChange(id: id) }),
+                cancel: { id in try await api.cancelPendingChange(id: id) },
+                // MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the
+                // Sign Out flow's read and cancel-first go once, with the
+                // access token on file read here (before the wipe), never
+                // through a refresh.
+                listForSignOut: { try await api.pendingDeletionForSignOut(bearer: api.storedAccessToken) },
+                cancelForSignOut: { id in
+                    try await api.cancelPendingChangeForSignOut(id: id, bearer: api.storedAccessToken)
+                }),
             store: keychain,
             endsSession: { [weak self] error in self?.logoutIfUnauthorized(error) ?? false },
             isSignedIn: { [weak self] in self?.isLoggedIn ?? false })
@@ -461,8 +469,19 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// MR-179 (hold origin): the list read a sign-out confirmation waits for
-    /// (`SignOutHold.check`, `cancelThenRecheck`). True when the server answered.
+    /// (`SignOutHold.check`, and the read after `prepareSignOut`'s
+    /// cancel-first). True when the server answered. MR-2589 (owner
+    /// 2026-11-24, "never refresh at sign-out"): sent once, never through a
+    /// refresh, and not sent without a usable access token, which reads as
+    /// "could not check".
     func readHeldDeletionForSignOut() async -> Bool {
+        await heldDeletions.read(forSignOut: true)
+    }
+
+    /// The ordinary read, awaited (a 401 may refresh), after "Cancel deletion"
+    /// in a sign-out confirmation: the user stays signed in for that, as on
+    /// Desktop #475 (`cancelHeldDeletion(hold.id)` and its re-read).
+    func readHeldDeletion() async -> Bool {
         await reloadPendingDeletion()
     }
 
@@ -484,18 +503,23 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// The same cancel, awaited: the sign-out confirmations' "Cancel deletion"
-    /// and the cancel a sign-out makes first for a hold filed here
-    /// (`SignOutHold.prepareSignOut`). One at a time: a second call for the
-    /// same id waits for the first. Only `.cancelled` / `.alreadyGone` are the
-    /// server's word that the hold is gone. The caller reads the list again.
+    /// and, `forSignOut`, the cancel a sign-out makes first for a hold filed
+    /// here (`SignOutHold.prepareSignOut`). One at a time: a second call for
+    /// the same id waits for the first. Only `.cancelled` / `.alreadyGone` are
+    /// the server's word that the hold is gone. The caller reads the list again.
     /// Capped at `HeldDeletionController.cancelCap` (MR-2389 R2).
     ///
     /// MR-2389 (R3): a list read already in flight is left alone until the
     /// cancel SUCCEEDS. If the cancel fails, that read's answer still stands
     /// (as Android #623); once it succeeds, the read is stale and dropped.
-    func cancelHeldDeletion(id: String) async -> HeldDeletionCancelOutcome {
+    ///
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): `forSignOut`
+    /// sends it once, never through a refresh, and not without a usable
+    /// access token (then it failed, and the sign-out stops). "Cancel
+    /// deletion" keeps the ordinary path: the user stays signed in for it.
+    func cancelHeldDeletion(id: String, forSignOut: Bool = false) async -> HeldDeletionCancelOutcome {
         pendingDeletionError = nil
-        let outcome = await heldDeletions.cancel(id: id)
+        let outcome = await heldDeletions.cancel(id: id, forSignOut: forSignOut)
         switch outcome {
         case .cancelled, .alreadyGone:
             pendingDeletionTask?.cancel()
@@ -645,7 +669,11 @@ final class AuthViewModel: ObservableObject {
         // Cold-start routing from local tokens only: logged in iff either
         // stored JWT is unexpired. Unparseable = expired (fail-safe). Never on
         // a previous install's session that a failed clean-up left behind.
+        // #671 review (MR-2580): nor on a refresh token a rotation spent and
+        // could not replace (`SessionTokenVault`): it is never presented, and
+        // the session is signed out here, locally, with no request.
         let sessionLive = !install.storedSessionUnusable
+            && !keychain.storedRefreshTokenIsSpent
             && (Self.isTokenLive(keychain.accessToken) || Self.isTokenLive(keychain.refreshToken))
         // A signed-in session is no longer grandfathered into consent: it
         // used to set `gdpr_consented` here, which made a signed-in user
@@ -677,7 +705,7 @@ final class AuthViewModel: ObservableObject {
             // account number included (#485 review): `clear()` alone kept
             // `anonymous_id`, a signed-out device's copy of a previous
             // account's number.
-            if keychain.accessToken != nil || keychain.refreshToken != nil {
+            if keychain.accessToken != nil || keychain.refreshToken != nil || keychain.storedRefreshTokenIsSpent {
                 LocalSignOut.wipe(keychain)
             }
         }
@@ -1217,10 +1245,14 @@ final class AuthViewModel: ObservableObject {
                 error = "Your account was created, but this device could not store the session. Sign in with the account number you just saved."
                 return
             }
+            sessionEpoch &+= 1
             AnonymousNumberRecord.recordSignIn(anonymous: true, number: minted, in: keychain)
             keychain.setSignedInWithApple(false)
             isLoggedIn = true
             Task { [weak self] in
+                // L1: a new session owes nothing to the last one's refresh
+                // wait, before its first request.
+                await self?.api.beginSession()
                 if let profile = try? await self?.api.fetchProfile() {
                     self?.applyProfile(profile)
                 }
@@ -1341,18 +1373,36 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
+    /// MR-1771 / MR-2500: the app came to the foreground (ContentView's
+    /// `scenePhase == .active`). A token refresh the server held (429) or
+    /// that is backing off (403, 5xx, no answer) is retried now if its wait
+    /// is over, never sooner and never on a timer
+    /// (`APIClient.retryHeldRefresh`). Only a 401 signs out, here as anywhere.
+    func retryHeldRefresh() async {
+        guard isLoggedIn else { return }
+        do {
+            try await api.retryHeldRefresh()
+        } catch {
+            logoutIfUnauthorized(error)
+        }
+    }
+
     // MARK: - Logout / Session Expiry
 
     /// Sign out. ORDER IS LOAD-BEARING for callers: run
     /// `VpnViewModel.disconnect()` BEFORE this — logout wipes the shared
     /// keychain the tunnel extension reads. Server-side revocation is
     /// best-effort and never blocks the local wipe.
+    ///
+    /// MR-2532: both tokens are read before the wipe, and the server half
+    /// (`APIClient.signOut`) presents the refresh token whenever the access
+    /// token cannot end the session. It never refreshes.
     func logout() {
-        let token = keychain.accessToken
-        if token != nil {
+        let tokens = SignOutTokens(accessToken: keychain.accessToken, refreshToken: keychain.refreshToken)
+        if tokens.accessToken != nil || tokens.refreshToken != nil {
             let api = self.api
             Task.detached {
-                await api.logout(bearerToken: token)
+                await api.signOut(tokens)
             }
         }
         completeLocalLogout()
@@ -1366,13 +1416,26 @@ final class AuthViewModel: ObservableObject {
     @discardableResult
     func logoutIfUnauthorized(_ error: Error) -> Bool {
         guard case APIError.unauthorized = error else { return false }
+        // MR-2581 (I5 of the #653 review): only the session that died is
+        // signed out. A pair stored after its 401 (a number rotation's
+        // commit, a sign-in) is a session that 401 said nothing about.
+        guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
             completeLocalLogout()
         }
         return true
     }
 
+    /// MR-2581: which session this app is in, counted on the main actor. A
+    /// sign-out and every sign-in start a new one, synchronously, before
+    /// anything else. A number rotation stores its pair only if the session it
+    /// sent its confirm from is still the current one
+    /// (`AnonNumberRotationCommit`). APIClient's own generation cannot fence
+    /// that: a sign-out bumps it later, from a Task.
+    private(set) var sessionEpoch: UInt64 = 0
+
     private func completeLocalLogout() {
+        sessionEpoch &+= 1
         // Keychain keeps `device_id` (stable device identity) — everything else
         // goes, the anonymous account number too, as on Android
         // (`TokenManager.clearAll()`): no signed-out screen reads it, and a
@@ -1730,6 +1793,11 @@ final class AuthViewModel: ObservableObject {
             error = "Could not securely store your session. Please try again."
             return false
         }
+        // MR-2581: a new session, synchronously, before the await below.
+        sessionEpoch &+= 1
+        // L1 (review of #653): a refresh wait, backoff or retry the previous
+        // session earned is not this one's, with or without a sign-out first.
+        await api.beginSession()
         switch context {
         case .anonymousLogin, .anonymousCreate:
             // #485 review: with no number for THIS account (a registration

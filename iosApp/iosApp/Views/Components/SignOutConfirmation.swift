@@ -25,7 +25,16 @@ import SwiftUI
 /// names a hold (MR-2389 R1). While signing out the dialog cannot be
 /// dismissed, so a cancel never lands unseen; that state is bounded: the
 /// cancel at `HeldDeletionController.cancelCap` (10 s, R2), the re-read at
-/// `SignOutHold.readWait` (3 s). Android #623 at e2337eb1 does the same.
+/// `SignOutHold.readWait` (3 s); the slot release is not waited for (#666).
+/// Android #623 at e2337eb1 does the same.
+///
+/// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the opening read,
+/// the cancel-first and the read after it are part of the Sign Out. Each goes
+/// once with the access token on file, never through a refresh, and is not
+/// sent without a usable one: the read then says it could not check, and the
+/// cancel-first stops the sign-out (Try again / Sign out anyway), as Desktop
+/// #475. "Cancel deletion" is not a sign-out (the user stays signed in for
+/// it), so it keeps the app's ordinary path.
 struct SignOutConfirmation: View {
     @EnvironmentObject var authVM: AuthViewModel
 
@@ -168,10 +177,11 @@ struct SignOutConfirmation: View {
         cancelError = nil
         cancelNote = nil
         Task { @MainActor in
+            // MR-2589: the cancel-first and its re-read go once, never refreshed.
             let step = await SignOutHold.prepareSignOut(
                 notice,
                 current: { authVM.heldDeletion },
-                cancel: { id in await authVM.cancelHeldDeletion(id: id) },
+                cancel: { id in await authVM.cancelHeldDeletion(id: id, forSignOut: true) },
                 read: { [authVM] in await authVM.readHeldDeletionForSignOut() })
             switch step {
             case .signOut(let cancelled):
@@ -218,6 +228,8 @@ struct SignOutConfirmation: View {
     /// most `SignOutHold.readWait`). After a 404 only a read that answered may
     /// say that nothing waits any more; after a 200 nothing is known to wait
     /// unless that read names a hold (MR-2389 R1, `CancelResult.listKnown`).
+    /// Not a sign-out: the user stays signed in for it, so both go the
+    /// ordinary way (MR-2589 covers the Sign Out only).
     private func cancelDeletion(_ id: String) {
         guard !busy, !cancelInFlight else { return }
         cancelInFlight = true
@@ -227,7 +239,7 @@ struct SignOutConfirmation: View {
             let result = await SignOutHold.cancelThenRecheck(
                 id,
                 cancel: { id in await authVM.cancelHeldDeletion(id: id) },
-                read: { [authVM] in await authVM.readHeldDeletionForSignOut() })
+                read: { [authVM] in await authVM.readHeldDeletion() })
             cancelInFlight = false
             switch result.outcome {
             case .cancelled, .alreadyGone:

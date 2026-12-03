@@ -191,8 +191,9 @@ struct ProfileView: View {
                         confirmLabel: "Sign out",
                         listAnswered: signOutListAnswered,
                         signOut: {
-                            // Slot release is awaited so the server frees this
-                            // device's connection before the tokens die.
+                            // As performSignOut(): the slot release reads the
+                            // access token before the wipe and goes once, never
+                            // through a refresh, not awaited (MR-2532).
                             await vpnVM.disconnectForSignOut()
                             authVM.logout()
                         },
@@ -886,6 +887,8 @@ struct ProfileView: View {
         // opening list read answered. Read it first (at most 3 s), so a fast
         // tap cannot skip the warning. Nothing waits: one tap, as before. A
         // hold, or a read that failed: the confirmation says which.
+        // MR-2589 (owner 2026-11-24): that read is part of the Sign Out: once,
+        // never through a refresh, not sent without a usable access token.
         checkingSignOut = true
         signOutCheckTask = Task {
             let answered = await SignOutHold.check(current: { authVM.heldDeletion },
@@ -904,8 +907,9 @@ struct ProfileView: View {
     }
 
     private func performSignOut() {
-        // No confirmation dialog (Android parity). Slot release is awaited so
-        // the server frees this device's connection before the tokens die.
+        // No confirmation dialog (Android parity). The slot release reads the
+        // access token before the wipe and goes once, never through a refresh,
+        // without holding the wipe up (MR-2532, owner 2026-11-24).
         Task {
             await vpnVM.disconnectForSignOut()
             authVM.logout()

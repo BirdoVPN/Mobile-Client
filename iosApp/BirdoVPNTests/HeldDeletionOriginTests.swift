@@ -428,10 +428,23 @@ final class HeldDeletionOriginTests: XCTestCase {
                            + " You are still signed in, and your account is still scheduled to be deleted on "
                            + (try when()) + ". Try again, or sign out anyway: the deletion may then still go ahead.")
 
-        // A 401 on the cancel: the session ended on its own.
-        h.server.cancelError = FakeUnauthorized()
+        // MR-2589: a 401 on the sign-out's cancel-first is answered by the
+        // Sign Out flow's route (`SignOutHoldRequestRefusal`), never
+        // `APIError.unauthorized`, and nothing refreshes past it. It is no
+        // expired session to end: the cancel failed, so nobody is signed out.
+        h.server.cancelError = SignOutHoldRequestRefusal.refused(status: 401)
         let step4 = await h.prepareSignOut(notice)
-        XCTAssertEqual(step4, .sessionEnded)
+        XCTAssertEqual(step4, .blocked(SignOutHold.Blocked(reason: HeldDeletionController.cancelFailedMessage,
+                                                           applyAfter: Self.applyAfterDate)))
+        XCTAssertEqual(h.sessionsEnded, 0)
+        XCTAssertEqual(h.server.refreshes, 0)
+        XCTAssertEqual(h.controller.record.pending, filedOnThisDevice)
+
+        // The ordinary cancel (Profile's banner) after a refresh that could
+        // not get past the 401: the session ended on its own.
+        h.server.cancelError = FakeUnauthorized()
+        let banner = await h.controller.cancel(id: "app1")
+        XCTAssertEqual(banner, .sessionEnded)
         XCTAssertEqual(h.sessionsEnded, 1)
     }
 
@@ -707,17 +720,20 @@ final class HeldDeletionOriginTests: XCTestCase {
         XCTAssertTrue(next.controller.cancelledIds.isEmpty)
     }
 
-    /// Review of #632 (L1): the sign-out's slot release is capped, so the
-    /// confirmation that cannot be dismissed while signing out is truly
-    /// bounded (cancel 10 s + read 3 s + release 5 s); and Sign out does
-    /// nothing while any cancel is out, as Android's signOut().
+    /// Review of #632 (L1): the confirmation that cannot be dismissed while
+    /// signing out is truly bounded (cancel 10 s + re-read 3 s), and Sign out
+    /// does nothing while any cancel is out, as Android's signOut(). Since
+    /// #666 (MR-2532, MR-2589) the slot release is not waited for at all and
+    /// never refreshes, so L1's 5 s cap around the awaited, refreshing
+    /// `api.disconnect(keyId:)` is gone, and neither may come back.
     func testTheSignOutIsBoundedAndWaitsForAnyCancel() throws {
         let vpn = try source("iosApp/ViewModels/VpnViewModel.swift")
         let release = member("func disconnectForSignOut() async {", in: vpn)
-        XCTAssertTrue(release.contains("try? await CappedCall.run(within: Self.signOutReleaseCap)"), release)
-        XCTAssertTrue(release.contains("try await api.disconnect(keyId: keyId)"))
-        XCTAssertFalse(release.contains("try? await api.disconnect(keyId: keyId)"), "an uncapped release again")
-        XCTAssertTrue(vpn.contains("static let signOutReleaseCap: Duration = .seconds(5)"))
+        XCTAssertTrue(release.contains(
+            "Task.detached { await api.releasePeerForSignOut(keyId: keyId, bearer: bearer) }"), release)
+        XCTAssertFalse(release.contains("api.disconnect(keyId:"), "the release refreshes on a 401 again")
+        XCTAssertFalse(release.contains("CappedCall"), "the sign-out waits on the release again")
+        XCTAssertFalse(vpn.contains("signOutReleaseCap"))
 
         let dialog = try source("iosApp/Views/Components/SignOutConfirmation.swift")
         let confirm = member("private func confirm() {", in: dialog)
@@ -807,6 +823,78 @@ final class HeldDeletionOriginTests: XCTestCase {
         filing.controller.show(.filed(filedOnThisDevice))
         _ = await read.value
         XCTAssertEqual(filing.controller.record.pending, filedOnThisDevice, "the filing made meanwhile stands")
+    }
+
+    // MARK: - MR-2589: the hold check of a Sign Out never refreshes
+
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"), the hold part
+    /// of the WHOLE Sign Out with the access token expired: the read and the
+    /// cancel-first are not sent at all and nothing refreshes. The read that
+    /// did not answer gives the caution and the sign-out goes on; a
+    /// cancel-first that did not go through stops it, the hold kept and
+    /// nothing claimed. With a usable token each request goes once, by the
+    /// Sign Out flow's routes. Before, both went by the ordinary `get` /
+    /// `post`, whose 401 refreshed and retried.
+    @MainActor
+    func testTheSignOutHoldCheckGoesOnceAndNeverRefreshes() async throws {
+        // Expired, no hold known (Home's Sign out, Profile's check): not sent.
+        let unread = Harness()
+        unread.server.held = filedElsewhere
+        unread.server.accessTokenUsable = false
+        let answered = await unread.check()
+        XCTAssertFalse(answered, "a read that was not sent answered nothing")
+        let notice = unread.controller.record.signOutNotice(listAnswered: answered)
+        XCTAssertEqual(notice, .unchecked)
+        XCTAssertEqual(try line(notice), unchecked)
+        let goesOn = await unread.prepareSignOut(notice)
+        XCTAssertEqual(goesOn, .signOut(cancelled: nil))
+        XCTAssertEqual(unread.server.routes, ["list-once"])
+        XCTAssertEqual(unread.server.refreshes, 0)
+        XCTAssertEqual(unread.server.reads, 0)
+        XCTAssertEqual(unread.sessionsEnded, 0)
+
+        // Expired, a hold this session filed: the cancel-first is not sent,
+        // so nobody is signed out and the hold is still known as filed here.
+        let filed = Harness()
+        filed.server.held = filedOnThisDevice
+        filed.controller.show(.filed(filedOnThisDevice))
+        filed.server.accessTokenUsable = false
+        let stopped = await filed.prepareSignOut(filed.controller.record.signOutNotice(listAnswered: true))
+        XCTAssertEqual(stopped, .blocked(SignOutHold.Blocked(reason: HeldDeletionController.cancelFailedMessage,
+                                                             applyAfter: Self.applyAfterDate)))
+        XCTAssertEqual(filed.server.routes, ["cancel-once"])
+        XCTAssertEqual(filed.server.refreshes, 0)
+        XCTAssertTrue(filed.server.cancels.isEmpty)
+        XCTAssertEqual(filed.controller.record.signOutNotice(listAnswered: true), .filedHere(filedOnThisDevice))
+        XCTAssertEqual(filed.store.heldDeletionFiledHereId, "app1")
+        XCTAssertEqual(filed.sessionsEnded, 0)
+
+        // A usable access token: the read, the cancel-first and the re-read
+        // each go once, by the Sign Out flow's routes, and the sign-out goes on.
+        let live = Harness()
+        live.server.held = filedElsewhere
+        let liveRead = await live.check()
+        XCTAssertTrue(liveRead)
+        XCTAssertEqual(live.server.routes, ["list-once"])
+        let mine = Harness()
+        mine.server.held = filedOnThisDevice
+        mine.controller.show(.filed(filedOnThisDevice))
+        let signedOut = await mine.prepareSignOut(mine.controller.record.signOutNotice(listAnswered: true))
+        XCTAssertEqual(signedOut, .signOut(cancelled: .cancelled))
+        XCTAssertEqual(mine.server.routes, ["cancel-once", "list-once"])
+        XCTAssertEqual(mine.server.cancels, ["app1"])
+        XCTAssertEqual(live.server.refreshes + mine.server.refreshes, 0)
+
+        // Not vacuous: the ordinary routes (Profile's opening read, its
+        // banner's Cancel, where the user stays signed in) do refresh past an
+        // expired access token.
+        let stays = Harness()
+        stays.server.held = filedElsewhere
+        stays.server.accessTokenUsable = false
+        let listed = await stays.controller.read()
+        XCTAssertTrue(listed)
+        XCTAssertEqual(stays.server.routes, ["list"])
+        XCTAssertEqual(stays.server.refreshes, 1)
     }
 
     // MARK: - The dialog's text
@@ -947,6 +1035,92 @@ final class HeldDeletionOriginTests: XCTestCase {
         XCTAssertTrue(dialog.contains("SignOutHold.prepareSignOut("))
         XCTAssertTrue(dialog.contains("SignOutHold.cancelThenRecheck("))
     }
+
+    /// From `start` up to the first `end` after it, both included.
+    private func slice(_ text: String, from start: String, to end: String,
+                       file: StaticString = #filePath, line: UInt = #line) -> String {
+        guard let a = text.range(of: start),
+              let b = text.range(of: end, range: a.upperBound..<text.endIndex) else {
+            XCTFail("not found: \(start) … \(end)", file: file, line: line)
+            return ""
+        }
+        return String(text[a.lowerBound..<b.upperBound])
+    }
+
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"), the source
+    /// half of testTheSignOutHoldCheckGoesOnceAndNeverRefreshes, from every
+    /// entry point: Home's and Profile's confirmation (its opening read, Sign
+    /// out with its cancel-first and re-read, Sign out anyway) and Profile's
+    /// check before Sign out. Each request goes by the Sign Out flow's
+    /// routes, and those are ONE raw send with the access token on file: no
+    /// `performRequest`, no refresh, nothing sent without a usable token, a
+    /// 401 never `APIError.unauthorized`. What follows (the peer release,
+    /// the server half) is #666's testTheWholeSignOutNeverRefreshes.
+    func testTheWholeSignOutHoldCheckNeverRefreshes() throws {
+        let api = try source("iosApp/Services/APIClient.swift")
+        let read = member("func pendingDeletionForSignOut(bearer: String?) async throws -> PendingDeletion? {", in: api)
+        let cancel = member("func cancelPendingChangeForSignOut(id: String, bearer: String?) async throws -> Bool {",
+                            in: api)
+        let send = member("private func signOutHoldRequest(method: String, path: String,", in: api)
+        for (name, body) in [("pendingDeletionForSignOut", read), ("cancelPendingChangeForSignOut", cancel),
+                             ("signOutHoldRequest", send)] {
+            for refreshing in ["performRequest", "refreshActor", "refreshTokens(", "/auth/refresh", "keychain.",
+                               "get(path:", "post(path:", "APIError.unauthorized"] {
+                XCTAssertFalse(body.contains(refreshing), "\(name) reaches \(refreshing)")
+            }
+        }
+        XCTAssertTrue(send.contains("guard let bearer, SignOutRevocation.accessTokenUsable(bearer, now: Date()) else {"))
+        XCTAssertTrue(send.contains("throw SignOutHoldRequestRefusal.notSent"))
+        XCTAssertEqual(send.components(separatedBy: "session.data(for: request)").count - 1, 1, "one send, no retry")
+        for body in [read, cancel] {
+            XCTAssertTrue(body.contains("try await signOutHoldRequest(method:"))
+            XCTAssertTrue(body.contains("throw SignOutHoldRequestRefusal.refused(status: answer.status)"))
+        }
+
+        // The controller's Sign Out routes are those two, with the token on file.
+        let auth = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let wiring = member("private func makeHeldDeletions() -> HeldDeletionController {", in: auth)
+        XCTAssertTrue(wiring.contains(
+            "listForSignOut: { try await api.pendingDeletionForSignOut(bearer: api.storedAccessToken) },"))
+        XCTAssertTrue(wiring.contains("try await api.cancelPendingChangeForSignOut(id: id, bearer: api.storedAccessToken)"))
+        let signOutRead = member("func readHeldDeletionForSignOut() async -> Bool {", in: auth)
+        XCTAssertTrue(signOutRead.contains("await heldDeletions.read(forSignOut: true)"))
+        XCTAssertFalse(signOutRead.contains("reloadPendingDeletion()"), "the Sign Out's read refreshes again")
+        let cancelling = member("func cancelHeldDeletion(id: String, forSignOut: Bool = false)", in: auth)
+        XCTAssertTrue(cancelling.contains("await heldDeletions.cancel(id: id, forSignOut: forSignOut)"))
+
+        // The entry points.
+        let dialog = try source("iosApp/Views/Components/SignOutConfirmation.swift")
+        let opening = slice(dialog, from: ".task {", to: ".onChange(of: authVM.isLoggedIn)")
+        XCTAssertTrue(opening.contains("await authVM.readHeldDeletionForSignOut()"))
+        let confirm = member("private func confirm() {", in: dialog)
+        XCTAssertTrue(confirm.contains("cancel: { id in await authVM.cancelHeldDeletion(id: id, forSignOut: true) },"))
+        XCTAssertTrue(confirm.contains("read: { [authVM] in await authVM.readHeldDeletionForSignOut() })"))
+        let anyway = member("private func signOutAnyway() {", in: dialog)
+        let profile = try source("iosApp/Views/ProfileView.swift")
+        let check = member("private func signOut() {", in: profile)
+        XCTAssertTrue(check.contains("read: { [authVM] in await authVM.readHeldDeletionForSignOut() })"))
+        for (name, body) in [("the opening read", opening), ("confirm()", confirm), ("signOutAnyway()", anyway),
+                             ("Profile's check", check)] {
+            for ordinary in ["readHeldDeletion()", "cancelHeldDeletion(id: id)", "cancelDeletion(",
+                             "refreshPendingDeletion(", "cancelPendingDeletion(", "api."] {
+                XCTAssertFalse(body.contains(ordinary), "\(name) reaches \(ordinary)")
+            }
+        }
+
+        // Each confirmation, and Profile's one tap, then hand over to #666's
+        // sign-out: the release (reading the token first), then the wipe.
+        let home = try source("iosApp/Views/HomeView.swift")
+        let handovers = [("HomeView", slice(home, from: "SignOutConfirmation(", to: "onClose:")),
+                         ("ProfileView", slice(profile, from: "SignOutConfirmation(", to: "onClose:")),
+                         ("performSignOut", member("private func performSignOut() {", in: profile))]
+        for (name, body) in handovers {
+            let release = try XCTUnwrap(body.range(of: "await vpnVM.disconnectForSignOut()"), name)
+            let wipe = try XCTUnwrap(body.range(of: "authVM.logout()"), name)
+            XCTAssertLessThan(release.lowerBound, wipe.lowerBound, name)
+            XCTAssertFalse(body.contains("vpnVM.disconnect()"), "\(name) releases the refreshing way")
+        }
+    }
 }
 
 // MARK: - Fakes
@@ -976,10 +1150,53 @@ private final class FakePendingChanges {
     var heldAfterCancel: PendingDeletion?
     var listFailsAfterCancel = false
     var listDelayAfterCancel: Duration = .zero
+    /// MR-2589: the access token on file is still usable. When it is not, the
+    /// Sign Out flow's routes send nothing (`SignOutHoldRequestRefusal.notSent`,
+    /// as `APIClient.signOutHoldRequest`), and the ordinary routes refresh
+    /// first, as `performRequest` does on a 401.
+    var accessTokenUsable = true
+    /// The refreshes the ordinary routes made to get past an unusable token.
+    private(set) var refreshes = 0
+    /// Every request in order, by route: "list" / "cancel" (ordinary, may
+    /// refresh), "list-once" / "cancel-once" (the Sign Out flow's), whether
+    /// or not it reached the server.
+    private(set) var routes: [String] = []
+    /// The reads and cancels that reached the server.
     private(set) var reads = 0
     private(set) var cancels: [String] = []
 
     func list() async throws -> PendingDeletion? {
+        routes.append("list")
+        refreshIfNeeded()
+        return try await answerList()
+    }
+
+    func listForSignOut() async throws -> PendingDeletion? {
+        routes.append("list-once")
+        guard accessTokenUsable else { throw SignOutHoldRequestRefusal.notSent }
+        return try await answerList()
+    }
+
+    func cancel(_ id: String) async throws -> Bool {
+        routes.append("cancel")
+        refreshIfNeeded()
+        return try await answerCancel(id)
+    }
+
+    func cancelForSignOut(_ id: String) async throws -> Bool {
+        routes.append("cancel-once")
+        guard accessTokenUsable else { throw SignOutHoldRequestRefusal.notSent }
+        return try await answerCancel(id)
+    }
+
+    /// `performRequest`'s way past an unusable access token: a 401, a refresh, the retry.
+    private func refreshIfNeeded() {
+        guard !accessTokenUsable else { return }
+        refreshes += 1
+        accessTokenUsable = true
+    }
+
+    private func answerList() async throws -> PendingDeletion? {
         reads += 1
         if !scripted.isEmpty {
             let next = scripted.removeFirst()
@@ -992,7 +1209,7 @@ private final class FakePendingChanges {
         return answer
     }
 
-    func cancel(_ id: String) async throws -> Bool {
+    private func answerCancel(_ id: String) async throws -> Bool {
         cancels.append(id)
         if cancelDelay > .zero { try? await Task.sleep(for: cancelDelay) }
         if let cancelError { throw cancelError }
@@ -1035,8 +1252,12 @@ private final class Harness {
         controller = HeldDeletionController(
             server: HeldDeletionController.Server(
                 list: { try await server.list() },
-                cancel: { id in try await server.cancel(id) }),
+                cancel: { id in try await server.cancel(id) },
+                listForSignOut: { try await server.listForSignOut() },
+                cancelForSignOut: { id in try await server.cancelForSignOut(id) }),
             store: store,
+            // `logoutIfUnauthorized`: only `APIError.unauthorized` (here
+            // `FakeUnauthorized`) ends the session.
             endsSession: { [unowned self] error in
                 guard error is FakeUnauthorized else { return false }
                 self.sessionsEnded += 1
@@ -1047,17 +1268,21 @@ private final class Harness {
             cancelTimeout: cancelTimeout)
     }
 
+    /// As the confirmations and Profile's check before Sign out read
+    /// (`AuthViewModel.readHeldDeletionForSignOut`): the Sign Out flow's route.
     func check(wait: Duration = SignOutHold.readWait) async -> Bool {
         await SignOutHold.check(current: { self.controller.record },
-                                read: { await self.controller.read() },
+                                read: { await self.controller.read(forSignOut: true) },
                                 wait: wait)
     }
 
+    /// As the confirmation's Sign out (`SignOutConfirmation.confirm`): the
+    /// cancel-first and its re-read by the Sign Out flow's routes.
     func prepareSignOut(_ notice: SignOutHoldNotice, wait: Duration = SignOutHold.readWait) async -> SignOutHold.Step {
         await SignOutHold.prepareSignOut(notice,
                                          current: { self.controller.record },
-                                         cancel: { await self.controller.cancel(id: $0) },
-                                         read: { await self.controller.read() },
+                                         cancel: { await self.controller.cancel(id: $0, forSignOut: true) },
+                                         read: { await self.controller.read(forSignOut: true) },
                                          wait: wait)
     }
 }
