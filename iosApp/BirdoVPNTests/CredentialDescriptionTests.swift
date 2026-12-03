@@ -247,9 +247,15 @@ final class CredentialDescriptionTests: XCTestCase {
 
     func testDecapsulationPlanPrintsNoNonce() {
         let nonce = Data("apple-nonce-stu".utf8)
-        let plan = PQDecapsulationPlan.derive(ciphertext: Data(repeating: 7, count: 1568), nonce: nonce)
+        let plan = PQDecapsulationPlan.derive(ciphertext: Data(repeating: 7, count: 1568), nonce: nonce, confirmTag: nil)
         assertNoSecret(plan)
-        XCTAssertEqual(plan.description, "PQDecapsulationPlan(plan: derive, ciphertext: 1568 bytes, nonce: [REDACTED])")
+        XCTAssertEqual(plan.description,
+                       "PQDecapsulationPlan(plan: derive, ciphertext: 1568 bytes, nonce: [REDACTED], confirmTag: absent)")
+        // MR-2597: the key-confirmation tag prints as present, never as bytes.
+        let tagged = PQDecapsulationPlan.derive(ciphertext: Data(repeating: 7, count: 1568), nonce: nonce,
+                                                confirmTag: Data("wg-preshared-key-789".utf8))
+        assertNoSecret(tagged)
+        XCTAssertTrue(tagged.description.hasSuffix("confirmTag: [REDACTED])"), "the tag's presence is lost")
         var dumped = ""
         dump(plan, to: &dumped)
         XCTAssertFalse(dumped.contains("\(nonce.count) bytes"), "dump walked into the nonce's bytes")

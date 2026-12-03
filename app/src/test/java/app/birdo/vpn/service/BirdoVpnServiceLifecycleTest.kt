@@ -9,6 +9,7 @@ import android.os.ParcelFileDescriptor
 import app.birdo.vpn.data.auth.TokenManager
 import app.birdo.vpn.data.model.ConnectResponse
 import app.birdo.vpn.data.preferences.AppPreferences
+import app.birdo.vpn.utils.FaultReporter
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -703,7 +704,7 @@ class BirdoVpnServiceLifecycleTest {
         mockkObject(BirdoPqManager)
         // 32 bytes of 0x03: a valid PSK shape with no entropy.
         coEvery { BirdoPqManager.performKeyExchange(any(), any(), any()) } returns
-            "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+            PqExchange.Derived("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=")
         every { BirdoPqManager.stop(any()) } just Runs
         every { BirdoPqManager.discardPending(any()) } just Runs
     }
@@ -752,6 +753,54 @@ class BirdoVpnServiceLifecycleTest {
 
         cleanupStealthAndQuantum()
         verify(exactly = 1) { BirdoPqManager.stop("pq-key-A") }
+    }
+
+    /**
+     * MR-2597: the server's key-confirmation tag does not match this client's
+     * key. The START is refused hard: QUANTUM_FAILED (terminal, so nothing
+     * re-dials it), no tunnel, and the server's classical presharedKey in the
+     * same reply is never taken in place of the PSK. The refusal is reported
+     * under its own code.
+     */
+    @Test
+    fun `a key mismatch refuses the START hard, with no tunnel and no classical fallback`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        every { prefs.quantumProtectionEnabled } returns true
+        recordPq()
+        coEvery { BirdoPqManager.performKeyExchange(any(), any(), any()) } returns PqExchange.KeyMismatch
+        mockkObject(FaultReporter)
+        every { FaultReporter.report(any(), any(), any(), any()) } just Runs
+        BirdoVpnService.setConfig(
+            quantumGrant("203.0.113.7:51820").copy(presharedKey = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="),
+        )
+        val start = mockk<Intent>(relaxed = true) {
+            every { getStringExtra(BirdoVpnService.EXTRA_PQ_UPLOADED_KEY) } returns "pq-key-A"
+            every { getBooleanExtra(BirdoVpnService.EXTRA_KILL_SWITCH, any()) } returns true
+            every { getBooleanExtra(BirdoVpnService.EXTRA_STEALTH_REQUESTED, any()) } returns false
+            every { getStringArrayExtra(any()) } returns null
+        }
+        val handleStart = BirdoVpnService::class.java
+            .getDeclaredMethod("handleStart", Intent::class.java, Long::class.javaPrimitiveType)
+        handleStart.isAccessible = true
+
+        handleStart.invoke(service, start, (field("transitionGen") as AtomicLong).get())
+
+        waitFor("the refusal") { BirdoVpnService.currentState is VpnState.Error }
+        val error = BirdoVpnService.currentState as VpnState.Error
+        assertEquals(FailureKind.PQ_KEY_MISMATCH, error.kind)
+        assertTrue("a key mismatch must not be re-dialled", error.kind.terminal)
+        // Review L1: Desktop's sentence, never "turn off Quantum Protection".
+        assertEquals(SessionCopy.PQ_KEY_MISMATCH, error.message)
+        assertFalse("no tunnel may come up on a key mismatch", "turnOn" in order)
+        verify(exactly = 0) { WgNative.turnOn(any(), any(), any()) }
+        verify(exactly = 0) { WireGuardConfigBuilder.build(any(), any()) }
+        assertFalse("quantum protection must not read as active", BirdoVpnService.quantumActive)
+        verify(exactly = 1) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "connect_refused_pq_key_mismatch", any(), any())
+        }
+        verify(exactly = 0) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "connect_refused_pq_exchange_failed", any(), any())
+        }
     }
 
     @Test

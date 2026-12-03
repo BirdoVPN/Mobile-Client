@@ -218,6 +218,8 @@ extension VPNConnectionConfig: CredentialRedacting {
             ("quantumEnabled", Redaction.plain(quantumEnabled)),
             ("rosenpassPublicKey", Redaction.optional(rosenpassPublicKey)),
             ("rosenpassEndpoint", Redaction.plain(rosenpassEndpoint)),
+            // MR-2597: public by design, still never printed.
+            ("pqKeyConfirmTag", pqKeyConfirmTag.description),
             ("clientUpdate", Redaction.plain(clientUpdate)),
             ("multiHop", Redaction.plain(multiHop)),
         ]
@@ -303,8 +305,10 @@ extension PQDecapsulationPlan: CredentialRedacting {
         switch self {
         case .classical:
             return [("plan", "classical")]
-        case .derive(let ciphertext, _):
-            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker)]
+        case .derive(let ciphertext, _, let confirmTag):
+            // MR-2597: the key-confirmation tag, present or absent, never as bytes.
+            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker),
+                    ("confirmTag", confirmTag == nil ? "absent" : Redaction.marker)]
         }
     }
 }

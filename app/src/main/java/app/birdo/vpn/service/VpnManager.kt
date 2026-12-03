@@ -314,8 +314,8 @@ class VpnManager @Inject constructor(
      * MR-2595: the one retry after an unanswered first handshake has taken
      * the failure over and is choosing or dialling its relay
      * ([retryOnAnotherRelay]): no second take-over meanwhile, and no Play
-     * Integrity attestation for its dial. Unlike [fallbackInFlight] it forces
-     * NO block (review of #675, M1; [teardownLiveSession]).
+     * Integrity attestation for its dial. Like [fallbackInFlight] (MR-2625)
+     * it forces NO block (review of #675, M1; [teardownLiveSession]).
      */
     private var relayRetryInFlight = false
 
@@ -478,7 +478,10 @@ class VpnManager @Inject constructor(
     /**
      * ADAPTIVE TRANSPORT: true while a stealth fallback rebuild is running.
      * Single-threaded by the Main.immediate dispatcher this scope uses, so a
-     * plain Boolean is sufficient — see [onTransportBlocked].
+     * plain Boolean is sufficient — see [onTransportBlocked]. It keeps Play
+     * Integrity attestation out of the fallback's dial ([mayAttest]); it
+     * forces NO block: the fallback follows the kill-switch setting
+     * (MR-2625, [teardownLiveSession]).
      */
     private var fallbackInFlight = false
 
@@ -1173,16 +1176,6 @@ class VpnManager @Inject constructor(
      * the block even with the kill switch off, so the settings-apply blip
      * can't leak (see reapplySettingsNow).
      *
-     * fallbackInFlight forces it for the same reason, and the case is
-     * stronger. A settings reapply and a server switch are things the USER
-     * asked for; an Adaptive Transport fallback is not. The app decided on its
-     * own to tear down a tunnel the user was told was "Connected", and at that
-     * moment their traffic is stalled inside a tunnel that never handshook —
-     * so every app on the device has requests queued and waiting. Dropping the
-     * interface without the block would release that backlog onto the
-     * physical interface in cleartext, in one burst, for a user who believes
-     * they are protected and did not ask for any of it.
-     *
      * The relay retry after an unanswered first handshake (MR-2595) does NOT
      * force it (review of #675, M1). There is no live tunnel and no backlog
      * by then: the service published the verdict after arming the block (kill
@@ -1191,13 +1184,27 @@ class VpnManager @Inject constructor(
      * nothing, and one whose retry was refused before its START outlived it
      * with no tunnel. Desktop (#470) and iOS force none either.
      *
+     * Nor does the Adaptive Transport (Stealth) fallback ([fallbackInFlight],
+     * MR-2625): it follows the kill-switch setting the same way. With the
+     * kill switch on, this teardown arms the user's own block before it takes
+     * the unanswering tunnel down (the service's ordered establish-then-
+     * teardown), and the Stealth tunnel's establish() supersedes it: no leak
+     * window. With it off, a forced block outlived a fallback refused before
+     * its START in #675 M1's two cases, a system start (A1-003: a headless
+     * start never releases one) and a switch from a live session (a switch
+     * keeps a block it finds), so the device sat blocked with no tunnel and
+     * no kill switch. The tunnel it replaces never handshook and the user was
+     * never told it was up (the service publishes Connected only after the
+     * handshake gate), so fail-open here is the same fail-open as any other
+     * connect that never came up with the kill switch off.
+     *
      * @return false when a newer action superseded the dial during the wait.
      */
     private suspend fun teardownLiveSession(prior: VpnState, gen: Long): Boolean {
         if (prior !is VpnState.Connected && !prior.isConnectingPhase && prior !is VpnState.Reconnecting) {
             return true
         }
-        switchTeardown(forceBlock = reapplyInProgress || fallbackInFlight)
+        switchTeardown(forceBlock = reapplyInProgress)
         // Wait (bounded) for the service to confirm the old tunnel is down so
         // wg-go is torn down before we register + bring up the new one. The
         // blocking interface stays up throughout this wait (and the /connect
@@ -1593,6 +1600,9 @@ class VpnManager @Inject constructor(
         quantumEnabled = quantumEnabled,
         rosenpassPublicKey = rosenpassPublicKey,
         rosenpassEndpoint = rosenpassEndpoint,
+        // MR-2597: dropped here, a Multi-Hop dial would take the no-tag path
+        // and skip the key confirmation.
+        pqKeyConfirmTag = pqKeyConfirmTag,
     )
 
     /**
@@ -3067,8 +3077,8 @@ class VpnManager @Inject constructor(
         // The kill switch is for unexpected drops of an ESTABLISHED session,
         // not for a connect that never worked (A1-003). When a user dial from
         // an unprotected state is what put the block up — the service arms it
-        // on every setup failure, the stealth fallback forces it — the dial
-        // takes it down again and leaves its error on screen. A switch away
+        // on every setup failure with the kill switch on — the dial takes it
+        // down again and leaves its error on screen. A switch away
         // from a protected session, a session that was up, and anything the
         // system started keep it.
         val attemptOwnsBlock = session.owner == ReconnectPolicy.Owner.USER && !session.established &&

@@ -2076,11 +2076,12 @@ class BirdoVpnService : VpnService() {
                 Log.i(TAG, "Quantum protection enabled — deriving the BirdoPQ PSK")
                 mainHandler.post { updateNotification("Quantum key exchange…") }
 
-                quantumPsk = runBlocking(Dispatchers.IO) {
+                val exchange = runBlocking(Dispatchers.IO) {
                     BirdoPqManager.performKeyExchange(applicationContext, config, sessionPqKey)
                 }
                 if (supersededAt(gen, "quantum key exchange")) return
 
+                quantumPsk = exchange.pskB64
                 if (quantumPsk != null) {
                     _quantumActiveFlow.value = true
                     Log.i(TAG, "PQ-PSK derived — quantum protection active")
@@ -2088,6 +2089,21 @@ class BirdoVpnService : VpnService() {
                     _quantumActiveFlow.value = false
                     // BirdoPqManager reports the specific cause; this is the
                     // refusal count.
+                    if (exchange == PqExchange.KeyMismatch) {
+                        // MR-2597: the server's key-confirmation tag does not
+                        // match this client's key. A HARD refusal: the PSK was
+                        // never derived, and the server's classical
+                        // presharedKey is never read in its place.
+                        // PQ_KEY_MISMATCH is terminal, so nothing re-dials it,
+                        // and its way out is an update, not Settings (L1).
+                        FaultReporter.report(
+                            FaultReporter.PATH_QUANTUM,
+                            "connect_refused_pq_key_mismatch",
+                            "Refused to connect: the server's post-quantum key-confirmation tag does not match this client's key",
+                        )
+                        failSetup(gen, SessionCopy.PQ_KEY_MISMATCH, FailureKind.PQ_KEY_MISMATCH)
+                        return
+                    }
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
                         "connect_refused_pq_exchange_failed",
@@ -2988,9 +3004,10 @@ class BirdoVpnService : VpnService() {
         var psk: String? = null
         if (config.quantumEnabled) {
             if (config.rosenpassPublicKey == null || config.rosenpassEndpoint == null) return null
-            // BirdoPqManager reports the specific cause.
+            // BirdoPqManager reports the specific cause. A key mismatch
+            // (MR-2597) keeps the live session like any other refusal here.
             psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk) }
-                ?: return null
+                .pskB64 ?: return null
         }
         if (!app.birdo.vpn.utils.NativeLibraryVerifier.verifyLibrary(this, "wg-go") || !WgNative.init()) return null
         val effective = if (psk != null) config.copy(presharedKey = psk) else config

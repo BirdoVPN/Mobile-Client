@@ -678,6 +678,8 @@ class DataplaneFaultReportingTest {
                 "connect_refused_stealth_no_endpoint",
                 "connect_refused_pq_payload_missing",
                 "connect_refused_pq_exchange_failed",
+                // MR-2597: the server's key-confirmation tag does not match.
+                "connect_refused_pq_key_mismatch",
                 "connect_refused_integrity",
                 "connect_engine_unavailable",
                 "connect_establish_refused",
@@ -1061,6 +1063,10 @@ class DataplaneFaultReportingTest {
                 // MR-2117 / MR-703: a decapsulation with no pair from this
                 // connect's upload (nothing is stored to fall back to).
                 "pq_keypair_not_the_uploaded_one",
+                // MR-2597: a key-confirmation tag that does not match, and one
+                // that is not a tag at all.
+                "pq_key_mismatch",
+                "pq_key_confirm_not_a_tag",
             ),
         )
     }
