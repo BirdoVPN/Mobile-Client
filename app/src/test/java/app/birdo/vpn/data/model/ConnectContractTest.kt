@@ -301,13 +301,14 @@ class ConnectContractTest {
     }
 
     /**
-     * MR-2597: response fields of contract 1.1.0 (birdo-web #968,
-     * `pqKeyConfirmTag`) that this vendored copy predates. The copy is
-     * re-vendored from birdo-web main once #968 merges, in both clients
-     * (contract-drift.yml compares it with Desktop-Client's); that copy then
-     * carries the field, and the check below fails until this set is emptied.
+     * Response fields the client reads that are newer than the vendored copy,
+     * until the copy is re-vendored. Empty since MR-2596: contract 1.1.0
+     * (birdo-web #968) declares MR-2597's `pqKeyConfirmTag`, and it is
+     * vendored here and in Desktop-Client (contract-drift.yml compares the
+     * two). A field added here must be dropped again when the copy that
+     * declares it is vendored; the check below fails until it is.
      */
-    private val newerThanVendoredContract = setOf("pqKeyConfirmTag")
+    private val newerThanVendoredContract = emptySet<String>()
 
     private fun assertStillNewerThanVendored(schema: Set<String>) = assertTrue(
         "the vendored contract now declares ${newerThanVendoredContract.filter { it in schema }}: " +
