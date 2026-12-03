@@ -3020,6 +3020,10 @@ final class VpnViewModel: ObservableObject {
             activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: route ?? "")
             connectedServerId = entry.id
         }
+        // MR-2373 (review of #674, N1): the 4th tunnel start. The session is
+        // the new key's now, dialled under the gate its own request read, and
+        // that gate is persisted with the new key, as at every other start.
+        setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
         applyUpdateAdvisory(config.clientUpdate)
         deviceNotice = config.deviceNotice?.text == nil ? nil : config.deviceNotice
         quantumActive = BirdoPQManager.shared.currentMode == .bilateral
