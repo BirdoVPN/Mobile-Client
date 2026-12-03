@@ -363,24 +363,41 @@ class IosConnectRefusalWiringTest {
 
     @Test
     fun `the live rebuild's other failures clear the refusal, so its View plans cannot linger`() {
-        val rebuild = chunkNamed("rebuildLive")
-        val refusedAt = rebuild.indexOf("catch let refusal as RebuildRefusedError {")
-        assertTrue("$viewModelPath: rebuildLive has no RebuildRefusedError catch", refusedAt >= 0)
-        val refusedBanner = rebuild.indexOf("self.error = refusal.message", refusedAt)
+        // MR-2624: the rebuild's steps 1-5 live in attemptRebuild, which returns
+        // the event it ended on; rebuildLive hands that event to finishRebuild.
+        // The endings are checked where they now are, and the hand-over below.
+        val attempt = chunkNamed("attemptRebuild")
+        val refusedAt = attempt.indexOf("catch let refusal as RebuildRefusedError {")
+        assertTrue("$viewModelPath: attemptRebuild has no RebuildRefusedError catch", refusedAt >= 0)
+        val refusedBanner = attempt.indexOf("self.error = refusal.message", refusedAt)
         assertTrue("$viewModelPath: the rebuild refusal no longer sets the banner", refusedBanner > refusedAt)
         assertTrue(
             "$viewModelPath: a refused rebuild does not clear connectRefusal before its banner",
-            "connectRefusal = nil" in rebuild.substring(refusedAt, refusedBanner),
+            "connectRefusal = nil" in attempt.substring(refusedAt, refusedBanner),
         )
         for (event in listOf(".routeNotConfirmed", ".swapFailed")) {
             assertTrue(
                 "$viewModelPath: the $event failure does not clear connectRefusal before its banner",
                 Regex(
                     """connectRefusal = nil\s*\n\s*self\.error = \w+\.localizedDescription\s*\n\s*""" +
-                        """flagsOwnedElsewhere = await finishRebuild\(${Regex.escape(event)}, ctx\)""",
-                ).containsMatchIn(rebuild),
+                        """return ${Regex.escape(event)}\s*\n""",
+                ).containsMatchIn(attempt),
             )
         }
+        // The event an attempt returns is the one its ending is decided on:
+        // attemptRebuild is called once, from rebuildLive, straight into finishRebuild.
+        assertEquals(
+            "$viewModelPath: attemptRebuild( call sites (expected 1, in rebuildLive)",
+            1,
+            Regex("""await attemptRebuild\(""").findAll(viewModel).count(),
+        )
+        assertTrue(
+            "$viewModelPath: rebuildLive does not hand the attempt's event straight to finishRebuild",
+            Regex(
+                """let event = await attemptRebuild\(&ctx\)\s*\n\s*""" +
+                    """flagsOwnedElsewhere = await finishRebuild\(event, ctx\)""",
+            ).containsMatchIn(chunkNamed("rebuildLive")),
+        )
     }
 
     @Test
