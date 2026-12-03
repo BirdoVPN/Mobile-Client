@@ -2162,10 +2162,13 @@ final class VpnViewModel: ObservableObject {
                 if LiveSwitchRetry.applies(after: event, cause: ctx.cause, multiHop: activeMultiHop != nil),
                    case .single(let switchedTo) = ctx.target {
                     let previous = ctx.previous
+                    // Review of #689 (F2): the key the revert put back, the
+                    // session the retry is planned for.
+                    let ridingKey = ctx.oldKeyId
                     let generation = relayRetryGeneration
                     relayRecovery = .tryingAnotherServer
                     Task { [weak self] in
-                        await self?.retrySilentSwitch(to: switchedTo, revertingTo: previous, generation: generation)
+                        await self?.retrySilentSwitch(to: switchedTo, revertingTo: previous, ridingKey: ridingKey, generation: generation)
                     }
                     return false
                 }
@@ -2237,7 +2240,7 @@ final class VpnViewModel: ObservableObject {
     /// nothing and is not counted. With nothing chosen, the switch ends as it
     /// did before (`endSilentSwitch`).
     private func retrySilentSwitch(to switchedTo: ServerInfo, revertingTo previous: ServerInfo?,
-                                   generation: Int) async {
+                                   ridingKey: String, generation: Int) async {
         // The list the switch was chosen from, read before the fresh one
         // replaces it: a switched-to server deleted meanwhile keeps its country.
         let cached = servers
@@ -2259,8 +2262,13 @@ final class VpnViewModel: ObservableObject {
         guard generation == relayRetryGeneration else { return }
         // Only on the session the switch left, up and with nothing else under
         // way on it (a settings change, the heartbeat's rebuild or move): the
-        // same gate every dial reads.
-        let sessionFree = isConnected && activeKeyId != nil
+        // same gate every dial reads. Review of #689 (F2): and still THAT
+        // session, the previous peer under the key the revert put back,
+        // single-hop. A Multi-Hop dial or the heartbeat's move replaces it
+        // without moving the generation.
+        let sessionFree = isConnected
+            && LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,
+                                                   multiHop: activeMultiHop != nil)
             && TunnelDialGate.mayStartDial(isConnecting: isConnecting,
                                            isRebuildingLive: isRebuildingLive,
                                            isTearingDownForRedial: isTearingDownForRedial)
@@ -2276,7 +2284,7 @@ final class VpnViewModel: ObservableObject {
         guard let next = planned else {
             // Nothing the rule allows: the switch ends as it did before. A
             // session that went down meanwhile has had its own say.
-            endSilentSwitch()
+            endSilentSwitch(ridingKey: ridingKey)
             return
         }
         // A switch to that server, the user's location as the one it replaces.
@@ -2292,7 +2300,7 @@ final class VpnViewModel: ObservableObject {
             // was dialled, and the session is the previous one.
             isSwitching = false
             if let previous { selectedServer = previous }
-            endSilentSwitch()
+            endSilentSwitch(ridingKey: ridingKey)
             return
         }
         debugLog(liveSwitchRetryCounts.settle(answered: event == .newPeerHandshaked))
@@ -2307,10 +2315,17 @@ final class VpnViewModel: ObservableObject {
 
     /// MR-2624: a live switch whose new server never answered ends without
     /// a retry, as it did before MR-2624: on the previous location, with
-    /// `LiveSwitchRetry.revertedMessage`, said only while the session is up.
-    private func endSilentSwitch() {
+    /// `LiveSwitchRetry.revertedMessage`. Review of #689 (F3): said, and the
+    /// retry's "Trying another server…" cleared, only while the session is up
+    /// and still the one the retry was planned for. A heartbeat move, a
+    /// settings change or a Multi-Hop dial that took it over keeps its own
+    /// words and its own recovery.
+    private func endSilentSwitch(ridingKey: String) {
+        guard isConnected,
+              LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,
+                                                  multiHop: activeMultiHop != nil) else { return }
         if relayRecovery == .tryingAnotherServer { relayRecovery = nil }
-        if isConnected { error = LiveSwitchRetry.revertedMessage }
+        error = LiveSwitchRetry.revertedMessage
     }
 
     /// After `replace_peers` the old peer's counters left with it, so any rx on

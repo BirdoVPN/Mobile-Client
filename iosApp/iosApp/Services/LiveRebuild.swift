@@ -732,10 +732,14 @@ enum LiveSwitchRetry {
         return RelayRetry.plan(after: switchedTo, in: others, cached: known, origin: .user, budget: &budget)
     }
 
-    /// Review of #689 (F2, F3) SCAFFOLD (the tests land first): today the
-    /// retry acts on any session that has a handle.
+    /// Review of #689 (F2, F3): is the session up still the one the retry was
+    /// planned for, the previous peer the revert put back (`ridingKey`),
+    /// single-hop? A Multi-Hop dial or the heartbeat's move can replace it
+    /// inside the retry's list wait without moving the generation. Then the
+    /// retry neither dials (a pair rebuilt to one hop, a revert labelled with
+    /// the wrong server) nor speaks over whatever owns the session now.
     static func ridesPlannedSession(activeKeyId: String?, ridingKey: String, multiHop: Bool) -> Bool {
-        activeKeyId != nil
+        activeKeyId == ridingKey && !multiHop
     }
 
     /// The table a rebuild's ending is read from. A user's switch and a
