@@ -116,6 +116,32 @@ class HomeConnectionModelTest {
         // …on the VPN Settings screen, where the toggle is (second review, N6).
         assertEquals(Remedy.OPEN_VPN_SETTINGS, remedyFor(FailureKind.STEALTH_FAILED))
         assertTrue(SessionCopy.STEALTH_FAILED.contains("turn off Stealth Mode in Settings"))
+        // MR-2597 review L1: a key mismatch offers the update, never Settings.
+        assertEquals(Remedy.UPDATE, remedyFor(FailureKind.PQ_KEY_MISMATCH))
+    }
+
+    /**
+     * MR-2597 review L1: a key-confirmation mismatch says what Desktop-Client
+     * #476 ships, word for word (src/lib/errors.ts PQ_KEY_MISMATCH_COPY,
+     * action update), and never nudges the user to turn Quantum Protection
+     * off: a mismatch is a regression or tampering, the wrong moment to
+     * downgrade. iOS shows the same sentence (IosFailureDiagnosticsGuardTest).
+     */
+    @Test
+    fun `a key mismatch says Desktop's sentence and offers the update`() {
+        assertEquals(
+            "Security handshake mismatch: BirdoVPN and the server didn't agree on the quantum-protected " +
+                "key, so BirdoVPN didn't connect. Update BirdoVPN to the latest version. If that doesn't " +
+                "help, contact support.",
+            SessionCopy.PQ_KEY_MISMATCH,
+        )
+        for (downgrade in listOf("turn off", "Quantum Protection", "Settings")) {
+            assertFalse(downgrade, SessionCopy.PQ_KEY_MISMATCH.contains(downgrade))
+        }
+        assertTrue(FailureKind.PQ_KEY_MISMATCH.terminal)
+        assertEquals(Remedy.UPDATE, remedyFor(FailureKind.PQ_KEY_MISMATCH))
+        // The other PQ failures keep their own sentence and way out.
+        assertEquals(Remedy.OPEN_SETTINGS, remedyFor(FailureKind.QUANTUM_FAILED))
     }
 
     /**
