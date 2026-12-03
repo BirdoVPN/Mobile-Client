@@ -47,12 +47,6 @@ import Foundation
 //     B1), fixed on the server. The client's part is keeping the nonce off
 //     code-path requests (M2).
 //
-// TEST-FIRST COMMIT (review of #688, delta D1-D3): the API the new specs
-// call is added with fae5c19e's behaviour (a cancel always declines, the
-// sheet is never offered again, no fallback, the old notes), so
-// DeletionAppleNonceTests compiles and fails against it. The next commit is
-// the fix.
-//
 // Foundation + CryptoKit only, so DeletionAppleNonceTests runs the real flow
 // and the real wire over stubs: APIClient, AuthViewModel and
 // AppleSignInService cannot be compiled into the test bundle.
@@ -165,10 +159,19 @@ enum DeletionAppleFlow {
         return .proof(DeletionAppleProof(authorizationCode: code, identityToken: nil, nonce: nil))
     }
 
-    /// Round-3 stub: fae5c19e never falls back.
+    /// Review of #688, D2: may an account on the identity-token path fall back
+    /// to the code path because the nonce request failed? Only when the
+    /// preflight said the step-up is NOT enforced (then the server accepts a
+    /// deletion without the identity token, and #989's code path deletes with
+    /// Apple's code, as for iOS 1.4.40), and only when the nonce route could
+    /// not answer (a 404 from a backend without #987, or a 5xx). Never for a
+    /// 401, a 429 or no network: those would fail the DELETE too.
     static func mayFallBackWithoutNonce(after error: Error, enforced: Bool?) -> Bool {
-        _ = (error, enforced)
-        return false
+        guard enforced == false, let failure = error as? DeletionAppleNonceFailure else { return false }
+        switch failure {
+        case .unavailable, .unreadable: return true
+        case .signInAgain, .rateLimited: return false
+        }
     }
 }
 
@@ -176,9 +179,16 @@ enum DeletionAppleFlow {
 ///
 /// A proof is handed out ONCE (`takeForSending`): the app cannot tell whether
 /// the DELETE that carried it got the nonce spent, so the next attempt runs
-/// the step again, with a new nonce and Apple's sheet again. A cancelled or
-/// failed sheet is not offered again in a loop: the next tap deletes without
-/// it, as before, until the server asks for it (`reset`).
+/// the step again, with a new nonce and Apple's sheet again.
+///
+/// A cancelled or failed sheet (review of #688, D1):
+/// - for an account the server asks Apple of (`apple_reauth`), the next tap
+///   offers the sheet again: nothing else can confirm it;
+/// - for any other, it is not offered again in a loop: the next tap goes
+///   without it, as before. If the server then cannot confirm the account
+///   without Apple ("Unable to verify identity" to a request with no Apple
+///   proof), the tap after that offers the sheet again
+///   (`offerAppleAgain(after:)`).
 ///
 /// Which sheet (M2): the server's nonce only when the account's factor is
 /// `apple_reauth` (`usesServerNonce`); otherwise the code path.
@@ -215,13 +225,25 @@ struct DeletionAppleState: Equatable, Sendable {
         identityTokenRequired = true
     }
 
-    /// Round-3 stub: `appleRequired` is ignored (a cancel always declines).
+    /// - Parameter appleRequired: the server asks this account for Apple
+    ///   (`usesServerNonce`). A cancelled or failed sheet then does not
+    ///   decline the step: the next tap offers the sheet again (D1).
     mutating func record(_ outcome: DeletionAppleFlow.Outcome, appleRequired: Bool = false) {
-        _ = appleRequired
         switch outcome {
         case .proof(let proof): step = .ready(proof)
-        case .cancelled, .appleFailed: step = .declined
+        case .cancelled, .appleFailed: step = appleRequired ? .notRun : .declined
         }
+    }
+
+    /// D1: the server could not confirm a request that carried no Apple proof
+    /// after the sheet was declined. Apple's code is this account's proof, so
+    /// the next tap offers the sheet again, instead of sending nothing (and
+    /// getting the same answer) on every tap until the dialog is reopened.
+    /// - Returns: whether the sheet is offered again.
+    mutating func offerAppleAgain(after failure: DeletionStepUpFailure) -> Bool {
+        guard case .notConfirmed(byApple: false) = failure, step == .declined else { return false }
+        step = .notRun
+        return true
     }
 
     /// The proof for the DELETE about to be sent, once. The step is then
@@ -230,12 +252,6 @@ struct DeletionAppleState: Equatable, Sendable {
         guard case .ready(let proof) = step else { return nil }
         step = .notRun
         return proof
-    }
-
-    /// Round-3 stub: fae5c19e never offers the sheet again.
-    mutating func offerAppleAgain(after failure: DeletionStepUpFailure) -> Bool {
-        _ = failure
-        return false
     }
 
     /// Run the step again on the next tap: the nonce request failed, or the
@@ -251,23 +267,35 @@ struct DeletionAppleState: Equatable, Sendable {
     }
 }
 
-/// Round-3 stub: fae5c19e's notes.
+/// The deletion dialog's Apple notes (review of #688, D1). "You can still
+/// delete your account: tap Delete My Account again" stopped being true for
+/// Apple-native accounts with #989, which made Apple's code their proof.
 enum DeletionAppleCopy {
+    private static let removeInSettings = "Then remove BirdoVPN under Sign in with Apple in your Apple ID settings."
+
+    /// The user cancelled Apple's sheet.
     static func cancelled(appleRequired: Bool) -> String {
-        _ = appleRequired
-        return "Sign in with Apple was cancelled. You can still delete your account: tap "
-            + "Delete My Account again. Then remove BirdoVPN under Sign in with Apple in your "
-            + "Apple ID settings."
+        appleRequired
+            ? "Sign in with Apple was cancelled. Nothing was deleted. This account is confirmed with Apple: "
+                + "tap Delete My Account to sign in with Apple again."
+            : "Sign in with Apple was cancelled. Nothing was deleted. Tap Delete My Account to continue without "
+                + "it; if your account needs Apple to confirm it is you, you will be asked again. " + removeInSettings
     }
 
+    /// Apple failed (no Apple ID on the device, an outage, no code).
     static func appleFailed(appleRequired: Bool) -> String {
-        _ = appleRequired
-        return "Sign in with Apple is unavailable right now. You can still delete your "
-            + "account: tap Delete My Account again. Then remove BirdoVPN under Sign in with "
-            + "Apple in your Apple ID settings."
+        appleRequired
+            ? "Sign in with Apple is unavailable right now. Nothing was deleted. This account is confirmed with "
+                + "Apple: try again in a moment."
+            : "Sign in with Apple is unavailable right now. Nothing was deleted. Tap Delete My Account to "
+                + "continue without it; if your account needs Apple to confirm it is you, you will be asked "
+                + "again. " + removeInSettings
     }
 
-    static let appleNeeded = "We could not confirm that it is you. Nothing was deleted."
+    /// D1: the server could not confirm the account without Apple; the next
+    /// tap offers the sheet again.
+    static let appleNeeded = "Nothing was deleted: this account is confirmed with Sign in with Apple. "
+        + "Tap Delete My Account to sign in with Apple."
 }
 
 // MARK: - Refusals

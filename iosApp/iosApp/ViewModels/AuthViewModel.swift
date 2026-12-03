@@ -1530,7 +1530,15 @@ final class AuthViewModel: ObservableObject {
                 case .outcomeUnknown:
                     await resolveUnknownDeletionOutcome(tearDownTunnel: tearDownTunnel)
                 case .failed:
-                    self.deleteError = Self.mapDeleteError(error)
+                    // Review of #688, D1: after a declined sheet, a server that
+                    // cannot confirm the account without Apple gets the sheet
+                    // offered again on the next tap, and says so.
+                    if let failure = error as? DeletionStepUpFailure, deletionApple.offerAppleAgain(after: failure) {
+                        deleteNotice = nil
+                        self.deleteError = DeletionAppleCopy.appleNeeded
+                    } else {
+                        self.deleteError = Self.mapDeleteError(error)
+                    }
                 }
             }
             self.isDeleting = false
@@ -1574,17 +1582,24 @@ final class AuthViewModel: ObservableObject {
     ///
     /// - Returns: true to go on and send the request now. False when the
     ///   nonce request failed, the user cancelled Apple's sheet or Apple
-    ///   failed: the dialog then says so, and after a cancel or an Apple
-    ///   failure the NEXT tap deletes without the proof. Proceeding straight
-    ///   after a cancel would turn "cancel" into "delete".
+    ///   failed: the dialog then says so (`DeletionAppleCopy`). After a cancel
+    ///   or an Apple failure the NEXT tap offers the sheet again for an
+    ///   account the server asks Apple of, and goes without it for any other
+    ///   (D1). Proceeding straight after a cancel would turn "cancel" into
+    ///   "delete".
     private func runAppleReauthStepIfNeeded() async -> Bool {
         // MR-179: also when the preflight says `apple_reauth`, so a refusal
         // cannot loop on an account the device-side heuristic does not know.
+        // Review of #688, D3: and when the server asked for Apple
+        // (`apple_reauth_*`), even if neither knows the account is Apple's.
         let needsApple = offersAppleReauthForDeletion || deletionPreflight?.stepUp?.needsAppleReauth == true
+            || deletionApple.identityTokenRequired
         guard deletionApple.needsStep(appleWanted: needsApple) else { return true }
         let api = self.api
         let apple = AppleSignInService.shared
         let preflightNeedsAppleReauth = deletionPreflight?.stepUp?.needsAppleReauth == true
+        // The server asks this account for Apple: a cancel does not decline (D1).
+        let appleRequired = deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth)
         let outcome: DeletionAppleFlow.Outcome
         do {
             if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {
@@ -1602,25 +1617,30 @@ final class AuthViewModel: ObservableObject {
                 )
             }
         } catch {
-            // No server nonce: no sheet, nothing sent, never a local nonce.
-            deletionApple.reset()
-            deleteNotice = nil
-            deleteError = Self.mapAppleNonceError(error)
-            return false
+            // Review of #688, D2: the step-up is not enforced and the nonce
+            // route could not answer (no #987, or a 5xx): the code path, as
+            // iOS 1.4.40 deletes. Otherwise no server nonce means no sheet,
+            // nothing sent, and never a local nonce.
+            let enforced = deletionPreflight?.stepUp?.enforced
+            guard DeletionAppleFlow.mayFallBackWithoutNonce(after: error, enforced: enforced) else {
+                deletionApple.reset()
+                deleteNotice = nil
+                deleteError = Self.mapAppleNonceError(error)
+                return false
+            }
+            outcome = await DeletionAppleFlow.runWithoutNonce(
+                presentApple: { try await apple.authorizationCodeForAccountDeletion() }
+            )
         }
-        deletionApple.record(outcome)
+        deletionApple.record(outcome, appleRequired: appleRequired)
         switch outcome {
         case .proof:
             deleteNotice = nil
             return true
         case .cancelled:
-            deleteNotice = "Sign in with Apple was cancelled. You can still delete your account: tap "
-                + "Delete My Account again. Then remove BirdoVPN under Sign in with Apple in your "
-                + "Apple ID settings."
+            deleteNotice = DeletionAppleCopy.cancelled(appleRequired: appleRequired)
         case .appleFailed:
-            deleteNotice = "Sign in with Apple is unavailable right now. You can still delete your "
-                + "account: tap Delete My Account again. Then remove BirdoVPN under Sign in with "
-                + "Apple in your Apple ID settings."
+            deleteNotice = DeletionAppleCopy.appleFailed(appleRequired: appleRequired)
         }
         return false
     }
