@@ -604,6 +604,71 @@ final class APIClient: @unchecked Sendable {
         }
     }
 
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the deletion
+    /// hold read of the Sign Out flow: the confirmation's opening read,
+    /// Profile's check before Sign out and the read after a cancel-first.
+    /// ONE `GET /auth/pending-changes` with `bearer` (the access token on
+    /// file, read by the caller), never a refresh on its 401, and not sent
+    /// without a usable access token. Either way it throws
+    /// `SignOutHoldRequestRefusal`, never `APIError.unauthorized`: the
+    /// confirmation says it could not check, and a deliberate Sign Out is
+    /// never ended as an expired session. Desktop #475's
+    /// `list_pending_changes_for_sign_out`. Otherwise as `pendingDeletion()`.
+    func pendingDeletionForSignOut(bearer: String?) async throws -> PendingDeletion? {
+        let answer = try await signOutHoldRequest(method: "GET", path: "/auth/pending-changes", bearer: bearer)
+        guard (200...299).contains(answer.status) else {
+            throw SignOutHoldRequestRefusal.refused(status: answer.status)
+        }
+        guard let listed = DeletionHold.accountDeletion(inPendingChanges: answer.data) else {
+            throw APIError.invalidResponse
+        }
+        return listed
+    }
+
+    /// MR-2589: a sign-out's cancel-first, for a hold this session filed.
+    /// ONE `POST /auth/pending-changes/:id/cancel` with `bearer`, never a
+    /// refresh on its 401, and not sent without a usable access token
+    /// (`SignOutHoldRequestRefusal`: the sign-out then stops with Try again /
+    /// Sign out anyway). True when it cancelled; false for 404, gone already,
+    /// as `cancelPendingChange(id:)`. Desktop #475's
+    /// `cancel_pending_change_for_sign_out`.
+    func cancelPendingChangeForSignOut(id: String, bearer: String?) async throws -> Bool {
+        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? id
+        let answer = try await signOutHoldRequest(method: "POST", path: "/auth/pending-changes/\(escaped)/cancel",
+                                                  bearer: bearer)
+        if answer.status == 404 { return false }
+        guard (200...299).contains(answer.status) else {
+            throw SignOutHoldRequestRefusal.refused(status: answer.status)
+        }
+        return true
+    }
+
+    /// MR-2589: one request of the Sign Out flow's hold check, sent once with
+    /// `bearer` over the pinned session (its configuration adds the client
+    /// headers), never through `performRequest`, so nothing refreshes on its
+    /// 401. Not sent when `bearer` is no usable access token
+    /// (`SignOutRevocation.accessTokenUsable`, 30 s skew), the rule of the
+    /// peer release (`releasePeerForSignOut`). URLSession's idle timeout is
+    /// `SignOutRevocation.peerReleaseTimeout`; the callers bound their own
+    /// waits (`SignOutHold.readWait`).
+    private func signOutHoldRequest(method: String, path: String,
+                                    bearer: String?) async throws -> (data: Data, status: Int) {
+        guard let bearer, SignOutRevocation.accessTokenUsable(bearer, now: Date()) else {
+            throw SignOutHoldRequestRefusal.notSent
+        }
+        guard let url = URL(string: path, relativeTo: baseURL), url.scheme?.lowercased() == "https" else {
+            throw APIError.invalidURL
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = SignOutRevocation.peerReleaseTimeout
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw APIError.invalidResponse }
+        return (data, http.statusCode)
+    }
+
     /// What deleting the account will and will not stop: the App Store /
     /// Google Play subscriptions that keep billing, and whether a web
     /// subscription is cancelled (`GET /api/v1/gdpr/delete/preflight`, same

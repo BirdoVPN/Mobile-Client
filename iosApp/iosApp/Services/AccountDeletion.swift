@@ -514,6 +514,24 @@ struct DeletionHoldNamed: Error, Sendable {
     let answer: DeletionHoldAnswer
 }
 
+/// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): a deletion-hold
+/// request of the Sign Out flow (the confirmation's list read, Profile's check
+/// before Sign out, the cancel-first and the read after it) that was not sent
+/// or was answered with something other than a 2xx (`APIClient
+/// .pendingDeletionForSignOut`, `.cancelPendingChangeForSignOut`). Never
+/// `APIError.unauthorized`: a 401 there is no expired session for
+/// `logoutIfUnauthorized` to end, and nothing refreshes to get past it. The
+/// read then says it could not check; a cancel-first that did not go through
+/// stops the sign-out with Try again / Sign out anyway (Desktop #475's
+/// `sign_out_request_failure`).
+enum SignOutHoldRequestRefusal: Error, Equatable, Sendable {
+    /// Not sent: no access token on file, or one no longer usable
+    /// (`SignOutRevocation.accessTokenUsable`, 30 s skew).
+    case notSent
+    /// Sent once and answered with this status (a 401 included); not retried.
+    case refused(status: Int)
+}
+
 /// The account's held deletion as this app knows it, and whether THIS app
 /// session filed it.
 ///
@@ -727,12 +745,21 @@ protocol HeldDeletionIdStore: AnyObject {
 /// fake server and an in-memory store.
 @MainActor
 final class HeldDeletionController {
-    /// The two routes: `APIClient.pendingDeletion` and `cancelPendingChange(id:)`.
+    /// The two routes: `APIClient.pendingDeletion` and `cancelPendingChange(id:)`,
+    /// and the same two as the Sign Out flow sends them.
     struct Server {
         /// `GET /auth/pending-changes`: the held deletion, nil for none; throws on failure.
         var list: @MainActor () async throws -> PendingDeletion?
         /// `POST /auth/pending-changes/:id/cancel`: false for 404 (gone already).
         var cancel: @MainActor (String) async throws -> Bool
+        /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): `list` for
+        /// the Sign Out flow (`APIClient.pendingDeletionForSignOut`): sent once
+        /// with the access token on file, never a refresh on its 401, not sent
+        /// without a usable one (`SignOutHoldRequestRefusal`).
+        var listForSignOut: @MainActor () async throws -> PendingDeletion?
+        /// MR-2589: `cancel` for a sign-out's cancel-first, the same way
+        /// (`APIClient.cancelPendingChangeForSignOut`).
+        var cancelForSignOut: @MainActor (String) async throws -> Bool
     }
 
     private let server: Server
@@ -794,12 +821,17 @@ final class HeldDeletionController {
     /// Read the list. True when what is known is now at least as fresh as its
     /// answer; false when it failed, was cancelled or was refused (signed out,
     /// a cancel in flight).
+    ///
+    /// - Parameter forSignOut: the Sign Out flow's read (MR-2589): sent once
+    ///   by `Server.listForSignOut`, never through a refresh. Not sent, or
+    ///   refused, it is a read that did not answer ("could not check").
     @discardableResult
-    func read() async -> Bool {
+    func read(forSignOut: Bool = false) async -> Bool {
         guard isSignedIn(), !isCancelling else { return false }
         let ticket = order.begin()
+        let list = forSignOut ? server.listForSignOut : server.list
         do {
-            let listed = try await server.list()
+            let listed = try await list()
             guard !Task.isCancelled, isSignedIn(), !isCancelling else { return false }
             switch order.admit(ticket) {
             case .apply:
@@ -816,7 +848,11 @@ final class HeldDeletionController {
 
     /// Cancel the hold `id`. One cancel at a time: a second call for the same
     /// id waits for the one in flight and gets its outcome.
-    func cancel(id: String) async -> HeldDeletionCancelOutcome {
+    ///
+    /// - Parameter forSignOut: a sign-out's cancel-first (MR-2589): sent once
+    ///   by `Server.cancelForSignOut`, never through a refresh. Not sent, or
+    ///   refused, it FAILED (`cancelFailedMessage`): the sign-out stops.
+    func cancel(id: String, forSignOut: Bool = false) async -> HeldDeletionCancelOutcome {
         if let running = inFlight {
             let outcome = await running.task.value
             if running.id == id { return outcome }
@@ -824,16 +860,17 @@ final class HeldDeletionController {
         isCancelling = true
         order.wrote()
         onChange?()
-        let task = Task<HeldDeletionCancelOutcome, Never> { await self.performCancel(id: id) }
+        let task = Task<HeldDeletionCancelOutcome, Never> { await self.performCancel(id: id, forSignOut: forSignOut) }
         inFlight = (id: id, task: task)
         let outcome = await task.value
         if inFlight?.task == task { inFlight = nil }
         return outcome
     }
 
-    private func performCancel(id: String) async -> HeldDeletionCancelOutcome {
+    private func performCancel(id: String, forSignOut: Bool) async -> HeldDeletionCancelOutcome {
+        let send = forSignOut ? server.cancelForSignOut : server.cancel
         do {
-            let cancelled = try await server.cancel(id)
+            let cancelled = try await send(id)
             order.wrote()
             isCancelling = false
             update { $0.cancelled(id: id) }
@@ -860,6 +897,13 @@ final class HeldDeletionController {
 
 /// MR-179 (hold origin): the decisions of the sign-out confirmations, with the
 /// server behind closures so the tests drive them.
+///
+/// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the `read` and
+/// `cancel` a sign-out hands `check` and `prepareSignOut` are the Sign Out
+/// flow's (`HeldDeletionController.read(forSignOut: true)`,
+/// `cancel(id:forSignOut: true)`). Each request goes once, never through a
+/// refresh, and is not sent without a usable access token: the read then
+/// says it could not check, and a cancel-first stops the sign-out.
 enum SignOutHold {
     /// The longest a sign-out waits for a list read.
     static let readWait: Duration = .seconds(3)

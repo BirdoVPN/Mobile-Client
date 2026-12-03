@@ -21,6 +21,14 @@ import SwiftUI
 /// best effort, so offline it might never void the hold the user was told
 /// signing out cancels. If that cancel fails, nobody is signed out and the
 /// dialog says the deletion is still scheduled.
+///
+/// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the opening read,
+/// the cancel-first and the read after it are part of the Sign Out. Each goes
+/// once with the access token on file, never through a refresh, and is not
+/// sent without a usable one: the read then says it could not check, and the
+/// cancel-first stops the sign-out (Try again / Sign out anyway), as Desktop
+/// #475. "Cancel deletion" is not a sign-out (the user stays signed in for
+/// it), so it keeps the app's ordinary path.
 struct SignOutConfirmation: View {
     @EnvironmentObject var authVM: AuthViewModel
 
@@ -161,10 +169,11 @@ struct SignOutConfirmation: View {
         cancelError = nil
         cancelNote = nil
         Task { @MainActor in
+            // MR-2589: the cancel-first and its re-read go once, never refreshed.
             let step = await SignOutHold.prepareSignOut(
                 notice,
                 current: { authVM.heldDeletion },
-                cancel: { id in await authVM.cancelHeldDeletion(id: id) },
+                cancel: { id in await authVM.cancelHeldDeletion(id: id, forSignOut: true) },
                 read: { [authVM] in await authVM.readHeldDeletionForSignOut() })
             switch step {
             case .signOut:
@@ -201,7 +210,8 @@ struct SignOutConfirmation: View {
 
     /// "Cancel deletion": the app's cancel, then the list is read again (at
     /// most `SignOutHold.readWait`). Only a read that answered may say that
-    /// nothing waits any more.
+    /// nothing waits any more. Not a sign-out: the user stays signed in for
+    /// it, so both go the ordinary way (MR-2589 covers the Sign Out only).
     private func cancelDeletion(_ id: String) {
         guard !busy, !cancelInFlight else { return }
         cancelInFlight = true
@@ -211,7 +221,7 @@ struct SignOutConfirmation: View {
             let result = await SignOutHold.cancelThenRecheck(
                 id,
                 cancel: { id in await authVM.cancelHeldDeletion(id: id) },
-                read: { [authVM] in await authVM.readHeldDeletionForSignOut() })
+                read: { [authVM] in await authVM.readHeldDeletion() })
             cancelInFlight = false
             switch result.outcome {
             case .cancelled:

@@ -411,7 +411,15 @@ final class AuthViewModel: ObservableObject {
         let controller = HeldDeletionController(
             server: HeldDeletionController.Server(
                 list: { try await api.pendingDeletion() },
-                cancel: { id in try await api.cancelPendingChange(id: id) }),
+                cancel: { id in try await api.cancelPendingChange(id: id) },
+                // MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the
+                // Sign Out flow's read and cancel-first go once, with the
+                // access token on file read here (before the wipe), never
+                // through a refresh.
+                listForSignOut: { try await api.pendingDeletionForSignOut(bearer: api.storedAccessToken) },
+                cancelForSignOut: { id in
+                    try await api.cancelPendingChangeForSignOut(id: id, bearer: api.storedAccessToken)
+                }),
             store: keychain,
             endsSession: { [weak self] error in self?.logoutIfUnauthorized(error) ?? false },
             isSignedIn: { [weak self] in self?.isLoggedIn ?? false })
@@ -447,8 +455,19 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// MR-179 (hold origin): the list read a sign-out confirmation waits for
-    /// (`SignOutHold.check`, `cancelThenRecheck`). True when the server answered.
+    /// (`SignOutHold.check`, and the read after `prepareSignOut`'s
+    /// cancel-first). True when the server answered. MR-2589 (owner
+    /// 2026-11-24, "never refresh at sign-out"): sent once, never through a
+    /// refresh, and not sent without a usable access token, which reads as
+    /// "could not check".
     func readHeldDeletionForSignOut() async -> Bool {
+        await heldDeletions.read(forSignOut: true)
+    }
+
+    /// The ordinary read, awaited (a 401 may refresh), after "Cancel deletion"
+    /// in a sign-out confirmation: the user stays signed in for that, as on
+    /// Desktop #475 (`cancelHeldDeletion(hold.id)` and its re-read).
+    func readHeldDeletion() async -> Bool {
         await reloadPendingDeletion()
     }
 
@@ -470,14 +489,19 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// The same cancel, awaited: the sign-out confirmations' "Cancel deletion"
-    /// and the cancel a sign-out makes first for a hold filed here
-    /// (`SignOutHold.prepareSignOut`). One at a time: a second call for the
-    /// same id waits for the first. Only `.cancelled` / `.alreadyGone` are the
-    /// server's word that the hold is gone. The caller reads the list again.
-    func cancelHeldDeletion(id: String) async -> HeldDeletionCancelOutcome {
+    /// and, `forSignOut`, the cancel a sign-out makes first for a hold filed
+    /// here (`SignOutHold.prepareSignOut`). One at a time: a second call for
+    /// the same id waits for the first. Only `.cancelled` / `.alreadyGone` are
+    /// the server's word that the hold is gone. The caller reads the list again.
+    ///
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): `forSignOut`
+    /// sends it once, never through a refresh, and not without a usable
+    /// access token (then it failed, and the sign-out stops). "Cancel
+    /// deletion" keeps the ordinary path: the user stays signed in for it.
+    func cancelHeldDeletion(id: String, forSignOut: Bool = false) async -> HeldDeletionCancelOutcome {
         pendingDeletionTask?.cancel()
         pendingDeletionError = nil
-        let outcome = await heldDeletions.cancel(id: id)
+        let outcome = await heldDeletions.cancel(id: id, forSignOut: forSignOut)
         if case .failed(let message) = outcome { pendingDeletionError = message }
         return outcome
     }
