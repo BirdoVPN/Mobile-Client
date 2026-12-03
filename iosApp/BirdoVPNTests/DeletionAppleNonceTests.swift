@@ -580,6 +580,130 @@ final class DeletionAppleNonceTests: XCTestCase {
         }
     }
 
+    // MARK: - Review of #688, delta: D1, D2
+
+    /// Apple's no-nonce sheet, scripted: each answer in turn (nil: cancelled).
+    private final class CodeSheets: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [String?]
+        private(set) var shown = 0
+
+        init(_ answers: [String?]) {
+            self.answers = answers
+        }
+
+        func next() -> String? {
+            lock.lock(); defer { lock.unlock() }
+            shown += 1
+            return answers.isEmpty ? nil : answers.removeFirst()
+        }
+    }
+
+    /// D1: on an account the server does not ask Apple of up front, a
+    /// cancelled sheet lets the next tap go without it (owner item 97). When
+    /// the server then cannot confirm the account without Apple, the tap after
+    /// that runs the sheet again and sends a code, instead of "We could not
+    /// confirm that it is you" on every tap until the dialog is reopened.
+    func testAfterACancelTheSheetIsOfferedAgainAndACodeIsSent() async throws {
+        let unverified = #"{"statusCode":401,"message":"Unable to verify identity","error":"Unauthorized"}"#
+        let sheets = CodeSheets([nil, "code-after-cancel"])
+        let wire = Wire(token: "access-1", answers: [answer(401, unverified), answer(200, #"{"success":true}"#)])
+        var state = DeletionAppleState()
+
+        // Tap 1: the sheet, cancelled. Nothing is sent.
+        XCTAssertTrue(state.needsStep(appleWanted: true))
+        let first = await DeletionAppleFlow.runWithoutNonce(presentApple: { sheets.next() })
+        XCTAssertEqual(first, .cancelled)
+        state.record(first, appleRequired: false)
+
+        // Tap 2: without Apple; the server cannot confirm the account.
+        XCTAssertFalse(state.needsStep(appleWanted: true))
+        do {
+            _ = try await send(deletionBody(state.takeForSending()), over: wire)
+            XCTFail("expected the handler's refusal")
+        } catch let failure as DeletionStepUpFailure {
+            XCTAssertEqual(failure, .notConfirmed(byApple: false))
+            let offered = state.offerAppleAgain(after: failure)
+            XCTAssertTrue(offered, "the sheet is not offered again")
+        }
+
+        // Tap 3: the sheet again, and Apple's code goes.
+        XCTAssertTrue(state.needsStep(appleWanted: true), "every later tap would send nothing")
+        if state.needsStep(appleWanted: true) {
+            let again = await DeletionAppleFlow.runWithoutNonce(presentApple: { sheets.next() })
+            state.record(again, appleRequired: false)
+        }
+        let result = try await send(deletionBody(state.takeForSending()), over: wire)
+        XCTAssertEqual(result.status, 200)
+        XCTAssertEqual(sheets.shown, 2, "the sheet was not run again")
+        XCTAssertEqual(wire.sent.count, 2)
+        XCTAssertEqual(wire.body(0), [:], "tap 2 went without Apple, as before")
+        XCTAssertEqual(wire.body(1), ["appleAuthorizationCode": "code-after-cancel"], "no code was sent after the cancel")
+    }
+
+    /// D1: on an account the server asks Apple of (`apple_reauth`), a
+    /// cancelled or failed sheet does not decline the step: the next tap runs
+    /// the sheet again. `offerAppleAgain` acts only after a declined sheet and
+    /// only on the handler's refusal of a request with no Apple proof.
+    func testACancelOnAnAccountTheServerAsksAppleOfOffersTheSheetOnTheNextTap() {
+        var state = DeletionAppleState()
+        state.record(.cancelled, appleRequired: true)
+        XCTAssertTrue(state.needsStep(appleWanted: true), "the next tap sends no Apple proof to an account that needs one")
+        state.record(.appleFailed, appleRequired: true)
+        XCTAssertTrue(state.needsStep(appleWanted: true))
+        state.record(.proof(proof("n1")), appleRequired: true)
+        XCTAssertEqual(state.takeForSending(), proof("n1"))
+
+        var other = DeletionAppleState()
+        let nothingDeclined = other.offerAppleAgain(after: .notConfirmed(byApple: false))
+        XCTAssertFalse(nothingDeclined, "nothing was declined")
+        other.record(.cancelled)
+        let withApple = other.offerAppleAgain(after: .notConfirmed(byApple: true))
+        XCTAssertFalse(withApple)
+        let expired = other.offerAppleAgain(after: .sessionExpired)
+        XCTAssertFalse(expired)
+        let withoutApple = other.offerAppleAgain(after: .notConfirmed(byApple: false))
+        XCTAssertTrue(withoutApple)
+        XCTAssertTrue(other.needsStep(appleWanted: true))
+    }
+
+    /// D1: the notes no longer promise a deletion without Apple, which has not
+    /// been true for Apple-native accounts since #989.
+    func testTheAppleNotesAreTrue() {
+        for required in [true, false] {
+            for note in [DeletionAppleCopy.cancelled(appleRequired: required),
+                         DeletionAppleCopy.appleFailed(appleRequired: required)] {
+                XCTAssertFalse(note.contains("You can still delete your account"), note)
+                XCTAssertTrue(note.contains("Nothing was deleted"), note)
+            }
+        }
+        XCTAssertTrue(DeletionAppleCopy.cancelled(appleRequired: true).contains("sign in with Apple again"))
+        XCTAssertTrue(DeletionAppleCopy.cancelled(appleRequired: false).contains("you will be asked again"))
+        XCTAssertTrue(DeletionAppleCopy.appleNeeded.contains("Nothing was deleted"))
+        XCTAssertTrue(DeletionAppleCopy.appleNeeded.contains("sign in with Apple"))
+    }
+
+    /// D2: a nonce route that cannot answer (no #987, or a 5xx) falls back to
+    /// the code path only when the preflight said the step-up is not
+    /// enforced; never for a 401, a 429 or no network, and never when the
+    /// preflight did not load.
+    func testANonceOutageFallsBackToTheCodePathOnlyWhenNotEnforced() {
+        let outages: [Error] = [DeletionAppleNonceFailure.unavailable, DeletionAppleNonceFailure.unreadable]
+        for outage in outages {
+            XCTAssertTrue(DeletionAppleFlow.mayFallBackWithoutNonce(after: outage, enforced: false))
+            XCTAssertFalse(DeletionAppleFlow.mayFallBackWithoutNonce(after: outage, enforced: true),
+                           "enforced: the server needs the identity token")
+            XCTAssertFalse(DeletionAppleFlow.mayFallBackWithoutNonce(after: outage, enforced: nil),
+                           "no preflight: enforcement is not known")
+        }
+        let others: [Error] = [DeletionAppleNonceFailure.signInAgain,
+                               DeletionAppleNonceFailure.rateLimited(DeletionWait(seconds: 30, message: nil)),
+                               URLError(.notConnectedToInternet)]
+        for other in others {
+            XCTAssertFalse(DeletionAppleFlow.mayFallBackWithoutNonce(after: other, enforced: false), "\(other)")
+        }
+    }
+
     // MARK: - The identity token travels with its nonce, or not at all
 
     func testATokenNeverTravelsWithoutItsNonce() async throws {
@@ -733,6 +857,24 @@ final class DeletionAppleNonceTests: XCTestCase {
         XCTAssertFalse(map.contains("\"Too many attempts. Please wait a moment.\""))
         XCTAssertTrue(map.contains("DeletionCopy.incorrectPassword"))
         XCTAssertTrue(map.contains("DeletionCopy.failed(status:"))
+    }
+
+    /// The delta in the view model: D3 (a server's apple_reauth_* answer
+    /// brings the sheet), D1 (the notes; the sheet offered again after the
+    /// server's refusal), D2 (the fallback only when not enforced).
+    func testTheViewModelOffersTheSheetAgainAndFallsBackOnlyWhenNotEnforced() throws {
+        let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded() async -> Bool {", to: "\n    }\n")
+        XCTAssertTrue(step.contains("|| deletionApple.identityTokenRequired"),
+                      "a server's apple_reauth_* answer does not bring the sheet")
+        XCTAssertTrue(step.contains("deletionApple.record(outcome, appleRequired: appleRequired)"))
+        XCTAssertTrue(step.contains("DeletionAppleCopy.cancelled(appleRequired: appleRequired)"))
+        XCTAssertTrue(step.contains("DeletionAppleCopy.appleFailed(appleRequired: appleRequired)"))
+        XCTAssertFalse(step.contains("You can still delete your account"))
+        XCTAssertTrue(step.contains("DeletionAppleFlow.mayFallBackWithoutNonce(after: error, enforced: enforced)"))
+        let delete = slice(vm, from: "func deleteAccount(password: String?,", to: "\n    }\n")
+        XCTAssertTrue(delete.contains("deletionApple.offerAppleAgain(after: failure)"))
+        XCTAssertTrue(delete.contains("DeletionAppleCopy.appleNeeded"))
     }
 
     func testTheTestsRunTheRealFile() throws {

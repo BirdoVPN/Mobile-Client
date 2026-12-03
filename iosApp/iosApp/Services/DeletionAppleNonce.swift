@@ -47,6 +47,12 @@ import Foundation
 //     B1), fixed on the server. The client's part is keeping the nonce off
 //     code-path requests (M2).
 //
+// TEST-FIRST COMMIT (review of #688, delta D1-D3): the API the new specs
+// call is added with fae5c19e's behaviour (a cancel always declines, the
+// sheet is never offered again, no fallback, the old notes), so
+// DeletionAppleNonceTests compiles and fails against it. The next commit is
+// the fix.
+//
 // Foundation + CryptoKit only, so DeletionAppleNonceTests runs the real flow
 // and the real wire over stubs: APIClient, AuthViewModel and
 // AppleSignInService cannot be compiled into the test bundle.
@@ -158,6 +164,12 @@ enum DeletionAppleFlow {
         guard let code else { return .cancelled }
         return .proof(DeletionAppleProof(authorizationCode: code, identityToken: nil, nonce: nil))
     }
+
+    /// Round-3 stub: fae5c19e never falls back.
+    static func mayFallBackWithoutNonce(after error: Error, enforced: Bool?) -> Bool {
+        _ = (error, enforced)
+        return false
+    }
 }
 
 /// The deletion dialog's Apple step (owner item 97, MR-179, MR-2627).
@@ -203,7 +215,9 @@ struct DeletionAppleState: Equatable, Sendable {
         identityTokenRequired = true
     }
 
-    mutating func record(_ outcome: DeletionAppleFlow.Outcome) {
+    /// Round-3 stub: `appleRequired` is ignored (a cancel always declines).
+    mutating func record(_ outcome: DeletionAppleFlow.Outcome, appleRequired: Bool = false) {
+        _ = appleRequired
         switch outcome {
         case .proof(let proof): step = .ready(proof)
         case .cancelled, .appleFailed: step = .declined
@@ -218,6 +232,12 @@ struct DeletionAppleState: Equatable, Sendable {
         return proof
     }
 
+    /// Round-3 stub: fae5c19e never offers the sheet again.
+    mutating func offerAppleAgain(after failure: DeletionStepUpFailure) -> Bool {
+        _ = failure
+        return false
+    }
+
     /// Run the step again on the next tap: the nonce request failed, or the
     /// server asked for Apple again.
     mutating func reset() {
@@ -229,6 +249,25 @@ struct DeletionAppleState: Equatable, Sendable {
         step = .notRun
         identityTokenRequired = false
     }
+}
+
+/// Round-3 stub: fae5c19e's notes.
+enum DeletionAppleCopy {
+    static func cancelled(appleRequired: Bool) -> String {
+        _ = appleRequired
+        return "Sign in with Apple was cancelled. You can still delete your account: tap "
+            + "Delete My Account again. Then remove BirdoVPN under Sign in with Apple in your "
+            + "Apple ID settings."
+    }
+
+    static func appleFailed(appleRequired: Bool) -> String {
+        _ = appleRequired
+        return "Sign in with Apple is unavailable right now. You can still delete your "
+            + "account: tap Delete My Account again. Then remove BirdoVPN under Sign in with "
+            + "Apple in your Apple ID settings."
+    }
+
+    static let appleNeeded = "We could not confirm that it is you. Nothing was deleted."
 }
 
 // MARK: - Refusals
