@@ -72,6 +72,10 @@ final class APIClient: @unchecked Sendable {
     /// lands AFTER sign-out can never resurrect the wiped session (finding #1).
     private let sessionGeneration = SessionGeneration()
 
+    /// MR-2581: the refresh token the server last answered 401 to while it was
+    /// the stored one, so a sign-out for that 401 spares a pair stored after it.
+    private let deadRefreshToken = DeadRefreshToken()
+
     /// Memoised device identity — see `deviceContext()`. Idempotent, so a
     /// concurrent double-COMPUTE simply recomputes the same value — but the
     /// read/write themselves cross concurrency domains, so they go through
@@ -644,9 +648,16 @@ final class APIClient: @unchecked Sendable {
     ///
     /// Owner 2026-11-13: ANDed with the last-known fleet gate, so a preference
     /// set while the gate was on is not sent while it is off or not known.
-    private static var dnsFilteringEnabled: Bool {
-        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey)
-            && UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
+    private static func dnsFilteringEnabled(gateOn: Bool) -> Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringDefaultsKey) && gateOn
+    }
+
+    /// The last-known BirdoShield FLEET gate (`ConnectWire.dnsFilteringGateDefaultsKey`),
+    /// read ONCE per connect request: the body is built under it and the
+    /// returned config carries it (`VPNConnectionConfig.dialedShieldGate`,
+    /// MR-2373), so the session knows which gate it was dialled under.
+    private static var dnsFilteringGateOn: Bool {
+        UserDefaults.standard.bool(forKey: ConnectWire.dnsFilteringGateDefaultsKey)
     }
 
     /// `rebuildOf`: the server-side key the LIVE tunnel is riding (Mobile-Client
@@ -685,7 +696,8 @@ final class APIClient: @unchecked Sendable {
         // switched it on (SettingsViewModel persists the same key). Read
         // the raw store at dial time, like quantum above, so the flag a
         // reconnect carries is the one the user set — not a stale VM copy.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         // AUDIT-M-DRIFT: the field is `serverNodeId` (ConnectDto), not `serverId`.
@@ -727,6 +739,7 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
         config.pqUploadedKey = pqPk
         pairHandedToConfig = true
         return config
@@ -754,7 +767,8 @@ final class APIClient: @unchecked Sendable {
         var pairHandedToConfig = false
         defer { if !pairHandedToConfig { BirdoPQManager.shared.discardHandOff(publicKey: pqPk) } }
         // BirdoShield (D18) — the multi-hop twin of getConnectConfig's read.
-        let dnsFilteringEnabled = Self.dnsFilteringEnabled
+        let shieldGateOn = Self.dnsFilteringGateOn
+        let dnsFilteringEnabled = Self.dnsFilteringEnabled(gateOn: shieldGateOn)
         // Generate the WireGuard keypair on-device; send only the public key.
         let wg = WireGuardKeypair.generate()
         let body = try encoder.encode(
@@ -790,6 +804,7 @@ final class APIClient: @unchecked Sendable {
         var config = try decodeConnectResult(data)
         // The private key never came from the server — use the on-device one.
         config.privateKey = wg.privateKey
+        config.dialedShieldGate = shieldGateOn
         config.pqUploadedKey = pqPk
         pairHandedToConfig = true
         return config
@@ -1031,6 +1046,10 @@ final class APIClient: @unchecked Sendable {
     /// sent when no retry is owed. Throws what the refresh throws
     /// (`.unauthorized` only for a 401).
     func retryHeldRefresh() async throws {
+        // #671 review (MR-2580): coming to the foreground, a pair a refresh
+        // rotation could only keep in memory goes to the keychain, if it will
+        // take it now.
+        keychain.persistPendingSession()
         guard await refreshActor.retryIsDue() else { return }
         try await refreshActor.refresh { [weak self] in
             try await self?.refreshTokens()
@@ -1038,6 +1057,12 @@ final class APIClient: @unchecked Sendable {
     }
 
     private func refreshTokens() async throws {
+        // #671 review (MR-2580): a pair kept in memory goes in first, if the
+        // keychain takes it now. Then the token to present: the pair kept in
+        // memory, or the stored one, never one the fence marks spent
+        // (`SessionTokenVault`). A fenced token with nothing newer reads as
+        // none, so this throws before any request and the caller signs out.
+        keychain.persistPendingSession()
         guard let refresh = keychain.refreshToken else {
             throw APIError.unauthorized
         }
@@ -1087,6 +1112,20 @@ final class APIClient: @unchecked Sendable {
             await refreshActor.reset()
         case .dead:
             await refreshActor.reset()
+            // MR-2581 (I5 of the #653 review): a 401 ends only the session it
+            // answered, as on Android. A sign-out may have landed while this
+            // refresh was on the wire, or a newer pair been stored (a sign-in,
+            // a number rotation's commit): then the token that died is not the
+            // stored one, nothing stored has ended, and the caller's retry
+            // uses whatever is stored now. Otherwise the dead token is recorded
+            // so the sign-out this 401 asks for (`logoutIfUnauthorized`) still
+            // spares a pair stored before it runs.
+            let generationAtAnswer = await sessionGeneration.current
+            guard generationAtAnswer == generationAtStart,
+                  keychain.refreshToken == refresh else {
+                return
+            }
+            deadRefreshToken.record(refresh)
             throw APIError.unauthorized
         case .refused:
             // MR-1771: a 403 is not a verdict on the token (an infrastructure
@@ -1116,40 +1155,72 @@ final class APIClient: @unchecked Sendable {
         // refresh belongs to still exists. Two things must hold —
         // (1) no logout invalidated the session while we were in flight
         //     (generation unchanged), and
-        // (2) the refresh token still on file is the SAME one we presented
-        //     (a concurrent clear() nils it; a concurrent successful refresh
-        //     would have rotated it).
-        // If either fails, drop the rotated pair silently — the caller's retry
-        // will use whatever token is now current (or fail as .unauthorized).
+        // (2) the refresh token on file is still the SAME one we presented (a
+        //     concurrent clear() removed it; a sign-in or another rotation
+        //     replaced it).
+        // #671 review (MR-2580; P1, P2): both are decided INSIDE the keychain's
+        // session lock, with the write (`KeychainService.saveRotation`,
+        // Android's `sessionLock`): a sign-out or a sign-in can no longer land
+        // between the check and the write, and what to do with a rotated pair
+        // nobody will hold is decided there too, never by an early return.
         let generationNow = await sessionGeneration.current
-        guard generationNow == generationAtStart,
-              keychain.refreshToken == refresh else {
-            // MR-2532: a sign-out landed while this refresh was on the wire.
-            // The session it just renewed is not stored, so it is revoked with
-            // the token it was handed; the sign-out could only present the
-            // consumed one, which the server refuses without a reuse response.
-            // Review of #666 (L3, L4): decided by what the keychain holds now,
-            // not by the generation, whose bump runs after the wipe: no
-            // session stored means signed out; a session stored means a
-            // sign-in since (never revoked: the server would end that device's
-            // whole lineage) or a refresh that rotated it.
-            if SignOutRevocation.revokesLateRotation(sessionStored: keychain.refreshToken != nil) {
-                let late = SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh)
-                Task.detached { [weak self] in await self?.signOut(late) }
+        // The rotated refresh token replaces the old one; if the server omits
+        // it, the presented token remains current. Answering with this pair
+        // spent `refresh` on the server, so it is never stored again.
+        switch keychain.saveRotation(accessToken: tokens.accessToken,
+                                     refreshToken: tokens.refreshToken ?? refresh,
+                                     expectingRefreshToken: refresh,
+                                     sessionEnded: generationNow != generationAtStart) {
+        case .stored, .keptInMemory:
+            // `.keptInMemory`: the keychain refused the pair. This process
+            // works on it in memory (so its requests do not 401 into another
+            // rotation), the spent token is fenced and never presented, and the
+            // pair is stored as soon as the keychain takes it.
+            // MR-2581: either way the session on file is alive.
+            deadRefreshToken.forget()
+            return
+        case .replaced:
+            // P2: a session other than the one this refresh renewed is stored
+            // (a sign-in since). Nothing was written, and the rotated pair is
+            // never revoked: the server would end the device's whole lineage,
+            // the stored session with it. The caller's retry uses that session.
+            return
+        case .ended:
+            // P2, P3 (MR-2532): the session this refresh renewed has ended (a
+            // sign-out landed while it was on the wire). Nothing was written.
+            // The rotated pair is a live session nobody holds, and the
+            // sign-out could only present the consumed token, which the server
+            // refuses without a reuse response. So it is revoked here with the
+            // refresh token it was handed, bearer-free (never a stored
+            // session's bearer: Android's M1), and never through a refresh.
+            // Whether a session is stored was decided by the vault under its
+            // lock (`.replaced` or `.ended`), never by the generation alone,
+            // whose bump runs after the wipe (review of #666, L3, L4), nor by
+            // a keychain read outside the lock: `.ended` also revokes when the
+            // generation moved and the wipe left the presented token stored.
+            Task.detached { [weak self] in
+                await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))
             }
             return
+        case .signedOut:
+            // P4: nothing durable could fence the spent token, so the session
+            // ends now rather than risk presenting it after a relaunch. The
+            // dropped pair is revoked with ITS OWN tokens, never the stored
+            // ones (#666's Android M1), with no refresh (MR-2532): the bearer
+            // while it is usable, its refresh token on a 401.
+            let dropped = tokens.accessToken
+            Task.detached { [weak self] in
+                await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))
+            }
+            throw APIError.unauthorized
         }
-        // The rotated refresh token replaces the old one; if the server omits
-        // it, the presented token remains current. A failed keychain write is a
-        // HARD failure (findings #433/#60): the server has already rotated the
-        // token, so proceeding on a half-written/unwritten pair would strand the
-        // client on a token it can never replay. Surface it so the retry does
-        // NOT run against a stale/blank Authorization header.
-        guard keychain.save(accessToken: tokens.accessToken,
-                            refreshToken: tokens.refreshToken ?? refresh,
-                            email: keychain.userEmail) else {
-            throw APIError.invalidResponse
-        }
+    }
+
+    /// MR-2581: whether a sign-out for `.unauthorized` may wipe the session now
+    /// on file (`storedRefreshToken`): not when a newer pair was stored after
+    /// the refresh token that got the 401 (`DeadRefreshToken`).
+    func mayEndStoredSession(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayEndSession(stored: storedRefreshToken)
     }
 
     /// Fire `POST /auth/refresh` and return the raw body + response WITHOUT the

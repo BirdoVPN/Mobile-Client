@@ -82,6 +82,66 @@ class IosFailureDiagnosticsGuardTest {
         )
     }
 
+    /**
+     * MR-2597: the key-confirmation tag reaches the native derivation, and a
+     * mismatch is its own hard refusal. The native compare itself is pinned
+     * by birdo-pq-ios's cargo tests; the plan's reading of the tag by
+     * PQFailureTests. This pins the wiring between them, which neither sees.
+     */
+    @Test
+    fun `iOS hands the tag to the native derivation and refuses a mismatch as keyMismatch`() {
+        val pq = source("$ios/Services/BirdoPQManager.swift")
+        val decap = pq.substringAfter("func tryDecapsulate(").substringBefore("\n    }\n")
+        assertTrue("tryDecapsulate must take the config's tag", "pqKeyConfirmTag: PQKeyConfirmTagField," in decap)
+        assertTrue("the plan must read the tag", "confirmTag: pqKeyConfirmTag," in decap)
+        assertTrue("the plan's tag must reach the native call", "guard case let .derive(ct, nonce, confirmTag) = plan" in decap)
+        assertTrue("the C call must carry the tag", "tagPtr,\n                            tagCount," in decap)
+        val mismatch = decap.indexOf("if rc == BIRDO_PQ_ERR_KEY_MISMATCH {")
+        assertTrue("a mismatch status must be told apart", mismatch >= 0)
+        assertTrue("and thrown as keyMismatch", "throw PQFailure.keyMismatch" in decap.substring(mismatch))
+        assertTrue("before the generic failure", mismatch < decap.indexOf("if rc != BIRDO_PQ_OK {"))
+        assertTrue(
+            "VPNManager must hand tryDecapsulate the config's tag",
+            "pqKeyConfirmTag: config.pqKeyConfirmTag," in manager,
+        )
+        // The thrown reason is a quantum failure, raised BEFORE the classical
+        // presharedKey is read: never a fallback to it.
+        val resolve = manager.substringAfter("private func resolveEffectivePsk(").substringBefore("\n    }\n")
+        val thrown = resolve.indexOf("throw VPNManagerError.quantumHandshakeFailed(error as? PQFailure ?? .deriveFailed)")
+        assertTrue(thrown >= 0)
+        assertTrue("the classical PSK must come after the PQ refusal", thrown < resolve.indexOf("if let serverPsk = config.presharedKey"))
+        assertTrue("the counts keep the code", "case pqKeyMismatch = \"pq_key_mismatch\"" in store)
+        val header = source("native/birdo-pq-ios/include/birdo_pq_ios.h")
+        assertTrue("#define BIRDO_PQ_ERR_KEY_MISMATCH   -6" in header)
+        assertTrue("const uint8_t* confirm_tag, size_t confirm_tag_len," in header)
+    }
+
+    /**
+     * MR-2597 review L1: iOS says the same sentence as Android
+     * (SessionCopy.PQ_KEY_MISMATCH) and Desktop for a key mismatch, with the
+     * code, and never the "turn off Quantum Protection" of the other PQ
+     * failures. The sentence lives in PQFailure.swift (pinned by
+     * PQFailureTests too); this pins that VPNManager shows it.
+     */
+    @Test
+    fun `a key mismatch shows Desktop's sentence on iOS, the same as Android`() {
+        val failure = source("$ios/Services/PQFailure.swift")
+        val block = failure.substringAfter("static let keyMismatchCopy =").substringBefore("\n}")
+        val swiftCopy = Regex("\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(block).joinToString("") { it.groupValues[1] }
+        assertEquals(app.birdo.vpn.service.SessionCopy.PQ_KEY_MISMATCH, swiftCopy)
+        val mismatchCase = manager.substringAfter("case .quantumHandshakeFailed(.keyMismatch):")
+            .substringBefore("case .quantumHandshakeFailed(let reason):")
+        assertTrue(
+            "VPNManager must show PQFailure.keyMismatchCopy with the code for a key mismatch",
+            "return PQFailure.keyMismatchCopy + \" (\\(PQFailure.keyMismatch.code))\"" in mismatchCase,
+        )
+        assertTrue(
+            "the key-mismatch case must come before the generic one",
+            manager.indexOf("case .quantumHandshakeFailed(.keyMismatch):") <
+                manager.indexOf("case .quantumHandshakeFailed(let reason):"),
+        )
+    }
+
     @Test
     fun `every quantum failure carries its reason to the message`() {
         val bare = Regex("""quantumHandshakeFailed\b(?!\()""").findAll(manager).count()

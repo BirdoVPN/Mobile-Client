@@ -87,6 +87,17 @@ paths = [
 # "xray" near 64 hex characters as a JFrog Xray token. That pin has since been
 # replaced by the commit's git tree id; this entry covers the PR commit that
 # added it, which squash-merging leaves out of main.
+#
+# ── A stand-in classical PSK in a unit test (Mobile-Client #686, MR-2597) ──
+#
+# c2VydmVy...wc2s= is the Base64 of the ASCII text
+# "server-supplied-classical-psk", the stand-in Desktop-Client #476's
+# birdo_pq.rs test puts in `presharedKey` to show a key-confirmation mismatch
+# never takes the server's classical PSK. BirdoPqManagerTest uses the same
+# stand-in for the same check. It decodes to 29 bytes of English, never a
+# WireGuard key, and was never on a device or a server. The generic-api-key
+# rule reads `presharedKey = "<base64>"` as a credential. Matched on the
+# SECRET, anchored: this exact string and nothing else.
 regexes = [
   '''^birdo_pq_v1_keypair$''',
   '''^stale_anonymous_id_purged_v1$''',
@@ -97,4 +108,5 @@ regexes = [
   # holds, pinned so the Swift solver can be checked against the server's own
   # first nonce. The same three are in Android's SignupPowTest.
   '''p1\.70c42181\.signup\.\d+\.1767225900\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}''',
+  '''^c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=$''',
 ]

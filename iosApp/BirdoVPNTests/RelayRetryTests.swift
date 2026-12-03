@@ -518,8 +518,11 @@ final class RelayRetryTests: XCTestCase {
         let connect = slice(vm, from: "func connect(userInitiated: Bool = true) {", to: "Task {")
         let refill = slice(connect, from: "if userInitiated {", to: "}")
         XCTAssertTrue(refill.contains("relayRetryBudget.refill()"))
-        XCTAssertEqual(vm.components(separatedBy: "relayRetryBudget.refill()").count - 1, 2,
-                       "refilled by a user's connect and by a proven handshake, nowhere else")
+        // MR-2624: a live switch of the user's own is a new start too, and a
+        // rebuild's new peer that answered is a proven handshake too
+        // (LiveSwitchRetryTests pins where).
+        XCTAssertEqual(vm.components(separatedBy: "relayRetryBudget.refill()").count - 1, 4,
+                       "refilled by a user's connect or live switch and by a proven handshake, nowhere else")
     }
 
     /// Owner decision, 2026-11-19: the retry hands `next` the list the failed

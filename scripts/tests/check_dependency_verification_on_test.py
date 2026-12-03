@@ -143,7 +143,8 @@ class GuardTest(unittest.TestCase):
                     "./gradlew -Foff lintDebug",
                     "./gradlew lintDebug \\\n          -F lenient",
                     "gradle -M sha256 help",
-                    "./gradlew.bat -F=off help"):
+                    "./gradlew.bat -F=off help",
+                    "bash .github/scripts/gradlew-offline-first.sh -F off lintDebug"):
             with self.subTest(run=run):
                 self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
                                    + f"      - run: |\n          {run}\n"},

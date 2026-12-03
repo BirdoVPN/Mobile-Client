@@ -67,16 +67,6 @@ final class SignOutRevocationTests: XCTestCase {
         XCTAssertEqual(plan(access: jwt(exp: now.timeIntervalSince1970 - 10), refresh: nil), .nothing)
     }
 
-    /// A refresh on the wire when the sign-out lands has consumed the token the
-    /// sign-out reads. The rotation it then gets is never stored, and the
-    /// session it renewed is revoked with the token it was handed, but only
-    /// while no session is stored (review of #666, L3/L4): after a sign-in the
-    /// server would end that device's whole lineage, the new session included.
-    func testARotationThatLandsAfterASignOutIsRevokedOnlyWithNoSessionStored() {
-        XCTAssertTrue(SignOutRevocation.revokesLateRotation(sessionStored: false))
-        XCTAssertFalse(SignOutRevocation.revokesLateRotation(sessionStored: true))
-    }
-
     /// MR-2532, owner decision 2026-11-24: the sign-out's peer release goes
     /// only with an access token that is still usable; otherwise nothing is
     /// sent (the server's sweep frees the slot). Bounded at 10 s.
@@ -154,16 +144,45 @@ final class SignOutRevocationTests: XCTestCase {
         XCTAssertTrue(post.contains("request.httpBody = try? encoder.encode(RefreshBody(refresh_token: refreshToken))"))
     }
 
-    /// The refresh fence revokes a rotation that lands after a sign-out, with
-    /// the token that rotation handed back, and still stores nothing.
+    /// A refresh on the wire when the sign-out lands has consumed the token the
+    /// sign-out reads. The rotation it then gets is never stored, and the
+    /// session it renewed is revoked with the token it was handed, but only
+    /// while no session is stored (review of #666, L3/L4). Since #671
+    /// (MR-2580) the keychain's session vault decides that under its lock,
+    /// with the write (`saveRotation`), never an early return on a generation
+    /// change: `.replaced` (a sign-in since) is never revoked, `.ended`
+    /// (signed out) is revoked bearer-free, and `.signedOut` (nothing durable
+    /// could fence the spent token) revokes the dropped pair with its own
+    /// tokens. The vault's decisions are SessionTokenVaultTests'.
     func testTheRefreshFenceRevokesALateRotation() throws {
         let api = try source("iosApp/Services/APIClient.swift")
         let refresh = slice(api, from: "private func refreshTokens() async throws {", to: "\n    }\n")
-        let fence = slice(refresh, from: "guard generationNow == generationAtStart,", to: "            return\n        }\n")
-        XCTAssertTrue(fence.contains("SignOutRevocation.revokesLateRotation(sessionStored: keychain.refreshToken != nil)"))
-        XCTAssertTrue(fence.contains("SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh)"))
-        XCTAssertTrue(fence.contains("await self?.signOut(late)"))
-        XCTAssertFalse(fence.contains("keychain.save("))
+        // P1, P2: one locked check-and-write, told whether the generation moved.
+        let save = slice(refresh, from: "switch keychain.saveRotation(", to: "case .stored, .keptInMemory:")
+        XCTAssertTrue(save.contains("expectingRefreshToken: refresh,"))
+        XCTAssertTrue(save.contains("sessionEnded: generationNow != generationAtStart"))
+        XCTAssertFalse(refresh.contains("guard generationNow == generationAtStart"),
+                       "a generation change returns before the locked decision")
+        let replaced = slice(refresh, from: "case .replaced:", to: "case .ended:")
+        let ended = slice(refresh, from: "case .ended:", to: "case .signedOut:")
+        let signedOut = slice(refresh, from: "case .signedOut:", to: "throw APIError.unauthorized")
+        // P2: a session other than the renewed one is stored: never revoked.
+        XCTAssertFalse(replaced.contains("signOut(") || replaced.contains("logout("),
+                       "a rotation over a stored session is revoked")
+        // P3: signed out: revoked with the rotation's own refresh token, bearer-free.
+        XCTAssertTrue(ended.contains(
+            "await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
+        // P4: the dropped pair's OWN tokens, never the stored ones.
+        XCTAssertTrue(signedOut.contains("let dropped = tokens.accessToken"))
+        XCTAssertTrue(signedOut.contains(
+            "await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))"))
+        for (name, body) in [("ended", ended), ("signedOut", signedOut)] {
+            for forbidden in ["keychain.", "refreshTokens(", "refreshActor", "performRequest("] {
+                XCTAssertFalse(body.contains(forbidden), "\(name) reaches \(forbidden)")
+            }
+        }
+        // P7: nothing in the refresh writes a pair but the vault's rotation.
+        XCTAssertFalse(refresh.contains("keychain.save("))
     }
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"), the

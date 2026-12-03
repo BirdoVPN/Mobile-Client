@@ -376,19 +376,6 @@ enum SignOutRevocation {
         return exp - now.timeIntervalSince1970 > accessTokenSkew
     }
 
-    /// A refresh whose rotated pair the fence did not store (a sign-out, a
-    /// sign-in or another refresh landed while it was on the wire). Its
-    /// session is revoked with the refresh token it was handed only when NO
-    /// session is stored now, i.e. the user signed out: the sign-out itself
-    /// could only present the consumed token. With a session stored (a
-    /// sign-in since, or a rotation) nothing is revoked: for a device-scoped
-    /// session the server ends that device's whole lineage, a new session
-    /// included (review of #666, L3). Read from the keychain, not from the
-    /// session generation, whose bump runs after the wipe (L4).
-    static func revokesLateRotation(sessionStored: Bool) -> Bool {
-        !sessionStored
-    }
-
     /// MR-2532, owner decision 2026-11-24: the sign-out's peer release is
     /// sent only with an access token that is still usable, never through a
     /// refresh. Otherwise the server's stale-connection sweep frees the slot.
