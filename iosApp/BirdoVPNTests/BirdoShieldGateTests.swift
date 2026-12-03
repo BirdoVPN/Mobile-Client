@@ -296,8 +296,8 @@ final class BirdoShieldGateTests: XCTestCase {
         XCTAssertEqual(count("forKey: ConnectWire.dnsFilteringGateDefaultsKey", in: api), 1)
 
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        XCTAssertEqual(count("setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)", in: vm), 2,
-                       "connect and Multi-Hop")
+        XCTAssertEqual(count("setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)", in: vm), 3,
+                       "connect, Multi-Hop, and the heartbeat's in-place re-dial (commitRedial, #662; review N1)")
         XCTAssertEqual(count("sessionShieldGate = ", in: vm), 2,
                        "every write goes through setSessionShieldGate, besides the launch's restore")
         let helper = try body(vm, from: "private func setSessionShieldGate(_ gate: Bool?, keyId: String?) {", to: "\n    }\n")

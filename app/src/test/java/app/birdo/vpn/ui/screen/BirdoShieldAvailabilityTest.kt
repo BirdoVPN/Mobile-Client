@@ -443,7 +443,8 @@ class BirdoShieldAvailabilityTest {
         assertEquals(2, Regex("""config\.dialedShieldGate = shieldGateOn""").findAll(api).count())
         assertEquals(2, Regex("""Self\.dnsFilteringEnabled\(gateOn: shieldGateOn\)""").findAll(api).count())
         val iosVm = source("iosApp/iosApp/ViewModels/VpnViewModel.swift")
-        assertEquals(2, Regex("""setSessionShieldGate\(config\.dialedShieldGate, keyId: config\.keyId\)""").findAll(iosVm).count())
+        // Connect, Multi-Hop, and the heartbeat's in-place re-dial (commitRedial, #662; review N1).
+        assertEquals(3, Regex("""setSessionShieldGate\(config\.dialedShieldGate, keyId: config\.keyId\)""").findAll(iosVm).count())
         // Review L2: every rebuild ending whose session is the NEW peer, derived from the tested table.
         assertTrue("if followUp.sessionIsNewPeer {" in iosVm)
         assertTrue("setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)" in iosVm)
