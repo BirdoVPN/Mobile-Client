@@ -103,6 +103,10 @@ struct DeleteAccountBody: Encodable, Equatable {
     let emailCode: String?
     /// MR-179: a fresh Sign in with Apple identity token (and the raw nonce it
     /// was requested with) for an Apple account that has no e-mail address.
+    /// MR-2627 (birdo-web #987): the nonce is the one the server issued
+    /// (`DeletionAppleNonce`), and the two travel TOGETHER or not at all: the
+    /// token carries a nonce claim, and the server refuses such a token sent
+    /// without its nonce (#989 F3).
     let appleIdentityToken: String?
     let appleNonce: String?
     /// MR-179 hold fallback (birdo-web #883): `"hold"` asks the server to
@@ -124,8 +128,12 @@ struct DeleteAccountBody: Encodable, Equatable {
         self.appleAuthorizationCode = Self.nonBlank(appleAuthorizationCode)
         self.accountNumber = Self.nonBlank(accountNumber.map(AccountDeletion.digitsOnly))
         self.emailCode = Self.nonBlank(emailCode.map(AccountDeletion.digitsOnly))
-        self.appleIdentityToken = Self.nonBlank(appleIdentityToken)
-        self.appleNonce = Self.nonBlank(appleNonce)
+        // MR-2627 (#989 F3): both, or neither.
+        let token = Self.nonBlank(appleIdentityToken)
+        let nonce = Self.nonBlank(appleNonce)
+        let paired = token != nil && nonce != nil
+        self.appleIdentityToken = paired ? token : nil
+        self.appleNonce = paired ? nonce : nil
         self.stepUpMethod = Self.nonBlank(stepUpMethod)
     }
 
@@ -215,6 +223,8 @@ struct DeletionCodeSent: Decodable, Sendable, Equatable {
 /// token plus the RAW nonce that prove a fresh Apple sign-in to the backend
 /// (`apple_reauth`). Lives here, Foundation-only, so the test bundle compiles
 /// it with its redaction (AppleSignInService.swift is not in that bundle).
+/// MR-2627 (birdo-web #987): `nonce` is the one the server issued to this
+/// session, sent with ONE deletion request only (`DeletionAppleState`).
 struct DeletionAppleProof: Equatable, Sendable {
     let authorizationCode: String
     let identityToken: String?

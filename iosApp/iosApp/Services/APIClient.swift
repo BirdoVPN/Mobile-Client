@@ -410,12 +410,17 @@ final class APIClient: @unchecked Sendable {
     ///   code, sent once the server has answered `two_factor_required`.
     /// - Parameter appleAuthorizationCode: owner item 97 — a fresh Sign in with
     ///   Apple code, so the backend can revoke the app's Apple tokens.
+    /// - Parameter appleIdentityToken: MR-179 / MR-2627 — with `appleNonce`,
+    ///   the nonce the server issued (`deletionAppleNonce()`). Sent together or
+    ///   not at all (`DeleteAccountBody`), and sent ONCE (`DeletionSend`).
     /// - Returns: the App Store / Google Play subscriptions the server reports
     ///   as STILL BILLING after the erasure (audit 2026-09-29, A-8 / C-9):
     ///   deleting the account cannot cancel them, so the caller tells the user
     ///   where to. Empty when there are none or the backend predates the field.
-    /// - Throws: `DeletionRefusal` for the server's two-factor refusals; every
-    ///   other failure as before.
+    /// - Throws: `DeletionRefusal` for the server's proof and two-factor
+    ///   refusals; `DeletionStepUpFailure` for a 429 (with its wait), a 503
+    ///   `step_up_unavailable` and a stale token on a deletion that carried the
+    ///   Apple proof; every other failure as before.
     @discardableResult
     func deleteAccount(password: String?,
                        twoFactorCode: String? = nil,
@@ -436,37 +441,50 @@ final class APIClient: @unchecked Sendable {
         //   2. The handler itself throws 401 ("Password confirmation is
         //      required" / "Incorrect password") for a password account — a
         //      BUSINESS refusal.
-        // Finding #217: the old `refreshOn401: false` treated BOTH as terminal,
-        // so an expired token dead-ended — erasure was impossible for anyone
-        // whose access token had aged out (the common case). We now let the
-        // generic refresh-then-retry run (`refreshOn401: true`): case 1 refreshes
-        // and the retry reaches the real password check; case 2 refreshes once,
-        // the retry hits the SAME password 401, and performRequest surfaces it as
-        // .unauthorized — which mapDeleteError renders as "Incorrect password",
-        // the correct message. The only cost is one wasted rotation on a wrong
-        // password (the backend's rotation grace window keeps that safe), which
-        // is far better than a permanently un-deletable account.
-        let body = try encoder.encode(
-            DeleteAccountBody(password: password,
-                              twoFactorCode: twoFactorCode,
-                              appleAuthorizationCode: appleAuthorizationCode,
-                              accountNumber: accountNumber,
-                              emailCode: emailCode,
-                              appleIdentityToken: appleIdentityToken,
-                              appleNonce: appleNonce)
+        // Finding #217: treating BOTH as terminal dead-ended an expired token,
+        // so erasure was impossible for anyone whose access token had aged out
+        // (the common case). A deletion WITHOUT the Apple proof therefore
+        // renews the session on a 401 and is sent once more: case 1 reaches the
+        // real password check; case 2 gets the SAME password 401, surfaced as
+        // .unauthorized, which mapDeleteError renders as "Incorrect password".
+        // The only cost is one wasted rotation on a wrong password (the
+        // backend's rotation grace window keeps that safe).
+        //
+        // MR-2627 (birdo-web #987): a deletion WITH the Apple proof is never
+        // sent twice. The first DELETE that carries the server's nonce spends
+        // it, even a refused one, so a resend is always `apple_reauth_invalid`
+        // and costs one of the account's 5 attempts per 15 minutes. Its 401 is
+        // the answer: the caller fetches a new nonce (which renews the session)
+        // and asks Apple again. `DeletionSend` holds that rule, and reads the
+        // access token stored when each request is sent, never an older copy.
+        let deletion = DeleteAccountBody(password: password,
+                                         twoFactorCode: twoFactorCode,
+                                         appleAuthorizationCode: appleAuthorizationCode,
+                                         accountNumber: accountNumber,
+                                         emailCode: emailCode,
+                                         appleIdentityToken: appleIdentityToken,
+                                         appleNonce: appleNonce)
+        let body = try encoder.encode(deletion)
+        // SEC: as for every request, never a non-HTTPS one.
+        guard let url = URL(string: DeletionSend.path, relativeTo: baseURL),
+              url.scheme?.lowercased() == "https" else {
+            throw APIError.invalidURL
+        }
+        // Owner item 85 / MR-179: the refusals are told apart by their CODE
+        // (DeletionRefusal, DeletionStepUpFailure), which the generic error
+        // mapping would throw away with the body.
+        let answer = try await DeletionSend.send(
+            deletion,
+            encoded: body,
+            url: url,
+            over: self,
+            otherError: { failed, afterRenewal -> Error in
+                // As every other call: a 401 after the renewal is `.unauthorized`.
+                if afterRenewal && failed.status == 401 { return APIError.unauthorized }
+                return APIClient.error(status: failed.status, body: failed.body)
+            }
         )
-        let answer = try await performRequestAnswer(
-            method: "DELETE",
-            path: "/api/v1/gdpr/delete",
-            body: body,
-            authenticated: true,
-            refreshOn401: true,
-            // Owner item 85: the 403 `two_factor_required` / `two_factor_invalid`
-            // refusals are told apart by their CODE, which the generic error
-            // mapping would throw away with the body.
-            refusal: { status, data in DeletionRefusal.classify(status: status, body: data) }
-        )
-        let response = answer.data
+        let response = answer.body
         // MR-179: a 202 hold is never a deletion, whatever asked for it: no
         // identity reset, no sign-out. The caller shows the hold.
         switch DeletionHold.classifySuccess(status: answer.status, body: response) {
@@ -574,6 +592,30 @@ final class APIClient: @unchecked Sendable {
     func sendDeletionCode() async throws -> DeletionCodeSent {
         let data = try await post(path: "/api/v1/gdpr/delete/code", body: nil, authenticated: true)
         return (try? decoder.decode(DeletionCodeSent.self, from: data)) ?? DeletionCodeSent(sentTo: nil)
+    }
+
+    /// MR-2627 (birdo-web #987): the single-use nonce for the Sign in with
+    /// Apple step of a deletion, issued to THIS session for 300 s:
+    /// `POST /api/v1/gdpr/delete/apple-nonce`, authenticated, no body, as
+    /// `sendDeletionCode`. A 401 renews the session and asks once more, as for
+    /// any call (issuing again only replaces the session's pending nonce).
+    /// Every other failure throws a `DeletionAppleNonceFailure` (or the
+    /// transport's error): there is never a nonce made on the device instead.
+    func deletionAppleNonce() async throws -> DeletionAppleNonce {
+        let answer = try await performRequestAnswer(
+            method: "POST",
+            path: DeletionAppleNonce.path,
+            body: nil,
+            authenticated: true,
+            refusalWithRetryAfter: { status, data, retryAfter -> Error? in
+                // 429 carries its wait in Retry-After (RateLimitGuard).
+                return DeletionAppleNonceFailure.classify(status: status, retryAfterHeader: retryAfter, body: data)
+            }
+        )
+        guard let issued = DeletionAppleNonce.decode(answer.data) else {
+            throw DeletionAppleNonceFailure.unreadable
+        }
+        return issued
     }
 
     // MARK: - Servers
@@ -1266,7 +1308,10 @@ final class APIClient: @unchecked Sendable {
         /// BEFORE the generic mapping discards the body. A non-nil result is
         /// thrown as-is. Only account deletion passes one (owner item 85: its
         /// `two_factor_required` / `two_factor_invalid` codes).
-        refusal: ((Int, Data) -> Error?)? = nil
+        refusal: ((Int, Data) -> Error?)? = nil,
+        /// As `refusal` (checked after it), with the answer's `Retry-After`
+        /// header too: MR-2627's deletion nonce shows a 429's wait.
+        refusalWithRetryAfter: ((Int, Data, String?) -> Error?)? = nil
     ) async throws -> (data: Data, status: Int) {
         guard let url = URL(string: path, relativeTo: baseURL) else {
             throw APIError.invalidURL
@@ -1345,6 +1390,10 @@ final class APIClient: @unchecked Sendable {
             }
             guard (200...299).contains(retryHttp.statusCode) else {
                 if let refused = refusal?(retryHttp.statusCode, retryData) { throw refused }
+                if let refused = refusalWithRetryAfter?(retryHttp.statusCode, retryData,
+                                                        retryHttp.value(forHTTPHeaderField: "Retry-After")) {
+                    throw refused
+                }
                 // Same rule on the retry: a coded 401 is the endpoint refusing,
                 // not the session dying. Collapsing it to `.unauthorized` here
                 // would throw the code away after the refresh succeeded, which
@@ -1361,6 +1410,10 @@ final class APIClient: @unchecked Sendable {
 
         guard (200...299).contains(http.statusCode) else {
             if let refused = refusal?(http.statusCode, data) { throw refused }
+            if let refused = refusalWithRetryAfter?(http.statusCode, data,
+                                                    http.value(forHTTPHeaderField: "Retry-After")) {
+                throw refused
+            }
             throw Self.error(status: http.statusCode, body: data, structured: structuredErrors)
         }
         return (data, http.statusCode)
@@ -1432,6 +1485,34 @@ final class APIClient: @unchecked Sendable {
             return .serverMessage(message, status: status)
         }
         return .httpError(status)
+    }
+}
+
+// MARK: - Account deletion's wire (MR-2627)
+
+/// The transport `DeletionSend` sends the deletion over: the same pinned
+/// session, keychain and refresh coordinator as every other call.
+extension APIClient: DeletionTransport {
+    /// Read when each request is built, never kept: the DELETE carries the
+    /// access token stored THEN, never a copy from when the nonce was fetched.
+    func accessTokenStoredNow() -> String? {
+        keychain.accessToken
+    }
+
+    func sendDeletionRequest(_ request: URLRequest) async throws -> DeletionHTTPAnswer {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw APIError.invalidResponse
+        }
+        return DeletionHTTPAnswer(status: http.statusCode, body: data,
+                                  retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
+    }
+
+    /// The refresh every other call runs on a 401, coalesced the same way.
+    func renewSessionForDeletion() async throws {
+        try await refreshActor.refresh { [weak self] in
+            try await self?.refreshTokens()
+        }
     }
 }
 

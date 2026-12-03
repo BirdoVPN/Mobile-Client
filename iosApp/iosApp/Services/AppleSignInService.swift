@@ -36,6 +36,11 @@ import UIKit
 /// destroy the replay protection, because the comparison then either always
 /// fails or is checking a value an attacker already holds. That is why the two
 /// directions are named explicitly below rather than left to a variable name.
+///
+/// An account DELETION is different (MR-2627, birdo-web #987): the raw nonce
+/// is never made here. The server issues it to the session, single use, and
+/// `credentialForAccountDeletion(hashedNonce:)` only puts its hash on Apple's
+/// request (`DeletionAppleFlow`, DeletionAppleNonce.swift).
 @MainActor
 final class AppleSignInService: NSObject {
     static let shared = AppleSignInService()
@@ -145,15 +150,21 @@ final class AppleSignInService: NSObject {
         return code
     }
 
-    /// Like `authorizationCodeForAccountDeletion`, with a nonce (HASHED to
-    /// Apple, RAW to the backend, as at sign-in) and the identity token too.
-    /// Nothing is sent to Birdo from here.
+    /// Like `authorizationCodeForAccountDeletion`, with the identity token too,
+    /// minted for `hashedNonce`.
+    ///
+    /// MR-2627 (birdo-web #987): `hashedNonce` is the SHA-256 (lowercase hex)
+    /// of the single-use nonce the SERVER issued to this session
+    /// (`DeletionAppleNonce.appleRequestNonce`, through `DeletionAppleFlow`,
+    /// which fetches it first). Never a nonce made here: the server refuses any
+    /// nonce it did not issue. The raw nonce goes to the backend as
+    /// `appleNonce`. Nothing is sent to Birdo from here.
     ///
     /// - Returns: nil when the user cancelled Apple's sheet.
-    func proofForAccountDeletion() async throws -> DeletionAppleProof? {
-        let rawNonce = Self.randomNonce()
+    func credentialForAccountDeletion(hashedNonce: String) async throws -> DeletionAppleCredential? {
         let request = ASAuthorizationAppleIDProvider().createRequest()
-        request.nonce = Self.sha256(rawNonce)
+        // HASHED to Apple: the server's nonce, hashed by the caller.
+        request.nonce = hashedNonce
 
         let controller = ASAuthorizationController(authorizationRequests: [request])
         controller.delegate = self
@@ -174,7 +185,7 @@ final class AppleSignInService: NSObject {
             throw AppleSignInError.noAuthorizationCode
         }
         let token = credential.identityToken.flatMap { String(data: $0, encoding: .utf8) }
-        return DeletionAppleProof(authorizationCode: code, identityToken: token, nonce: rawNonce)
+        return DeletionAppleCredential(authorizationCode: code, identityToken: token)
     }
 
     // MARK: - Nonce

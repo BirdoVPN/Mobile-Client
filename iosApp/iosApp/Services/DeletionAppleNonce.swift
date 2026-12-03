@@ -31,12 +31,6 @@ import Foundation
 //     refuses a token that carries a nonce claim when no nonce is sent),
 //     which `DeleteAccountBody` enforces.
 //
-// TEST-FIRST COMMIT: this file holds Mobile main's (#609) behaviour behind
-// the seam, NOT wired into the app, so DeletionAppleNonceTests compiles and
-// fails against it: a nonce made on the device and no nonce request, a proof
-// kept for a resend, the renew-and-resend on a 401, a token sent without its
-// nonce, and no 429 / 503 classification. The next commit is the fix.
-//
 // Foundation + CryptoKit only, so DeletionAppleNonceTests runs the real flow
 // and the real wire over stubs: APIClient, AuthViewModel and
 // AppleSignInService cannot be compiled into the test bundle.
@@ -69,9 +63,11 @@ struct DeletionAppleNonce: Equatable, Sendable {
     /// The reply's nonce, or nil when it carries none this app may use. Nil
     /// means no Apple step this time, never a nonce made here instead.
     static func decode(_ data: Data) -> DeletionAppleNonce? {
-        // Mobile main (#609): there is no nonce request to read.
-        _ = data
-        return nil
+        guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        if let success = json["success"] as? Bool, !success { return nil }
+        guard let nonce = json["nonce"] as? String, isUsable(nonce) else { return nil }
+        let life = (json["expiresInSeconds"] as? Int).flatMap { $0 > 0 ? $0 : nil } ?? defaultLifeSeconds
+        return DeletionAppleNonce(nonce: nonce, expiresInSeconds: life)
     }
 
     /// Visible ASCII, no whitespace, 1...256 characters: what the server
@@ -114,9 +110,7 @@ enum DeletionAppleFlow {
     /// - Throws: the nonce request's error. Apple's sheet is then not shown,
     ///   and there is no nonce made here instead.
     static func run(fetchNonce: FetchNonce, presentApple: PresentApple) async throws -> Outcome {
-        // Mobile main (#609): a nonce made on the device; the server is not asked.
-        let issued = DeletionAppleNonce(nonce: localRandomNonce(),
-                                        expiresInSeconds: DeletionAppleNonce.defaultLifeSeconds)
+        let issued = try await fetchNonce()
         let credential: DeletionAppleCredential?
         do {
             credential = try await presentApple(issued.appleRequestNonce)
@@ -127,11 +121,6 @@ enum DeletionAppleFlow {
         return .proof(DeletionAppleProof(authorizationCode: credential.authorizationCode,
                                          identityToken: credential.identityToken,
                                          nonce: issued.nonce))
-    }
-
-    /// Mobile main (#609): `AppleSignInService.randomNonce()`.
-    private static func localRandomNonce() -> String {
-        (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
     }
 }
 
@@ -169,9 +158,8 @@ struct DeletionAppleState: Equatable, Sendable {
     /// The proof for the DELETE about to be sent, once. The step is then
     /// `.notRun`: whatever the answer, the nonce is spent.
     mutating func takeForSending() -> DeletionAppleProof? {
-        // Mobile main (#609): the proof is kept for a resend after a password
-        // or two-factor refusal.
         guard case .ready(let proof) = step else { return nil }
+        step = .notRun
         return proof
     }
 
@@ -202,16 +190,21 @@ struct DeletionWait: Equatable, Sendable {
     }
 
     init(retryAfterHeader: String?, body: Data) {
-        // Mobile main (#609): no wait is read.
-        _ = (retryAfterHeader, body)
-        self.seconds = nil
-        self.message = nil
+        let named = RefreshAnswer.seconds(retryAfterHeader) ?? RefreshAnswer.detailsRetryAfter(body)
+        // Capped at a day before the conversion, which would trap on a huge value.
+        self.seconds = named.flatMap { $0.isFinite && $0 > 0 ? Int(min($0, Self.longestWait).rounded(.up)) : nil }
+        self.message = DeletionWire.message(in: body)
     }
 
     /// The named wait first, then the server's sentence, then "later".
     var userMessage: String {
-        // Mobile main (#609): the generic copy.
-        "Too many attempts. Please wait a moment."
+        if let seconds {
+            return "Too many attempts. Nothing was deleted. Try again in \(Self.spoken(seconds))."
+        }
+        if let message {
+            return message + " Nothing was deleted."
+        }
+        return "Too many attempts. Nothing was deleted. Please try again later."
     }
 
     static func spoken(_ seconds: Int) -> String {
@@ -239,14 +232,24 @@ enum DeletionAppleNonceFailure: Error, Equatable, Sendable {
     /// Every non-2xx answer is one of these. APIClient renews the session on
     /// the first 401 and asks once more; only that second answer gets here.
     static func classify(status: Int, retryAfterHeader: String?, body: Data) -> DeletionAppleNonceFailure? {
-        // Mobile main (#609): there is no nonce request.
-        _ = (status, retryAfterHeader, body)
-        return nil
+        switch status {
+        case 200...299: return nil
+        case 401, 403: return .signInAgain
+        case 429: return .rateLimited(DeletionWait(retryAfterHeader: retryAfterHeader, body: body))
+        default: return .unavailable
+        }
     }
 
     var userMessage: String {
-        // Mobile main (#609): the generic copy.
-        "Account deletion failed. Please try again."
+        switch self {
+        case .signInAgain:
+            return "Nothing was deleted: this session cannot confirm the deletion. Sign out, sign in again, "
+                + "then delete your account."
+        case .rateLimited(let wait):
+            return wait.userMessage
+        case .unavailable, .unreadable:
+            return "Nothing was deleted: Sign in with Apple could not be started just now. Please try again in a minute."
+        }
     }
 }
 
@@ -265,14 +268,25 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     case sessionExpired
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
-        // Mobile main (#609): a 429 and a 503 fall to the generic mapping.
-        _ = answer
-        return nil
+        switch answer.status {
+        case 429:
+            return .rateLimited(DeletionWait(retryAfterHeader: answer.retryAfter, body: answer.body))
+        case 503 where DeletionWire.codes(in: answer.body).contains("step_up_unavailable"):
+            return .notChecked
+        default:
+            return nil
+        }
     }
 
     var userMessage: String {
-        // Mobile main (#609): the generic copy.
-        "Account deletion failed. Please try again."
+        switch self {
+        case .rateLimited(let wait):
+            return wait.userMessage
+        case .notChecked:
+            return "Nothing was deleted: the server could not check your sign-in just now. Please try again in a minute."
+        case .sessionExpired:
+            return "Nothing was deleted: your session had to be renewed. Tap Delete My Account to sign in with Apple again."
+        }
     }
 }
 
@@ -343,15 +357,13 @@ enum DeletionSend {
     /// body again (finding #217)? Never for a body with the Apple proof: the
     /// first DELETE that carries a nonce spends it.
     static func mayResendAfterRenewal(_ body: DeleteAccountBody) -> Bool {
-        // Mobile main (#609): `refreshOn401: true` for every deletion.
-        _ = body
-        return true
+        body.appleIdentityToken == nil && body.appleNonce == nil
     }
 
     /// The deletion's own refusals, by status and code.
     static func refusal(_ answer: DeletionHTTPAnswer) -> Error? {
-        // Mobile main (#609): the proof and 2FA refusals only.
-        return DeletionRefusal.classify(status: answer.status, body: answer.body)
+        if let refusal = DeletionRefusal.classify(status: answer.status, body: answer.body) { return refusal }
+        return DeletionStepUpFailure.classify(answer)
     }
 
     /// Send the deletion once. A 401 renews the session and sends once more

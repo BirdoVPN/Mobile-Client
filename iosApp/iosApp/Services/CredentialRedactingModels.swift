@@ -180,6 +180,50 @@ extension DeletionAppleProof: CredentialRedacting {
     }
 }
 
+extension DeletionAppleNonce: CredentialRedacting {
+    /// MR-2627 (birdo-web #987): the single-use nonce the server issued for a
+    /// deletion. Never printed; its lifetime is not a secret.
+    var redactedFields: [(label: String, value: String)] {
+        [
+            ("nonce", Redaction.marker),
+            ("expiresInSeconds", Redaction.plain(expiresInSeconds)),
+        ]
+    }
+}
+
+extension DeletionAppleCredential: CredentialRedacting {
+    /// MR-2627: what Apple's sheet answered for a deletion. Never printed.
+    var redactedFields: [(label: String, value: String)] {
+        [
+            ("authorizationCode", Redaction.marker),
+            ("identityToken", Redaction.optional(identityToken)),
+        ]
+    }
+}
+
+extension DeletionAppleFlow.Outcome: CredentialRedacting {
+    /// MR-2627: the Apple step's outcome; a proof prints redacted.
+    var redactedFields: [(label: String, value: String)] {
+        switch self {
+        case .proof(let proof): return [("proof", proof.description)]
+        case .cancelled: return [("cancelled", "true")]
+        case .appleFailed: return [("appleFailed", "true")]
+        }
+    }
+}
+
+extension DeletionAppleState: CredentialRedacting {
+    /// MR-2627: the deletion dialog's Apple step; a proof waiting to be sent
+    /// prints as a marker.
+    var redactedFields: [(label: String, value: String)] {
+        switch step {
+        case .notRun: return [("step", "notRun")]
+        case .ready: return [("step", "ready(\(Redaction.marker))")]
+        case .declined: return [("step", "declined")]
+        }
+    }
+}
+
 // MARK: - App Store purchases
 
 extension ApplePurchaseTokenResponse: CredentialRedacting {

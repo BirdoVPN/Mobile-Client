@@ -204,15 +204,12 @@ final class AuthViewModel: ObservableObject {
     /// Sign in with Apple re-authentication was cancelled or failed, and the
     /// next tap deletes without it.
     @Published private(set) var deleteNotice: String?
-    /// The fresh Apple `authorizationCode` for this deletion attempt, kept
-    /// for a resend after a password or two-factor refusal.
-    private var deletionAppleCode: String?
-    /// MR-179: the identity token and raw nonce of the same Apple re-sign-in.
-    private var deletionAppleIdentityToken: String?
-    private var deletionAppleNonce: String?
-    /// The Apple step has run for this attempt (a code, a cancel or a
-    /// failure) — it is offered once, never in a loop.
-    private var deletionAppleStepDone = false
+    /// Owner item 97 / MR-179 / MR-2627: the Apple step of the deletion. Not
+    /// run; a fresh proof (Apple's code, identity token and the SERVER's nonce)
+    /// for the NEXT request only, since that request spends the nonce whatever
+    /// the answer; or declined (cancelled or failed: offered once, never in a
+    /// loop). `DeletionAppleState`.
+    private var deletionApple = DeletionAppleState()
 
     /// Owner item 97: deletion re-authenticates with Sign in with Apple first
     /// when the app knows the account is Apple-linked (`AccountDeletion`).
@@ -1366,10 +1363,7 @@ final class AuthViewModel: ObservableObject {
         deleteEmailCode = ""
         deleteEmailCodeSentTo = nil
         deleteNotice = nil
-        deletionAppleCode = nil
-        deletionAppleIdentityToken = nil
-        deletionAppleNonce = nil
-        deletionAppleStepDone = false
+        deletionApple.reset()
         // MR-179: a hold belongs to the account that filed it.
         pendingDeletionTask?.cancel()
         pendingDeletion = nil
@@ -1456,14 +1450,18 @@ final class AuthViewModel: ObservableObject {
                 isDeleting = false
                 return
             }
+            // MR-2627 (birdo-web #987): the proof goes out ONCE. This request
+            // spends its nonce whatever the answer, so the next attempt fetches
+            // a new nonce and asks Apple again.
+            let apple = deletionApple.takeForSending()
             do {
                 let stillBilling = try await api.deleteAccount(password: password,
                                                                twoFactorCode: twoFactorCode,
-                                                               appleAuthorizationCode: deletionAppleCode,
+                                                               appleAuthorizationCode: apple?.authorizationCode,
                                                                accountNumber: accountNumber,
                                                                emailCode: emailCode,
-                                                               appleIdentityToken: deletionAppleIdentityToken,
-                                                               appleNonce: deletionAppleNonce)
+                                                               appleIdentityToken: apple?.identityToken,
+                                                               appleNonce: apple?.nonce)
                 finishConfirmedDeletion(stillBilling: stillBilling, tearDownTunnel: tearDownTunnel)
             } catch {
                 // Review of #616: one pinned routing (AccountDeletion.route),
@@ -1503,11 +1501,9 @@ final class AuthViewModel: ObservableObject {
                         deleteRequiresEmailCode = true
                         deleteError = "That code is not valid or has expired. Request a new code."
                     case .appleReauthRequired, .appleReauthInvalid:
-                        // Run Sign in with Apple again on the next tap.
-                        deletionAppleStepDone = false
-                        deletionAppleCode = nil
-                        deletionAppleIdentityToken = nil
-                        deletionAppleNonce = nil
+                        // Run Sign in with Apple again on the next tap, with a
+                        // NEW nonce (MR-2627), even after a cancelled sheet.
+                        deletionApple.reset()
                         deleteError = "Sign in with Apple again to delete your account. Tap Delete My Account to continue."
                     }
                 case .held(let pending):
@@ -1549,44 +1545,71 @@ final class AuthViewModel: ObservableObject {
         deleteError = nil
         deleteHoldError = nil
         deleteNotice = nil
-        deletionAppleCode = nil
-        deletionAppleIdentityToken = nil
-        deletionAppleNonce = nil
-        deletionAppleStepDone = false
+        deletionApple.reset()
     }
 
     /// Owner item 97: re-authenticate with Sign in with Apple and keep the
-    /// fresh `authorizationCode` for the deletion request.
+    /// fresh proof (`authorizationCode`, identity token, nonce) for the next
+    /// deletion request.
     ///
-    /// - Returns: true to go on and send the request now. False when the user
-    ///   cancelled Apple's sheet or Apple failed: the dialog then shows a short
-    ///   note, and the NEXT tap deletes without the code. Proceeding straight
+    /// MR-2627 (birdo-web #987): the nonce is the SERVER's. `DeletionAppleFlow`
+    /// asks `POST /api/v1/gdpr/delete/apple-nonce` for it FIRST, then shows
+    /// Apple's sheet with its SHA-256. If that request fails there is no sheet
+    /// and nothing is sent: the error shows, and the next tap asks again. A
+    /// nonce made on the device is never used: the server refuses it.
+    ///
+    /// - Returns: true to go on and send the request now. False when the
+    ///   nonce request failed, the user cancelled Apple's sheet or Apple
+    ///   failed: the dialog then says so, and after a cancel or an Apple
+    ///   failure the NEXT tap deletes without the proof. Proceeding straight
     ///   after a cancel would turn "cancel" into "delete".
     private func runAppleReauthStepIfNeeded() async -> Bool {
         // MR-179: also when the preflight says `apple_reauth`, so a refusal
         // cannot loop on an account the device-side heuristic does not know.
         let needsApple = offersAppleReauthForDeletion || deletionPreflight?.stepUp?.needsAppleReauth == true
-        guard needsApple, !deletionAppleStepDone else { return true }
-        deletionAppleStepDone = true
+        guard deletionApple.needsStep(appleWanted: needsApple) else { return true }
+        let api = self.api
+        let apple = AppleSignInService.shared
+        let outcome: DeletionAppleFlow.Outcome
         do {
-            if let proof = try await AppleSignInService.shared.proofForAccountDeletion() {
-                deletionAppleCode = proof.authorizationCode
-                // MR-179: the same sign-in also proves a fresh Apple identity
-                // for an account the backend asks `apple_reauth` of.
-                deletionAppleIdentityToken = proof.identityToken
-                deletionAppleNonce = proof.nonce
-                deleteNotice = nil
-                return true
-            }
+            outcome = try await DeletionAppleFlow.run(
+                fetchNonce: { try await api.deletionAppleNonce() },
+                presentApple: { hashedNonce in
+                    try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
+                }
+            )
+        } catch {
+            // No server nonce: no sheet, nothing sent, never a local nonce.
+            deletionApple.reset()
+            deleteNotice = nil
+            deleteError = Self.mapAppleNonceError(error)
+            return false
+        }
+        deletionApple.record(outcome)
+        switch outcome {
+        case .proof:
+            deleteNotice = nil
+            return true
+        case .cancelled:
             deleteNotice = "Sign in with Apple was cancelled. You can still delete your account: tap "
                 + "Delete My Account again. Then remove BirdoVPN under Sign in with Apple in your "
                 + "Apple ID settings."
-        } catch {
+        case .appleFailed:
             deleteNotice = "Sign in with Apple is unavailable right now. You can still delete your "
                 + "account: tap Delete My Account again. Then remove BirdoVPN under Sign in with "
                 + "Apple in your Apple ID settings."
         }
         return false
+    }
+
+    /// MR-2627: why the deletion's Apple step could not start. Nothing was
+    /// deleted, and no nonce was made on the device instead.
+    private static func mapAppleNonceError(_ error: Error) -> String {
+        if let failure = error as? DeletionAppleNonceFailure { return failure.userMessage }
+        // The session renewal itself was refused (the refresh token is dead).
+        if case APIError.unauthorized = error { return DeletionAppleNonceFailure.signInAgain.userMessage }
+        if error is URLError { return "Unable to reach server. Check your connection. Nothing was deleted." }
+        return DeletionAppleNonceFailure.unavailable.userMessage
     }
 
     /// The server confirmed the erasure: NOW the tunnel goes down, then the
@@ -1968,6 +1991,10 @@ final class AuthViewModel: ObservableObject {
 
     /// Deletion-dialog error mapping (spec §7).
     private static func mapDeleteError(_ error: Error) -> String {
+        // MR-2627: a 429 with its wait, a 503 `step_up_unavailable`, a stale
+        // token on a deletion that carried the Apple proof. Nothing was deleted.
+        if let failure = error as? DeletionStepUpFailure { return failure.userMessage }
+        if let failure = error as? DeletionAppleNonceFailure { return failure.userMessage }
         if let api = error as? APIError {
             switch api {
             case .serverMessage(let msg, let status):
