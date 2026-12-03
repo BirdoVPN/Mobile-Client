@@ -216,10 +216,12 @@ extension DeletionAppleState: CredentialRedacting {
     /// MR-2627: the deletion dialog's Apple step; a proof waiting to be sent
     /// prints as a marker.
     var redactedFields: [(label: String, value: String)] {
+        let required: (label: String, value: String) =
+            ("identityTokenRequired", Redaction.plain(identityTokenRequired))
         switch step {
-        case .notRun: return [("step", "notRun")]
-        case .ready: return [("step", "ready(\(Redaction.marker))")]
-        case .declined: return [("step", "declined")]
+        case .notRun: return [("step", "notRun"), required]
+        case .ready: return [("step", "ready(\(Redaction.marker))"), required]
+        case .declined: return [("step", "declined"), required]
         }
     }
 }

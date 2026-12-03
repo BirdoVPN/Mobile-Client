@@ -278,6 +278,9 @@ final class AuthViewModel: ObservableObject {
             if result?.stepUp?.enforced == true { self.deleteStepUpEnforced = true }
             if result?.stepUp?.needsAccountNumber == true { self.deleteRequiresAccountNumber = true }
             if result?.stepUp?.needsEmailCode == true { self.deleteRequiresEmailCode = true }
+            // Review of #688, L1: ask for the 2FA code up front, so the first
+            // tap carries it and Apple's sheet comes last, once.
+            if result?.stepUp?.needsTwoFactor == true { self.deleteRequiresTwoFactor = true }
         }
     }
 
@@ -451,7 +454,8 @@ final class AuthViewModel: ObservableObject {
     private static func mapHoldError(_ error: Error) -> String {
         if let status = httpStatus(of: error), status >= 500 { return holdFailedMessage }
         let mapped = mapDeleteError(error)
-        return mapped == "Account deletion failed. Please try again." ? holdFailedMessage : mapped
+        let generic = mapped == DeletionCopy.failed(status: nil) || mapped == DeletionCopy.nothingSent
+        return generic ? holdFailedMessage : mapped
     }
 
     /// App-shell reset hook, fired at the END of every local sign-out
@@ -1363,7 +1367,7 @@ final class AuthViewModel: ObservableObject {
         deleteEmailCode = ""
         deleteEmailCodeSentTo = nil
         deleteNotice = nil
-        deletionApple.reset()
+        deletionApple.clear()
         // MR-179: a hold belongs to the account that filed it.
         pendingDeletionTask?.cancel()
         pendingDeletion = nil
@@ -1450,9 +1454,9 @@ final class AuthViewModel: ObservableObject {
                 isDeleting = false
                 return
             }
-            // MR-2627 (birdo-web #987): the proof goes out ONCE. This request
-            // spends its nonce whatever the answer, so the next attempt fetches
-            // a new nonce and asks Apple again.
+            // MR-2627 (birdo-web #987): the proof goes out ONCE. The app cannot
+            // tell whether this request gets its nonce spent, so the next
+            // attempt fetches a new nonce and asks Apple again.
             let apple = deletionApple.takeForSending()
             do {
                 let stillBilling = try await api.deleteAccount(password: password,
@@ -1502,7 +1506,10 @@ final class AuthViewModel: ObservableObject {
                         deleteError = "That code is not valid or has expired. Request a new code."
                     case .appleReauthRequired, .appleReauthInvalid:
                         // Run Sign in with Apple again on the next tap, with a
-                        // NEW nonce (MR-2627), even after a cancelled sheet.
+                        // NEW nonce (MR-2627), even after a cancelled sheet. The
+                        // server asked for the identity token: the nonce path
+                        // from now on (M2), whatever the preflight said.
+                        deletionApple.requireIdentityToken()
                         deletionApple.reset()
                         deleteError = "Sign in with Apple again to delete your account. Tap Delete My Account to continue."
                     }
@@ -1545,18 +1552,25 @@ final class AuthViewModel: ObservableObject {
         deleteError = nil
         deleteHoldError = nil
         deleteNotice = nil
-        deletionApple.reset()
+        deletionApple.clear()
     }
 
     /// Owner item 97: re-authenticate with Sign in with Apple and keep the
     /// fresh proof (`authorizationCode`, identity token, nonce) for the next
     /// deletion request.
     ///
-    /// MR-2627 (birdo-web #987): the nonce is the SERVER's. `DeletionAppleFlow`
-    /// asks `POST /api/v1/gdpr/delete/apple-nonce` for it FIRST, then shows
-    /// Apple's sheet with its SHA-256. If that request fails there is no sheet
-    /// and nothing is sent: the error shows, and the next tap asks again. A
-    /// nonce made on the device is never used: the server refuses it.
+    /// MR-2627 (birdo-web #987): for an account whose factor is `apple_reauth`
+    /// (the preflight says so, or the server asked), the nonce is the
+    /// SERVER's. `DeletionAppleFlow` asks `POST /api/v1/gdpr/delete/apple-nonce`
+    /// for it FIRST, then shows Apple's sheet with its SHA-256. If that request
+    /// fails there is no sheet and nothing is sent: the error shows, and the
+    /// next tap asks again. A nonce made on the device is never used: the
+    /// server refuses it.
+    ///
+    /// Review of #688, M2: every other Apple account takes the code path:
+    /// Apple's sheet with NO nonce, and only the `authorizationCode` is sent, as
+    /// iOS 1.4.40 does. No nonce request can block those accounts, and no
+    /// code-path request carries a nonce.
     ///
     /// - Returns: true to go on and send the request now. False when the
     ///   nonce request failed, the user cancelled Apple's sheet or Apple
@@ -1570,14 +1584,23 @@ final class AuthViewModel: ObservableObject {
         guard deletionApple.needsStep(appleWanted: needsApple) else { return true }
         let api = self.api
         let apple = AppleSignInService.shared
+        let preflightNeedsAppleReauth = deletionPreflight?.stepUp?.needsAppleReauth == true
         let outcome: DeletionAppleFlow.Outcome
         do {
-            outcome = try await DeletionAppleFlow.run(
-                fetchNonce: { try await api.deletionAppleNonce() },
-                presentApple: { hashedNonce in
-                    try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
-                }
-            )
+            if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {
+                // The identity-token path: the server's nonce, then the sheet.
+                outcome = try await DeletionAppleFlow.run(
+                    fetchNonce: { try await api.deletionAppleNonce() },
+                    presentApple: { hashedNonce in
+                        try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
+                    }
+                )
+            } else {
+                // The code path: the sheet with no nonce, the code alone.
+                outcome = await DeletionAppleFlow.runWithoutNonce(
+                    presentApple: { try await apple.authorizationCodeForAccountDeletion() }
+                )
+            }
         } catch {
             // No server nonce: no sheet, nothing sent, never a local nonce.
             deletionApple.reset()
@@ -1989,10 +2012,13 @@ final class AuthViewModel: ObservableObject {
         return "Login failed: \(msg)"
     }
 
-    /// Deletion-dialog error mapping (spec §7).
+    /// Deletion-dialog error mapping (spec §7). Review of #688, N1: every
+    /// sentence says "Nothing was deleted" where that is certain
+    /// (`DeletionCopy`): a 4xx or 503 answer, or a request that never left.
     private static func mapDeleteError(_ error: Error) -> String {
-        // MR-2627: a 429 with its wait, a 503 `step_up_unavailable`, a stale
-        // token on a deletion that carried the Apple proof. Nothing was deleted.
+        // MR-2627: a 429 with its wait, a 503 `step_up_unavailable`, the
+        // handler's own 401 (M1), a stale token on a deletion that carried the
+        // nonce. Nothing was deleted.
         if let failure = error as? DeletionStepUpFailure { return failure.userMessage }
         if let failure = error as? DeletionAppleNonceFailure { return failure.userMessage }
         if let api = error as? APIError {
@@ -2001,34 +2027,40 @@ final class AuthViewModel: ObservableObject {
                 // 429 by STATUS first: the two-factor limiter (owner item 85)
                 // answers with copy of its own, which must not fall through to
                 // the generic failure.
-                if status == 429 { return "Too many attempts. Please wait a moment." }
-                if msg.lowercased().contains("password") { return "Incorrect password" }
+                if status == 429 { return DeletionCopy.tooManyAttempts }
+                if msg.lowercased().contains("password") { return DeletionCopy.incorrectPassword }
                 if msg.contains("429") || msg.lowercased().contains("too many") {
-                    return "Too many attempts. Please wait a moment."
+                    return DeletionCopy.tooManyAttempts
                 }
-                return "Account deletion failed. Please try again."
+                return DeletionCopy.failed(status: status)
             case .serverRefusal(let msg, let status, _, _):
-                if status == 401 { return "Incorrect password" }
-                if status == 429 { return "Too many attempts. Please wait a moment." }
-                if (msg ?? "").lowercased().contains("password") { return "Incorrect password" }
-                return "Account deletion failed. Please try again."
+                if status == 401 { return DeletionCopy.incorrectPassword }
+                if status == 429 { return DeletionCopy.tooManyAttempts }
+                if (msg ?? "").lowercased().contains("password") { return DeletionCopy.incorrectPassword }
+                return DeletionCopy.failed(status: status)
             case .unauthorized:
-                return "Incorrect password"
+                return DeletionCopy.incorrectPassword
             case .httpError(let code):
-                if code == 401 { return "Incorrect password" }
-                if code == 429 { return "Too many attempts. Please wait a moment." }
-                return "Account deletion failed. Please try again."
-            case .invalidURL, .invalidResponse, .quantumKeyUnavailable, .unknownRequestField:
+                if code == 401 { return DeletionCopy.incorrectPassword }
+                if code == 429 { return DeletionCopy.tooManyAttempts }
+                return DeletionCopy.failed(status: code)
+            case .invalidURL, .quantumKeyUnavailable, .unknownRequestField:
+                // Nothing was sent, or the server refused the request (400).
                 // quantumKeyUnavailable cannot arise from account deletion — it is
                 // raised only on the VPN connect path — but the switch is
                 // exhaustive, so it is handled explicitly rather than via a
                 // `default` that would silently swallow future cases here too.
-                return "Account deletion failed. Please try again."
+                return DeletionCopy.nothingSent
+            case .invalidResponse:
+                // An answer that is not HTTP: the outcome is not known.
+                return DeletionCopy.failed(status: nil)
             }
         }
         if error is URLError {
-            return "Unable to reach server. Check your connection."
+            // Only the errors that prove the request never left get here
+            // (AccountDeletion.route sends the lost answers elsewhere).
+            return DeletionCopy.unreachable
         }
-        return "Account deletion failed. Please try again."
+        return DeletionCopy.failed(status: nil)
     }
 }

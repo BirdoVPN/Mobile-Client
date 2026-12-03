@@ -16,26 +16,36 @@ import Foundation
 //      `appleIdentityToken`, within 300 s, with the access token stored at
 //      that moment (never a copy from when the nonce was fetched).
 //
-// The first DELETE that carries a nonce spends it, even a refused one. So:
+// Only for the IDENTITY-TOKEN path (review of #688, M2): an account whose
+// step-up factor is `apple_reauth` (the preflight says so, or the server
+// answered `apple_reauth_required` / `apple_reauth_invalid`). Every other
+// Apple account takes the CODE path: Apple's sheet with no nonce, and only
+// the `authorizationCode` is sent, as iOS 1.4.40 does. So a nonce request
+// that fails blocks only the accounts that cannot delete without one, and no
+// code-path request carries a nonce.
 //
-//   * a deletion that carried the Apple proof is never sent again, not even by
-//     the renew-and-resend every other call gets on a 401 (`DeletionSend`);
-//     the next attempt fetches a NEW nonce and asks Apple again
+// The server takes the nonce (GETDEL) only when it checks the `apple_reauth`
+// factor, and a refused check spends it. A refusal before that check (the JWT
+// guard's 401, a 429, a 503) leaves it unspent, and on the code path it is
+// never read. The app cannot tell these apart, so:
+//
+//   * a deletion that carried the nonce is never sent again, not even by the
+//     renew-and-resend every other call gets on a 401 (`DeletionSend`); the
+//     next attempt fetches a NEW nonce and asks Apple again
 //     (`DeletionAppleState`);
 //   * there is no local nonce to fall back to: a client-made one is always
 //     refused. A nonce request that fails is an error on screen
 //     (`DeletionAppleNonceFailure`), and Apple's sheet is not shown;
 //   * a 429 shows its wait and is not retried; a 503 `step_up_unavailable`
-//     says nothing was deleted (`DeletionStepUpFailure`);
-//   * the identity token never travels without its nonce (#989 F3: the server
-//     refuses a token that carries a nonce claim when no nonce is sent),
-//     which `DeleteAccountBody` enforces.
-//
-// TEST-FIRST COMMIT (review of #688, round 2): the API the new tests call
-// is added with f2b07d5c's behaviour (always the server's nonce, no code
-// path, the handler's 401 read as an expired session, no new sentences), so
-// DeletionAppleNonceTests compiles and fails against it. The next commit is
-// the fix.
+//     says nothing was deleted; the handler's own 401 ("Unable to verify
+//     identity") is a refusal, not an expired session (M1,
+//     `DeletionStepUpFailure`);
+//   * the identity token travels with its nonce or not at all
+//     (`DeleteAccountBody`): on #987's token path a token without its nonce
+//     is refused anyway. That is NOT #989 F3: F3 is the server's code path
+//     verifying the id_token Apple returns for the code with no nonce (review
+//     B1), fixed on the server. The client's part is keeping the nonce off
+//     code-path requests (M2).
 //
 // Foundation + CryptoKit only, so DeletionAppleNonceTests runs the real flow
 // and the real wire over stubs: APIClient, AuthViewModel and
@@ -100,7 +110,9 @@ enum DeletionAppleFlow {
     /// Apple's sheet with `request.nonce` set to the given HASH; nil when the
     /// user cancelled it (`AppleSignInService.credentialForAccountDeletion`).
     typealias PresentApple = @Sendable (_ hashedNonce: String) async throws -> DeletionAppleCredential?
-    /// Round-2 stub: Apple's sheet with no nonce.
+    /// The code path (M2): Apple's sheet with NO nonce; the
+    /// `authorizationCode`, or nil when the user cancelled it
+    /// (`AppleSignInService.authorizationCodeForAccountDeletion`).
     typealias PresentAppleWithoutNonce = @Sendable () async throws -> String?
 
     enum Outcome: Equatable, Sendable {
@@ -131,19 +143,33 @@ enum DeletionAppleFlow {
                                          nonce: issued.nonce))
     }
 
-    /// Round-2 stub: f2b07d5c has no code path.
+    /// The code path (review of #688, M2), for an Apple account whose factor
+    /// is not `apple_reauth`: Apple's sheet with NO nonce, and a proof that is
+    /// the `authorizationCode` alone (no identity token, no nonce), as iOS
+    /// 1.4.40 sends. No nonce request, so a backend without #987 or a nonce
+    /// store that cannot answer never blocks these accounts.
     static func runWithoutNonce(presentApple: PresentAppleWithoutNonce) async -> Outcome {
-        .appleFailed
+        let code: String?
+        do {
+            code = try await presentApple()
+        } catch {
+            return .appleFailed
+        }
+        guard let code else { return .cancelled }
+        return .proof(DeletionAppleProof(authorizationCode: code, identityToken: nil, nonce: nil))
     }
 }
 
 /// The deletion dialog's Apple step (owner item 97, MR-179, MR-2627).
 ///
-/// A proof is handed out ONCE (`takeForSending`): the DELETE that carries it
-/// spends its nonce whatever the answer, so the next attempt runs the step
-/// again, with a new nonce and Apple's sheet again. A cancelled or failed
-/// sheet is not offered again in a loop: the next tap deletes without it, as
-/// before, until the server asks for it (`reset`).
+/// A proof is handed out ONCE (`takeForSending`): the app cannot tell whether
+/// the DELETE that carried it got the nonce spent, so the next attempt runs
+/// the step again, with a new nonce and Apple's sheet again. A cancelled or
+/// failed sheet is not offered again in a loop: the next tap deletes without
+/// it, as before, until the server asks for it (`reset`).
+///
+/// Which sheet (M2): the server's nonce only when the account's factor is
+/// `apple_reauth` (`usesServerNonce`); otherwise the code path.
 struct DeletionAppleState: Equatable, Sendable {
     enum Step: Equatable, Sendable {
         /// The next tap runs the step: the nonce, then Apple's sheet.
@@ -155,26 +181,26 @@ struct DeletionAppleState: Equatable, Sendable {
     }
 
     private(set) var step: Step = .notRun
-    /// Round-2 stub.
+    /// The server answered `apple_reauth_required` or `apple_reauth_invalid`:
+    /// this account's factor is the identity token, whatever the preflight
+    /// said (or if it did not load).
     private(set) var identityTokenRequired = false
-
-    /// Round-2 stub: f2b07d5c always fetches the server's nonce.
-    func usesServerNonce(preflightNeedsAppleReauth: Bool) -> Bool {
-        _ = preflightNeedsAppleReauth
-        return true
-    }
-
-    /// Round-2 stub.
-    mutating func requireIdentityToken() {}
-
-    /// Round-2 stub.
-    mutating func clear() {
-        step = .notRun
-    }
 
     /// Whether this tap runs the Apple step before sending.
     func needsStep(appleWanted: Bool) -> Bool {
         appleWanted && step == .notRun
+    }
+
+    /// M2: the server's nonce (the identity-token path) only for an account
+    /// whose factor is `apple_reauth`; every other Apple account takes the
+    /// code path, with no nonce request and no nonce on the DELETE.
+    func usesServerNonce(preflightNeedsAppleReauth: Bool) -> Bool {
+        preflightNeedsAppleReauth || identityTokenRequired
+    }
+
+    /// The server asked for the Apple identity token (`apple_reauth_*`).
+    mutating func requireIdentityToken() {
+        identityTokenRequired = true
     }
 
     mutating func record(_ outcome: DeletionAppleFlow.Outcome) {
@@ -185,17 +211,23 @@ struct DeletionAppleState: Equatable, Sendable {
     }
 
     /// The proof for the DELETE about to be sent, once. The step is then
-    /// `.notRun`: whatever the answer, the nonce is spent.
+    /// `.notRun`: the next attempt never sends this nonce again.
     mutating func takeForSending() -> DeletionAppleProof? {
         guard case .ready(let proof) = step else { return nil }
         step = .notRun
         return proof
     }
 
-    /// Forget the step: the nonce request failed, the server asked for Apple
-    /// again, the dialog closed or the user signed out.
+    /// Run the step again on the next tap: the nonce request failed, or the
+    /// server asked for Apple again.
     mutating func reset() {
         step = .notRun
+    }
+
+    /// Forget everything: the dialog closed or the user signed out.
+    mutating func clear() {
+        step = .notRun
+        identityTokenRequired = false
     }
 }
 
@@ -291,11 +323,15 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     case rateLimited(DeletionWait)
     /// 503 `step_up_unavailable`: the server could not check the proof.
     case notChecked
-    /// A 401 the session's access token got, not the password check, on a
-    /// deletion that carried the Apple proof. Such a deletion is never sent
-    /// again: the next attempt fetches a new nonce (which renews the session).
+    /// The JWT guard's 401 (a stale access token: the handler never ran) on a
+    /// deletion that carried the nonce. Such a deletion is never sent again:
+    /// the next attempt fetches a new nonce, and that request renews the session.
     case sessionExpired
-    /// Round-2 stub: never produced at f2b07d5c.
+    /// Review of #688, M1: the handler's own 401 that is not the password
+    /// check ("Unable to verify identity": Apple's code or identity token was
+    /// checked and refused). Not an expired session, so the app does not ask
+    /// for a tap that would get the same answer, each one charged, until the
+    /// 429. `byApple`: the request carried Apple's code or identity token.
     case notConfirmed(byApple: Bool)
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
@@ -315,14 +351,21 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
             return wait.userMessage
         case .notChecked:
             return "Nothing was deleted: the server could not check your sign-in just now. Please try again in a minute."
-        case .sessionExpired, .notConfirmed:
-            return "Nothing was deleted: your session had to be renewed. Tap Delete My Account to sign in with Apple again."
+        case .sessionExpired:
+            return "Nothing was deleted: your session needs renewing. Tap Delete My Account to sign in with Apple again."
+        case .notConfirmed(let byApple):
+            return byApple
+                ? "Apple could not confirm this Apple ID for this account. Nothing was deleted."
+                : "We could not confirm that it is you. Nothing was deleted."
         }
     }
 }
 
 /// Reading a refusal body: its codes and its sentence. Never throws.
 enum DeletionWire {
+    /// The JWT guard's stock 401 sentence (passport's `UnauthorizedException()`).
+    static let guardMessage = "Unauthorized"
+
     /// `error`, `code` and `details.code`, trimmed and lowercased.
     static func codes(in body: Data) -> [String] {
         guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return [] }
@@ -339,13 +382,29 @@ enum DeletionWire {
         return text
     }
 
-    /// The deletion handler's own refusals carry `details.stepUp` (a factor
-    /// list on every 401 / 403 / 429 / 503, birdo-web `stepUpRefusalBody`);
-    /// the JWT guard's 401 for a stale access token does not.
+    /// The deletion handler's own refusal: it carries `details.stepUp` (a
+    /// factor list, birdo-web `stepUpRefusalBody`), or a sentence that is not
+    /// the JWT guard's stock "Unauthorized" (M1: "Unable to verify identity" is
+    /// thrown without `details` until the server half of M1 is deployed).
     static func isHandlersRefusal(_ body: Data) -> Bool {
-        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
-              let details = json["details"] as? [String: Any] else { return false }
-        return details["stepUp"] != nil
+        guard let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return false }
+        if let details = json["details"] as? [String: Any], details["stepUp"] != nil { return true }
+        guard let text = message(in: body) else { return false }
+        return text != guardMessage
+    }
+
+    /// The password check's 401s ("Password confirmation is required to
+    /// delete your account", "Incorrect password").
+    static func isPasswordRefusal(_ body: Data) -> Bool {
+        message(in: body)?.lowercased().contains("password") == true
+    }
+
+    /// The JWT guard's 401 for a stale or revoked access token: no deletion
+    /// code, not the handler's. The handler never ran, so nothing was read.
+    static func isGuardRefusal(_ answer: DeletionHTTPAnswer) -> Bool {
+        answer.status == 401
+            && DeletionRefusal.classify(status: answer.status, body: answer.body) == nil
+            && !isHandlersRefusal(answer.body)
     }
 }
 
@@ -384,21 +443,33 @@ enum DeletionSend {
         return request
     }
 
-    /// May a 401 be answered by renewing the session and sending the same
-    /// body again (finding #217)? Never for a body with the Apple proof: the
-    /// first DELETE that carries a nonce spends it.
+    /// May the JWT guard's 401 be answered by renewing the session and sending
+    /// the same body again (finding #217)? Never for a body with the nonce: the
+    /// app cannot tell whether a nonce it sent was spent, so it never sends one
+    /// twice. A body with only Apple's code may: the guard refused before the
+    /// handler, so the code was not redeemed.
     static func mayResendAfterRenewal(_ body: DeleteAccountBody) -> Bool {
         body.appleIdentityToken == nil && body.appleNonce == nil
     }
 
-    /// The deletion's own refusals, by status and code.
-    static func refusal(_ answer: DeletionHTTPAnswer) -> Error? {
+    /// The deletion's own refusals, by status and code: the proof and 2FA
+    /// refusals (`DeletionRefusal`), a 429, a 503 `step_up_unavailable`, and
+    /// the handler's 401 that is not the password check (M1).
+    static func refusal(_ answer: DeletionHTTPAnswer, sent body: DeleteAccountBody) -> Error? {
         if let refusal = DeletionRefusal.classify(status: answer.status, body: answer.body) { return refusal }
-        return DeletionStepUpFailure.classify(answer)
+        if let failure = DeletionStepUpFailure.classify(answer) { return failure }
+        if answer.status == 401, DeletionWire.isHandlersRefusal(answer.body),
+           !DeletionWire.isPasswordRefusal(answer.body) {
+            let byApple = body.appleAuthorizationCode != nil || body.appleIdentityToken != nil
+            return DeletionStepUpFailure.notConfirmed(byApple: byApple)
+        }
+        return nil
     }
 
-    /// Send the deletion once. A 401 renews the session and sends once more
-    /// only for a body without the Apple proof; with it, the 401 is the answer.
+    /// Send the deletion once. Only the JWT guard's 401 renews the session and
+    /// sends once more, and only for a body without the nonce. Every other 401
+    /// is the handler's answer and is never sent again: a resend would get the
+    /// same refusal, charged again.
     ///
     /// - Parameter otherError: the error for a non-2xx answer that is none of
     ///   the deletion's own refusals (APIClient's generic mapping).
@@ -411,26 +482,25 @@ enum DeletionSend {
         async throws -> DeletionHTTPAnswer {
         let first = try await transport.sendDeletionRequest(
             request(url: url, body: encoded, accessToken: transport.accessTokenStoredNow()))
-        guard first.status == 401 else {
-            return try settle(first, afterRenewal: false, otherError: otherError)
+        guard DeletionWire.isGuardRefusal(first) else {
+            return try settle(first, sent: body, afterRenewal: false, otherError: otherError)
         }
         guard mayResendAfterRenewal(body) else {
-            if let refused = refusal(first) { throw refused }
-            if DeletionWire.isHandlersRefusal(first.body) { throw otherError(first, false) }
             throw DeletionStepUpFailure.sessionExpired
         }
         try await transport.renewSessionForDeletion()
         let second = try await transport.sendDeletionRequest(
             request(url: url, body: encoded, accessToken: transport.accessTokenStoredNow()))
-        return try settle(second, afterRenewal: true, otherError: otherError)
+        return try settle(second, sent: body, afterRenewal: true, otherError: otherError)
     }
 
     private static func settle(_ answer: DeletionHTTPAnswer,
+                               sent body: DeleteAccountBody,
                                afterRenewal: Bool,
                                otherError: (_ answer: DeletionHTTPAnswer, _ afterRenewal: Bool) -> Error)
         throws -> DeletionHTTPAnswer {
         if (200...299).contains(answer.status) { return answer }
-        if let refused = refusal(answer) { throw refused }
+        if let refused = refusal(answer, sent: body) { throw refused }
         throw otherError(answer, afterRenewal)
     }
 }

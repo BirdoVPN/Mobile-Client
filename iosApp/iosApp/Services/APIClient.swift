@@ -443,20 +443,23 @@ final class APIClient: @unchecked Sendable {
         //      BUSINESS refusal.
         // Finding #217: treating BOTH as terminal dead-ended an expired token,
         // so erasure was impossible for anyone whose access token had aged out
-        // (the common case). A deletion WITHOUT the Apple proof therefore
-        // renews the session on a 401 and is sent once more: case 1 reaches the
-        // real password check; case 2 gets the SAME password 401, surfaced as
-        // .unauthorized, which mapDeleteError renders as "Incorrect password".
-        // The only cost is one wasted rotation on a wrong password (the
-        // backend's rotation grace window keeps that safe).
+        // (the common case). A deletion without the nonce therefore renews the
+        // session on the GUARD's 401 (case 1) and is sent once more, reaching
+        // the real checks. Case 2 is told apart by its body (`details.stepUp`
+        // or a sentence other than "Unauthorized", `DeletionWire`) and is the
+        // answer: "Incorrect password", with no wasted rotation.
         //
-        // MR-2627 (birdo-web #987): a deletion WITH the Apple proof is never
-        // sent twice. The first DELETE that carries the server's nonce spends
-        // it, even a refused one, so a resend is always `apple_reauth_invalid`
-        // and costs one of the account's 5 attempts per 15 minutes. Its 401 is
-        // the answer: the caller fetches a new nonce (which renews the session)
-        // and asks Apple again. `DeletionSend` holds that rule, and reads the
-        // access token stored when each request is sent, never an older copy.
+        // MR-2627 (birdo-web #987): a deletion that carries the server's nonce
+        // is never sent twice. The server takes the nonce when it checks the
+        // `apple_reauth` factor, and a refused check spends it; the app cannot
+        // tell whether that happened, so a resend could be an
+        // `apple_reauth_invalid` charged to the account's 5 attempts per 15
+        // minutes. Its guard 401 is the answer: the caller fetches a new nonce
+        // (which renews the session) and asks Apple again. The handler's own
+        // 401s (the password check, "Unable to verify identity") are never
+        // resent, with or without a proof (review of #688, M1). `DeletionSend`
+        // holds these rules, and reads the access token stored when each
+        // request is sent, never an older copy.
         let deletion = DeleteAccountBody(password: password,
                                          twoFactorCode: twoFactorCode,
                                          appleAuthorizationCode: appleAuthorizationCode,
