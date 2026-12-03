@@ -10,4 +10,4 @@ package app.birdo.vpn.data.api
  * behaviour. Bump it in the same commit that re-vendors the schema;
  * `ContractVersionTest` fails when the three disagree.
  */
-const val CONTRACT_VERSION = "1.0.0"
+const val CONTRACT_VERSION = "1.1.0"

@@ -7,8 +7,10 @@ the Free allowance's `quotaExceeded` refusal and `quota_check_unavailable` 503
 in #590, for the heartbeat `reason` field made optional in #599, for the
 retryable `tunnel_address_unavailable` 503 in #711, and for the shared error
 envelope (`ErrorEnvelope`, `RetryableDetails`, MR-1637) and the connect
-refusal's typed `refusalReason` (`$defs.ConnectRefusal`, MR-139) in #739 —
-birdo-web ccb459be, blob 6df1d62ea9efe1afaa03a7c094db6daa50f621ff). It is
+refusal's typed `refusalReason` (`$defs.ConnectRefusal`, MR-139) in #739, for
+the contract version stamp (`x-contractVersion`, MR-197) in #875, and for the
+BirdoPQ key-confirmation tag `pqKeyConfirmTag` (contract 1.1.0, MR-2417) in
+#968 — birdo-web 551b1d9d, blob e4eccbcf6341811801d1f0a4572b74bd3b5f30d8). It is
 GENERATED there (`cd backend && npm run contract:generate`)
 from the code that enforces the wire contract — class-validator on
 `ConnectDto` for `POST /vpn/connect`, the `.strict()` zod schema for
