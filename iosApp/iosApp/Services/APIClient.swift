@@ -1182,8 +1182,11 @@ final class APIClient: @unchecked Sendable {
         case .replaced:
             // P2: a session other than the one this refresh renewed is stored
             // (a sign-in since). Nothing was written, and the rotated pair is
-            // never revoked: the server would end the device's whole lineage,
-            // the stored session with it. The caller's retry uses that session.
+            // never revoked: the server ends that session and the device's
+            // older sign-ins; until web #960 D1 is fixed it can also end a
+            // later sign-in that shares `signedInAt` (native SSO), so nothing
+            // is revoked while a session is stored. The caller's retry uses
+            // that session.
             return
         case .ended:
             // P2, P3 (MR-2532): the session this refresh renewed has ended (a

@@ -859,10 +859,11 @@ class BirdoRepository @Inject constructor(
     private fun revokeLateRotation(refreshToken: String) {
         refreshScope.launch {
             // Review of #666 (M1, L3): never while a session is stored. The user
-            // may have signed in again meanwhile, and for a device-scoped
-            // session the server ends that device's whole lineage, the new
-            // session included. The request itself carries no bearer
-            // ([BirdoApi.logoutWithRefreshToken]).
+            // may have signed in again meanwhile. The server ends that session
+            // and the device's older sign-ins; until web #960 D1 is fixed it
+            // can also end a later sign-in that shares `signedInAt` (native
+            // SSO), so nothing is revoked while a session is stored. The
+            // request itself carries no bearer ([BirdoApi.logoutWithRefreshToken]).
             if (tokenManager.getRefreshToken() != null) return@launch
             try {
                 api.logoutWithRefreshToken(RefreshRequest(refreshToken))

@@ -46,8 +46,10 @@ final class SessionTokenVault: @unchecked Sendable {
         case keptInMemory
         /// #671 review P2: a session other than the one the rotation renewed
         /// is stored (a sign-in, another rotation). Nothing is written, and the
-        /// rotated pair is never revoked: the server would end that device's
-        /// whole lineage, the stored session with it.
+        /// rotated pair is never revoked: the server ends that session and the
+        /// device's older sign-ins; until web #960 D1 is fixed it can also end
+        /// a later sign-in that shares `signedInAt` (native SSO), so nothing
+        /// is revoked while a session is stored.
         case replaced
         /// #671 review P2: the session the rotation renewed has ended (signed
         /// out: nothing stored, the stored token fenced, or the session
