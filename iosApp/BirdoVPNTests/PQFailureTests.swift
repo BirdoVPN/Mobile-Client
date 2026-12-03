@@ -120,6 +120,20 @@ final class PQFailureTests: XCTestCase {
         ])
     }
 
+    /// MR-2597 review L1: a key mismatch says Desktop-Client #476's shipped
+    /// sentence, word for word (src/lib/errors.ts PQ_KEY_MISMATCH_COPY, action
+    /// update), as Android's SessionCopy.PQ_KEY_MISMATCH does, and never
+    /// nudges the user to turn Quantum Protection off.
+    func testAKeyMismatchSaysDesktopsSentence() {
+        XCTAssertEqual(PQFailure.keyMismatchCopy,
+                       "Security handshake mismatch: BirdoVPN and the server didn't agree on the "
+                       + "quantum-protected key, so BirdoVPN didn't connect. Update BirdoVPN to the "
+                       + "latest version. If that doesn't help, contact support.")
+        for downgrade in ["turn off", "Quantum Protection", "Settings"] {
+            XCTAssertFalse(PQFailure.keyMismatchCopy.contains(downgrade), downgrade)
+        }
+    }
+
     /// Every PQ failure is counted under the same code it shows.
     func testEveryFailureIsCountedUnderItsOwnCode() {
         for failure in PQFailure.allCases {

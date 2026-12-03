@@ -186,6 +186,9 @@ internal enum class Remedy(@param:StringRes val label: Int) {
 internal fun remedyFor(kind: FailureKind): Remedy? = when (kind) {
     // "…turn off Quantum Protection in Settings to connect without it."
     FailureKind.QUANTUM_FAILED -> Remedy.OPEN_SETTINGS
+    // MR-2597: "…Update BirdoVPN to the latest version." Never Settings: a
+    // key mismatch is no reason to turn Quantum Protection off (Desktop: update).
+    FailureKind.PQ_KEY_MISMATCH -> Remedy.UPDATE
     // "…or turn off Stealth Mode in Settings": straight to the toggle.
     FailureKind.STEALTH_FAILED -> Remedy.OPEN_VPN_SETTINGS
     FailureKind.PLAN_REQUIRED, FailureKind.QUOTA_EXCEEDED -> Remedy.VIEW_PLANS

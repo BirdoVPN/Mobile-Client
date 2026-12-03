@@ -93,6 +93,15 @@ enum class FailureKind(val terminal: Boolean) {
     /** Quantum Protection was requested and could not be completed. Fail-closed by design. */
     QUANTUM_FAILED(true),
 
+    /**
+     * MR-2597: the server's post-quantum key-confirmation tag does not match
+     * this client's key: a regression or tampering between the app and the
+     * API, not something turning Quantum Protection off should fix. Never
+     * re-dialled, never a classical fallback; the way out is an update
+     * ([SessionCopy.PQ_KEY_MISMATCH], Remedy.UPDATE), as on Desktop.
+     */
+    PQ_KEY_MISMATCH(true),
+
     /** Stealth Mode was requested and could not start. Fail-closed by design. */
     STEALTH_FAILED(true),
 
@@ -750,6 +759,17 @@ internal object SessionCopy {
     const val QUANTUM_FAILED =
         "Quantum-protected handshake failed. Not connecting, because continuing would fall back to " +
             "weaker encryption. Try again, or turn off Quantum Protection in Settings to connect without it."
+    /**
+     * MR-2597 review L1: a key-confirmation mismatch. Desktop-Client #476's
+     * shipped sentence, verbatim (`src/lib/errors.ts` PQ_KEY_MISMATCH_COPY,
+     * action `update`). Unlike [QUANTUM_FAILED] it never suggests turning
+     * Quantum Protection off: a mismatch is the wrong moment to downgrade.
+     * iOS shows the same sentence (PQFailure.keyMismatchCopy).
+     */
+    const val PQ_KEY_MISMATCH =
+        "Security handshake mismatch: BirdoVPN and the server didn't agree on the quantum-protected " +
+            "key, so BirdoVPN didn't connect. Update BirdoVPN to the latest version. If that doesn't " +
+            "help, contact support."
     /**
      * Fail-closed, so it has to name the way out, as [QUANTUM_FAILED] does: a
      * node that cannot run Stealth refuses every connect until the user

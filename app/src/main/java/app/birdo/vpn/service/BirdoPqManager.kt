@@ -35,8 +35,9 @@ sealed class PqExchange {
      * MR-2597: the server's key-confirmation tag (`pqKeyConfirmTag`) does not
      * match the key this client derived, or is not a tag. No PSK was derived.
      * The service refuses the connect hard (`connect_refused_pq_key_mismatch`,
-     * FailureKind.QUANTUM_FAILED, which is terminal); a live rebuild keeps the
-     * live session.
+     * FailureKind.PQ_KEY_MISMATCH, which is terminal, with Desktop's
+     * "Security handshake mismatch… Update BirdoVPN" sentence and the update
+     * action); a live rebuild keeps the live session.
      */
     data object KeyMismatch : PqExchange()
 

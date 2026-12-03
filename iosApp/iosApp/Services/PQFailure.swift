@@ -50,6 +50,16 @@ enum PQFailure: String, Error, CaseIterable, Equatable, Sendable {
 
     /// What the message shows and a failure count records.
     var code: String { rawValue }
+
+    /// MR-2597 review L1: what a key mismatch says. Desktop-Client #476's
+    /// shipped sentence, verbatim (`src/lib/errors.ts` PQ_KEY_MISMATCH_COPY,
+    /// action `update`), and Android's `SessionCopy.PQ_KEY_MISMATCH`. It never
+    /// suggests turning Quantum Protection off, as every other PQ failure's
+    /// message does: a mismatch is the wrong moment to downgrade.
+    static let keyMismatchCopy =
+        "Security handshake mismatch: BirdoVPN and the server didn't agree on the quantum-protected "
+        + "key, so BirdoVPN didn't connect. Update BirdoVPN to the latest version. If that doesn't "
+        + "help, contact support."
 }
 
 /// What `BirdoPQManager.tryDecapsulate` does with one /connect answer,

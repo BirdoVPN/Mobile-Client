@@ -787,9 +787,10 @@ class BirdoVpnServiceLifecycleTest {
 
         waitFor("the refusal") { BirdoVpnService.currentState is VpnState.Error }
         val error = BirdoVpnService.currentState as VpnState.Error
-        assertEquals(FailureKind.QUANTUM_FAILED, error.kind)
+        assertEquals(FailureKind.PQ_KEY_MISMATCH, error.kind)
         assertTrue("a key mismatch must not be re-dialled", error.kind.terminal)
-        assertEquals(SessionCopy.QUANTUM_FAILED, error.message)
+        // Review L1: Desktop's sentence, never "turn off Quantum Protection".
+        assertEquals(SessionCopy.PQ_KEY_MISMATCH, error.message)
         assertFalse("no tunnel may come up on a key mismatch", "turnOn" in order)
         verify(exactly = 0) { WgNative.turnOn(any(), any(), any()) }
         verify(exactly = 0) { WireGuardConfigBuilder.build(any(), any()) }

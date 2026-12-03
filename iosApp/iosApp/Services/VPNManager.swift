@@ -1082,6 +1082,10 @@ enum VPNManagerError: Error, LocalizedError {
             return "Secure storage unavailable. Restart the app and try again."
         case .managerUnavailable:
             return "VPN configuration unavailable. Restart the app and try again."
+        case .quantumHandshakeFailed(.keyMismatch):
+            // MR-2597 review L1: Desktop's sentence, never "turn off Quantum
+            // Protection"; the code stays, as on every PQ failure.
+            return PQFailure.keyMismatchCopy + " (\(PQFailure.keyMismatch.code))"
         case .quantumHandshakeFailed(let reason):
             // The code is a fixed literal (PQFailure), never a key or an
             // address, so it is safe on screen and in a screenshot sent to

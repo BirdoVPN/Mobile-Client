@@ -532,7 +532,7 @@ class BirdoPqManagerTest {
             FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_abort_no_bilateral_psk", any(), any())
         }
         // The service's verdict for it: terminal, so nothing re-dials it.
-        assertTrue(FailureKind.QUANTUM_FAILED.terminal)
+        assertTrue(FailureKind.PQ_KEY_MISMATCH.terminal)
     }
 
     /** An older server sends no tag: the derivation is what it was, with no check. */

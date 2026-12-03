@@ -2071,19 +2071,21 @@ class BirdoVpnService : VpnService() {
                         // match this client's key. A HARD refusal: the PSK was
                         // never derived, and the server's classical
                         // presharedKey is never read in its place.
-                        // QUANTUM_FAILED is terminal, so nothing re-dials it.
+                        // PQ_KEY_MISMATCH is terminal, so nothing re-dials it,
+                        // and its way out is an update, not Settings (L1).
                         FaultReporter.report(
                             FaultReporter.PATH_QUANTUM,
                             "connect_refused_pq_key_mismatch",
                             "Refused to connect: the server's post-quantum key-confirmation tag does not match this client's key",
                         )
-                    } else {
-                        FaultReporter.report(
-                            FaultReporter.PATH_QUANTUM,
-                            "connect_refused_pq_exchange_failed",
-                            "Refused to connect: the PQ key exchange failed and a classical fallback would downgrade protection",
-                        )
+                        failSetup(gen, SessionCopy.PQ_KEY_MISMATCH, FailureKind.PQ_KEY_MISMATCH)
+                        return
                     }
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "connect_refused_pq_exchange_failed",
+                        "Refused to connect: the PQ key exchange failed and a classical fallback would downgrade protection",
+                    )
                     failSetup(gen, SessionCopy.QUANTUM_FAILED, FailureKind.QUANTUM_FAILED)
                     return
                 }

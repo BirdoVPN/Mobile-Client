@@ -116,6 +116,32 @@ class IosFailureDiagnosticsGuardTest {
         assertTrue("const uint8_t* confirm_tag, size_t confirm_tag_len," in header)
     }
 
+    /**
+     * MR-2597 review L1: iOS says the same sentence as Android
+     * (SessionCopy.PQ_KEY_MISMATCH) and Desktop for a key mismatch, with the
+     * code, and never the "turn off Quantum Protection" of the other PQ
+     * failures. The sentence lives in PQFailure.swift (pinned by
+     * PQFailureTests too); this pins that VPNManager shows it.
+     */
+    @Test
+    fun `a key mismatch shows Desktop's sentence on iOS, the same as Android`() {
+        val failure = source("$ios/Services/PQFailure.swift")
+        val block = failure.substringAfter("static let keyMismatchCopy =").substringBefore("\n}")
+        val swiftCopy = Regex("\"((?:[^\"\\\\]|\\\\.)*)\"").findAll(block).joinToString("") { it.groupValues[1] }
+        assertEquals(app.birdo.vpn.service.SessionCopy.PQ_KEY_MISMATCH, swiftCopy)
+        val mismatchCase = manager.substringAfter("case .quantumHandshakeFailed(.keyMismatch):")
+            .substringBefore("case .quantumHandshakeFailed(let reason):")
+        assertTrue(
+            "VPNManager must show PQFailure.keyMismatchCopy with the code for a key mismatch",
+            "return PQFailure.keyMismatchCopy + \" (\\(PQFailure.keyMismatch.code))\"" in mismatchCase,
+        )
+        assertTrue(
+            "the key-mismatch case must come before the generic one",
+            manager.indexOf("case .quantumHandshakeFailed(.keyMismatch):") <
+                manager.indexOf("case .quantumHandshakeFailed(let reason):"),
+        )
+    }
+
     @Test
     fun `every quantum failure carries its reason to the message`() {
         val bare = Regex("""quantumHandshakeFailed\b(?!\()""").findAll(manager).count()
