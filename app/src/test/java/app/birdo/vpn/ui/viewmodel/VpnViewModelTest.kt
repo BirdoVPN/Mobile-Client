@@ -55,10 +55,6 @@ class VpnViewModelTest {
     private val relayRetryNotice = MutableStateFlow<String?>(null)
     private val relayRetryLanded = MutableSharedFlow<RelayRetryLanding>(extraBufferCapacity = 1)
 
-    /** MR-2595: the retry's notice and where it landed, as VpnManager publishes them. */
-    private val relayRetryNotice = MutableStateFlow<String?>(null)
-    private val relayRetryLanded = MutableSharedFlow<RelayRetryLanding>(extraBufferCapacity = 1)
-
     private lateinit var vpnManager: VpnManager
     private lateinit var repository: BirdoRepository
     private lateinit var prefs: AppPreferences
