@@ -513,6 +513,53 @@ final class LiveRebuildTests: XCTestCase {
                                     30_000 + LiveRebuildProbe.windowMs)
     }
 
+    /// #696 review F1: a rebuild still running when the window ended that
+    /// then ended with nothing swapped (its /connect failed or was refused, or
+    /// the route was not confirmed: `.nothing`, `.releaseNewKey`) leaves the
+    /// fresh dial's silent peer as the session, and no `.connected` starts
+    /// another arm. Standing down there left it with no fail-open, no retry on
+    /// another relay and no message, for about three minutes. Only a rebuild
+    /// that changed the peer (its swap and its revert both reset the handshake
+    /// latch) or one still running owns the verdict.
+    func testARebuildThatChangedNothingLeavesTheVerdictToTheArm() {
+        XCTAssertFalse(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 7),
+                       "a rebuild that swapped nothing orphaned the silent fresh dial")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 8),
+                      "a swap or a revert is the rebuild's to decide")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: true, peerWhenWindowEnded: 7, peerNow: 7),
+                      "a rebuild still running at the bound is never torn down under")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: true, peerWhenWindowEnded: nil, peerNow: 3))
+        XCTAssertFalse(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: nil, peerNow: 3),
+                       "no rebuild past the window: the arm decides, as before")
+
+        // Through the verdict: the fresh dial fails open (and gets its retry),
+        // an armed session stays fail-closed under its rule.
+        let window = Duration.milliseconds(HandshakeArm.windowMs)
+        let overran = Duration.milliseconds(HandshakeArm.windowMs + 40_000)
+        for (armed, expected) in [(false, HandshakeArmOutcome.tearDownFailOpen), (true, .keepSessionFailClosed)] {
+            let owned = HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 7)
+            XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: owned,
+                                                           elapsed: overran, window: window),
+                           expected, "armed=\(armed): a silent session nobody else decides was left alone")
+        }
+    }
+
+    /// #696 review F2: the rebuild never armed the rule, so a committed switch
+    /// on a fresh dial was armed only by an arm still sampling. A commit that
+    /// landed past the arm's bound (a revert, then the switch's one retry) or
+    /// inside the arm's own stats call left a proven session with no rule, and
+    /// a later drop was not dialled again. The commit arms a rule that is not
+    /// armed yet, under the arm's own guard; an armed rule is left alone.
+    func testACommittedSwitchArmsARuleThatIsNotArmedYet() {
+        XCTAssertTrue(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: true, tearingDownForRedial: false),
+                      "a proven switch on a fresh dial keeps no rule")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: true, sessionUp: true, tearingDownForRedial: false),
+                       "an armed rule is saved again for nothing")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: true, tearingDownForRedial: true),
+                       "armed over a teardown the app has started (review of #634)")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: false, tearingDownForRedial: false))
+    }
+
     /// Review of #634: the arm's stats sample is an `await`, and the app can
     /// start stopping the session inside it. `VPNManager.disconnect()` deletes
     /// the keys and saves on-demand OFF, and the tunnel reads `.connected`

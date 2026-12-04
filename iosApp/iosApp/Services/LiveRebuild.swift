@@ -457,6 +457,30 @@ enum HandshakeArm {
         pass < polls || (liveRebuildInFlight && pass < polls + rebuildOverrunPolls)
     }
 
+    /// Does a live rebuild own the arm's verdict? (#696 review F1.)
+    ///
+    /// - Parameters:
+    ///   - runningNow: a live rebuild is running at the verdict.
+    ///   - peerWhenWindowEnded: the handshake latch's session when the window
+    ///     ended with a rebuild running (the arm then sampled on), else nil.
+    ///   - peerNow: the latch's session at the verdict.
+    static func liveRebuildOwnsVerdict(runningNow: Bool, peerWhenWindowEnded: Int?, peerNow: Int) -> Bool {
+        // Scaffold (spec first): main's reading, any rebuild past the window.
+        runningNow || peerWhenWindowEnded != nil
+    }
+
+    /// May a live rebuild's `.commitNew` arm the on-demand rule itself?
+    /// (#696 review F2.)
+    ///
+    /// - Parameters:
+    ///   - ruleArmed: the profile already holds an armed on-demand Connect rule
+    ///     (`KillSwitchSystemState.redialsOnDrop`).
+    ///   - sessionUp, tearingDownForRedial: as for `mayArmRule`.
+    static func commitArmsRule(ruleArmed: Bool, sessionUp: Bool, tearingDownForRedial: Bool) -> Bool {
+        // Scaffold (spec first): main's rebuild never arms the rule.
+        false
+    }
+
     /// Does this follow-up leave a peer that this client RESTORED on the live
     /// session — i.e. one whose `.connected` is a reconfigure of a tunnel that
     /// never dropped and whose on-demand rule has been armed throughout?
