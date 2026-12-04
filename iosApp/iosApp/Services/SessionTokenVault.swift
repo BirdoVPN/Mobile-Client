@@ -198,7 +198,10 @@ final class SessionTokenVault: @unchecked Sendable {
     /// rotation reads as ended (`.ended`: never stored; the caller revokes
     /// it), no refresh presents the token, and the next launch signs out
     /// locally (`storedRefreshTokenIsSpent`). In this process the fence holds
-    /// even if its file cannot be written.
+    /// even if its file cannot be written. After the generation bump, with
+    /// the keychain still unreadable, the fence is what says the renewed
+    /// session ended (`.ended`, not `.replaced`): a new sign-in is stored only
+    /// when its refresh token reads back, which clears the fence first.
     func clear(in store: any TokenPairStore) {
         lock.withLock {
             pending = nil
