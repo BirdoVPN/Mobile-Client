@@ -1138,7 +1138,17 @@ final class VpnViewModel: ObservableObject {
         // except that here the cost is not a spin but a teardown. ContinuousClock
         // rather than Date, so an NTP step cannot shorten the window either.
         let startedAt = ContinuousClock.now
-        for _ in 0..<HandshakeArm.polls {
+        // Review of #689, I6 (MR-2680): the guard above ran at the start of
+        // the window only. A live switch or settings change tapped inside it
+        // owns the session's handshake wait and its revert, but never arms the
+        // rule: past the window the arm keeps sampling while that rebuild
+        // runs (bounded), so the rebuild's proof still arms it, and then
+        // decides nothing about the session (`rebuildRanPastWindow`).
+        var pass = 0
+        var rebuildRanPastWindow = false
+        while HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: isRebuildingLive) {
+            if pass >= HandshakeArm.polls { rebuildRanPastWindow = true }
+            pass += 1
             try? await Task.sleep(for: .milliseconds(HandshakeArm.pollMs))
             // The user (or a settings blip) tore it down while we waited.
             guard isConnected else { return }
@@ -1174,12 +1184,12 @@ final class VpnViewModel: ObservableObject {
             }
         }
         guard isConnected else { return }
-        // Review of #689, I6 (MR-2680): the guard at the top ran 15 s ago. A
-        // live switch or settings change tapped inside the window is read
-        // HERE, with no suspension point before the verdict acts on it.
+        // MR-2680: read HERE, with no suspension point before the verdict
+        // acts on it: a rebuild the arm outlasted its window for, or one still
+        // running at the bound.
         switch HandshakeArm.noHandshakeOutcome(
             ruleAlreadyArmed: ruleAlreadyArmed,
-            liveRebuildInFlight: isRebuildingLive,
+            liveRebuildInFlight: rebuildRanPastWindow || isRebuildingLive,
             elapsed: startedAt.duration(to: ContinuousClock.now),
             window: .milliseconds(HandshakeArm.windowMs)
         ) {
@@ -1190,10 +1200,11 @@ final class VpnViewModel: ObservableObject {
             debugLog("[VpnViewModel] handshake arm ended before its window — no verdict, session left alone")
 
         case .liveRebuildInFlight:
-            // MR-2680: a live rebuild began inside the window and owns the
-            // session now: its own handshake wait, its revert, and a switch's
-            // one retry. No teardown here, and no retry on another relay that
-            // would stop the tunnel under it or spend the shared budget first.
+            // MR-2680: a live rebuild was running when the window ended, and
+            // it decided the session: its own handshake wait, its revert, and
+            // a switch's one retry. No teardown here, and no retry on another
+            // relay that would stop the tunnel under it or spend the shared
+            // budget first.
             debugLog("[VpnViewModel] handshake arm ended during a live rebuild — the rebuild decides")
 
         case .keepSessionFailClosed:

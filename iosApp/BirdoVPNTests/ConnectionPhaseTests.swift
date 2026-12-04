@@ -300,23 +300,32 @@ final class ConnectionPhaseTests: XCTestCase {
     }
 
     /// Review of #689, I6 (MR-2680): the arm reads `isRebuildingLive` again
-    /// when its 15 s window ends, for the verdict (`HandshakeArm`, pure in
-    /// LiveRebuildTests), with no suspension between that read and what the
-    /// verdict does; a rebuild in flight then gets no teardown, no retry on
-    /// another relay and no message from the arm.
+    /// as its window ends: it samples on while a rebuild runs
+    /// (`HandshakeArm.keepsSampling`, pure in LiveRebuildTests), the same
+    /// sampling that arms the rule on a proof, and its verdict is told of the
+    /// rebuild with no suspension between that read and what it does; a
+    /// rebuild then gets no teardown, no retry on another relay and no
+    /// message from the arm.
     func testTheArmReadsTheLiveRebuildAgainWhenItsWindowEnds() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let arm = slice(vm, from: "private func armKillSwitchAfterHandshake(", to: "\n    }\n")
-        guard let loop = arm.range(of: "for _ in 0..<HandshakeArm.polls {"),
+        guard let loop = arm.range(of:
+                  "while HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: isRebuildingLive) {"),
+              let overran = arm.range(of: "if pass >= HandshakeArm.polls { rebuildRanPastWindow = true }"),
+              let sample = arm.range(of: "await vpnManager.currentStats()"),
+              let armed = arm.range(of: "vpnManager.applyKillSwitchFlag(killSwitch)"),
               let verdict = arm.range(of: "switch HandshakeArm.noHandshakeOutcome("),
-              let read = arm.range(of: "liveRebuildInFlight: isRebuildingLive,"),
+              let read = arm.range(of: "liveRebuildInFlight: rebuildRanPastWindow || isRebuildingLive,"),
               let owned = arm.range(of: "case .liveRebuildInFlight:"),
               let failClosed = arm.range(of: "case .keepSessionFailClosed:"),
               let failOpen = arm.range(of: "case .tearDownFailOpen:") else {
-            return XCTFail("the arm's verdict does not read isRebuildingLive when its window ends")
+            return XCTFail("the arm does not sample through a live rebuild, or its verdict does not hear of it")
         }
-        XCTAssertLessThan(loop.upperBound, verdict.lowerBound)
-        XCTAssertLessThan(verdict.lowerBound, read.lowerBound, "isRebuildingLive is read before the window ends")
+        XCTAssertLessThan(loop.upperBound, overran.lowerBound)
+        XCTAssertLessThan(overran.upperBound, sample.lowerBound, "the overrun is not the loop that samples")
+        XCTAssertLessThan(sample.upperBound, armed.lowerBound, "the overrun's proof does not arm the rule")
+        XCTAssertLessThan(armed.upperBound, verdict.lowerBound)
+        XCTAssertLessThan(verdict.lowerBound, read.lowerBound, "the rebuild is read before the window ends")
         XCTAssertFalse(arm[read.upperBound..<failOpen.lowerBound].contains("await"),
                        "a suspension between the read and the verdict reopens the window")
         XCTAssertLessThan(owned.upperBound, failClosed.lowerBound)

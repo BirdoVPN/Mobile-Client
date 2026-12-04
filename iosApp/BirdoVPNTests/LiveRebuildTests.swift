@@ -487,6 +487,32 @@ final class LiveRebuildTests: XCTestCase {
                        .tearDownFailOpen)
     }
 
+    /// MR-2680: standing down is not enough. A live rebuild never arms the
+    /// on-demand rule itself (`mayArmRule`), so an arm that stopped at its
+    /// window while a rebuild ran would leave a fresh dial's rule unarmed if
+    /// that rebuild then committed. Past its window the arm keeps sampling
+    /// while a rebuild runs, at the same cadence, bounded, so the rebuild's
+    /// proof still arms the rule.
+    func testTheArmKeepsSamplingWhileALiveRebuildOutlastsItsWindow() {
+        let polls = HandshakeArm.polls
+        for pass in 0..<polls {
+            XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: false))
+            XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: true))
+        }
+        XCTAssertFalse(HandshakeArm.keepsSampling(afterPass: polls, liveRebuildInFlight: false),
+                       "with no rebuild the window is still 15 s")
+        XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: polls, liveRebuildInFlight: true),
+                      "the arm stopped watching while a rebuild ran: nothing would arm the rule on its proof")
+        XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: polls + HandshakeArm.rebuildOverrunPolls - 1,
+                                                 liveRebuildInFlight: true))
+        XCTAssertFalse(HandshakeArm.keepsSampling(afterPass: polls + HandshakeArm.rebuildOverrunPolls,
+                                                  liveRebuildInFlight: true), "the overrun is bounded")
+        // The bound outlasts one rebuild: its /connect request (APIClient's
+        // 30 s request timeout) and its probe window.
+        XCTAssertGreaterThanOrEqual(HandshakeArm.rebuildOverrunPolls * HandshakeArm.pollMs,
+                                    30_000 + LiveRebuildProbe.windowMs)
+    }
+
     /// Review of #634: the arm's stats sample is an `await`, and the app can
     /// start stopping the session inside it. `VPNManager.disconnect()` deletes
     /// the keys and saves on-demand OFF, and the tunnel reads `.connected`

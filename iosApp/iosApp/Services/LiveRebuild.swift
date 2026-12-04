@@ -443,6 +443,20 @@ enum HandshakeArm {
     /// 15 s. The wall clock the no-handshake verdict requires to have passed.
     static var windowMs: Int { polls * pollMs }
 
+    /// MR-2680 (review of #689, I6): past its window, while a live rebuild
+    /// runs, the arm keeps sampling at the same cadence, at most this many
+    /// more passes (60 s: the rebuild's /connect request, up to 30 s, its 18 s
+    /// probe and the revert), so it can still arm the rule on the rebuild's
+    /// proof: the rebuild never arms it itself (`mayArmRule`).
+    static let rebuildOverrunPolls = 120
+
+    /// Does the arm take another sample after `pass` passes? Through its
+    /// window always; past it only while a live rebuild runs, and at most
+    /// `rebuildOverrunPolls` more. Spec scaffold: the window only, as before.
+    static func keepsSampling(afterPass pass: Int, liveRebuildInFlight: Bool) -> Bool {
+        pass < polls
+    }
+
     /// Does this follow-up leave a peer that this client RESTORED on the live
     /// session — i.e. one whose `.connected` is a reconfigure of a tunnel that
     /// never dropped and whose on-demand rule has been armed throughout?
@@ -493,8 +507,9 @@ enum HandshakeArm {
     /// peer. A session whose rule is already armed (`ruleAlreadyArmed`) never
     /// reaches the fail-open, however long it waited.
     ///
-    /// - Parameter liveRebuildInFlight: `isRebuildingLive`, read when the
-    ///   window ends (review of #689, I6; MR-2680). Spec scaffold: not yet read.
+    /// - Parameter liveRebuildInFlight: a live rebuild was running when the
+    ///   window ended (the arm then sampled on until it ended, `keepsSampling`),
+    ///   or still is (review of #689, I6; MR-2680). Spec scaffold: not yet read.
     static func noHandshakeOutcome(ruleAlreadyArmed: Bool,
                                    liveRebuildInFlight: Bool,
                                    elapsed: Duration,
@@ -549,9 +564,10 @@ enum HandshakeArmOutcome: Equatable {
     /// it decides nothing: no teardown, and no message claiming a verdict.
     case inconclusive
     /// Review of #689, I6 (MR-2680): a live rebuild (a switch, a settings
-    /// change, a switch's retry) began inside this window and is still
-    /// running. It owns the session's handshake wait for its swap, and the
-    /// revert (and a switch's one retry) when the new peer stays silent. This
+    /// change, a switch's retry) began inside this window and was still
+    /// running when it ended. The arm sampled on until the rebuild ended (it
+    /// arms the rule on the rebuild's proof), but the rebuild owns the
+    /// session's handshake wait, its revert and a switch's one retry. This
     /// arm decides nothing: no teardown, no retry on another relay, no message.
     case liveRebuildInFlight
 }
