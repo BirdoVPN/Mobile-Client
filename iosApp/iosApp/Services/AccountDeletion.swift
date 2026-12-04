@@ -556,10 +556,18 @@ extension DeletionHold {
     /// (`DeletionHoldNamed`, `.alreadyPending`), not a failure, then the
     /// hold's own 409 / 429 / 503 (#883 final), each told apart by status and
     /// code.
+    ///
+    /// Review of #695, L2 (MR-2679): last, the handler's own 401 (the
+    /// password check, `DeletionHoldPasswordRefusal`). APIClient renews the
+    /// session on any first 401 and checks this hook on the resend, so the
+    /// guard's 401 there, or a refused renewal, is left as
+    /// `APIError.unauthorized`: an ended session, never "Incorrect password".
     static func holdRequestRefusal(status: Int, body: Data) -> Error? {
         if let refusal = DeletionRefusal.classify(status: status, body: body) { return refusal }
         if let named = holdRequestAnswer(status: status, body: body) { return DeletionHoldNamed(answer: named) }
-        return classifyRefusal(status: status, body: body)
+        if let refusal = classifyRefusal(status: status, body: body) { return refusal }
+        if status == 401, DeletionWire.isHandlersRefusal(body) { return DeletionHoldPasswordRefusal() }
+        return nil
     }
 }
 

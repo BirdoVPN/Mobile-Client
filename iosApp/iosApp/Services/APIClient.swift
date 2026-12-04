@@ -520,6 +520,9 @@ final class APIClient: @unchecked Sendable {
             over: self,
             otherError: { failed, afterRenewal -> Error in
                 // As every other call: a 401 after the renewal is `.unauthorized`.
+                // DeletionSend has already named the guard's 401 there
+                // (`.sessionEnded`, review of #695 L1) and the handler's other
+                // 401s, so this one is the password check: "Incorrect password".
                 if afterRenewal && failed.status == 401 { return APIError.unauthorized }
                 return APIClient.error(status: failed.status, body: failed.body)
             }
