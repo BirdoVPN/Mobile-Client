@@ -29,6 +29,11 @@ import BirdoPQNative
 /// the same check; the nonce is exactly 32 bytes on all three (MR-2417
 /// review L1).
 ///
+/// MR-2674 (prep): an answer with no tag is counted (`pq_key_confirm_missing`
+/// in the opt-in failure counts, Android's code for it too) and still derived
+/// unchecked. The floor that would refuse it is held until a live /connect
+/// is seen returning the tag and a 14-day soak shows no `pq_key_mismatch`.
+///
 /// ## Threat model: what BirdoPQ v1 protects, and what it does not
 ///
 /// Each connect derives a fresh PSK from a fresh server encapsulation, and
@@ -230,6 +235,15 @@ final class BirdoPQManager: @unchecked Sendable {
         // classical nil: a post-quantum session with no pair fails closed.
         guard let kp = handedOff else {
             throw PQFailure.keypairUnavailable
+        }
+
+        // MR-2674 (prep): an answer with no key-confirmation tag is derived
+        // without the check, exactly as before, and only counted, so the soak
+        // before the key-confirm floor (held) has data. A no-op unless the user
+        // opted in (`FailureCounts`); a code and a number, nothing from the
+        // answer. Android reports the same answer under the same code.
+        if let noTag = DialFailure(plan: plan) {
+            FailureCounts.shared.record(noTag)
         }
 
         var psk = [UInt8](repeating: 0, count: Int(BIRDO_PQ_PSK_LEN))

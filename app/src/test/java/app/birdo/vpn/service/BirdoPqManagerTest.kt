@@ -646,6 +646,123 @@ class BirdoPqManagerTest {
         assertTrue(BirdoPqManager.performKeyExchange(context, response(), upload()) is PqExchange.Derived)
     }
 
+    // ── MR-2674 (prep): the no-tag count, for the soak before the floor ──
+
+    /**
+     * The floor (refuse a post-quantum reply that carries no key-confirmation
+     * tag) is HELD until a live /connect is seen returning the tag and a
+     * 14-day soak shows no `pq_key_mismatch`. Until then such a reply connects
+     * exactly as before, and is only counted, under the code iOS counts it
+     * under too, so the soak has data.
+     */
+    @Test
+    fun `a post-quantum reply with no tag is counted once and still connects as before`() = runTest {
+        installFakeKem()
+        recordReports()
+        val pk = upload()
+
+        val exchange = BirdoPqManager.performKeyExchange(context, response(), pk)
+
+        assertTrue("no tag is still the legacy path, not a refusal", exchange is PqExchange.Derived)
+        assertArrayEquals(serverPsk(unb64(pk), ciphertext, nonce), unb64(exchange.pskB64))
+        assertEquals(BirdoPqManager.Mode.BILATERAL, BirdoPqManager.modeFlow.value)
+        verify(exactly = 1) { RosenpassNative.deriveSharedPsk(any(), any(), any(), isNull()) }
+        verify(exactly = 1) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_confirm_missing", any(), any())
+        }
+        verify(exactly = 0) { FaultReporter.report(any(), "pq_key_mismatch", any(), any()) }
+        verify(exactly = 0) { FaultReporter.report(any(), "pq_abort_no_bilateral_psk", any(), any()) }
+    }
+
+    /** JSON `null` is no tag (review L2 of Desktop #476): counted the same, once per reply. */
+    @Test
+    fun `a null tag is counted as no tag, once per reply`() = runTest {
+        installFakeKem()
+        recordReports()
+        val nullTag = response().copy(pqKeyConfirmTag = JsonNull)
+
+        repeat(2) {
+            assertTrue(BirdoPqManager.performKeyExchange(context, nullTag, upload()) is PqExchange.Derived)
+        }
+
+        verify(exactly = 2) {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_confirm_missing", any(), any())
+        }
+    }
+
+    /**
+     * Only a reply that reaches the tag and has none is counted: a matching
+     * tag is not, and neither is a reply refused before its tag is read
+     * (that one is reported under its own refusal, as before).
+     */
+    @Test
+    fun `a reply with a matching tag, or refused before its tag, is not counted`() = runTest {
+        installFakeKem()
+        recordReports()
+        val pk = upload()
+
+        val exchange = BirdoPqManager.performKeyExchange(context, tagged(b64(serverTag(unb64(pk), ciphertext, nonce))), pk)
+        val refused = BirdoPqManager.performKeyExchange(
+            context,
+            response().copy(rosenpassEndpoint = b64(ByteArray(64) { 0x2a })),
+            upload(),
+        )
+
+        assertTrue(exchange is PqExchange.Derived)
+        assertEquals(PqExchange.Failed, refused)
+        verify(exactly = 1) { FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_nonce_out_of_bounds", any(), any()) }
+        verify(exactly = 0) { FaultReporter.report(any(), "pq_key_confirm_missing", any(), any()) }
+    }
+
+    /** A tag that does not match, or is not a tag, is the hard mismatch it was: never counted as missing. */
+    @Test
+    fun `a mismatch is still reported as a mismatch and never counted as missing`() = runTest {
+        installFakeKem()
+        recordReports()
+        val pk = upload()
+        val forAnotherKey = tagged(b64(serverTag(fakeKeypair().publicKey, ciphertext, nonce)))
+
+        assertEquals(PqExchange.KeyMismatch, BirdoPqManager.performKeyExchange(context, forAnotherKey, pk))
+        assertEquals(PqExchange.KeyMismatch, BirdoPqManager.performKeyExchange(context, tagged("not-a-tag"), upload()))
+
+        verify(exactly = 1) { FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_mismatch", any(), any()) }
+        verify(exactly = 1) { FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_confirm_not_a_tag", any(), any()) }
+        verify(exactly = 0) { FaultReporter.report(any(), "pq_key_confirm_missing", any(), any()) }
+    }
+
+    /**
+     * What the count puts in the diagnostics (the opt-in crash reports): the
+     * code under the quantum path and one fixed sentence, the same for every
+     * reply, with no throwable. Nothing from the reply (key, ciphertext,
+     * nonce, PSK), no digit, nothing about a server or an account: what the
+     * reports add up to is a number per code, and nothing else.
+     */
+    @Test
+    fun `the no-tag count carries its code and a fixed sentence, nothing from the reply`() = runTest {
+        installFakeKem()
+        recordReports()
+        val messages = mutableListOf<String>()
+        every {
+            FaultReporter.report(FaultReporter.PATH_QUANTUM, "pq_key_confirm_missing", capture(messages), isNull())
+        } just Runs
+        val seen = mutableListOf<String>()
+
+        for (n in listOf(nonce, ByteArray(32) { 0x11 })) {
+            val pk = upload()
+            val exchange = BirdoPqManager.performKeyExchange(context, response().copy(rosenpassEndpoint = b64(n)), pk)
+            assertTrue(exchange is PqExchange.Derived)
+            seen += listOf(pk, b64(n), b64(ciphertext), exchange.pskB64!!)
+        }
+
+        assertEquals("one count per reply", 2, messages.size)
+        assertEquals("the same sentence for every reply", 1, messages.toSet().size)
+        val message = messages.first()
+        assertTrue("a sentence, not an empty string", message.length > 20)
+        assertFalse("no digit: nothing counted, timed or numbered rides in the text", message.any { it.isDigit() })
+        for (value in seen) assertFalse("the reply leaked into the count", value in message)
+        verify(exactly = 0) { FaultReporter.report(any(), "pq_key_confirm_missing", any(), isNull(inverse = true)) }
+    }
+
     private companion object {
         /** FIPS 203 ML-KEM-1024: dk = dk_pke (1536) || ek (1568) || H(ek) (32) || z (32). */
         const val EK_OFFSET = 1536
