@@ -1724,9 +1724,19 @@ extension APIClient: DeletionTransport {
     }
 
     /// The refresh every other call runs on a 401, coalesced the same way.
+    ///
+    /// Review of #688, D4 (MR-2679): a renewal the server refused (a dead
+    /// refresh token, or none stored: `refreshTokens()`' `.unauthorized`) is
+    /// `DeletionStepUpFailure.sessionEnded`, so the dialog says to sign in
+    /// again. As `.unauthorized` it read "Incorrect password", also to an
+    /// account with no password, and no password was checked.
     func renewSessionForDeletion() async throws {
-        try await refreshActor.refresh { [weak self] in
-            try await self?.refreshTokens()
+        do {
+            try await refreshActor.refresh { [weak self] in
+                try await self?.refreshTokens()
+            }
+        } catch APIError.unauthorized {
+            throw DeletionStepUpFailure.sessionEnded
         }
     }
 }

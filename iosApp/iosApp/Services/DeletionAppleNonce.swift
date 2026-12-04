@@ -430,9 +430,7 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
                 ? "Apple could not confirm this Apple ID for this account. Nothing was deleted."
                 : "We could not confirm that it is you. Nothing was deleted."
         case .sessionEnded:
-            // Spec scaffold: what the dialog shows today (`mapDeleteError`'s
-            // `.unauthorized`). The fix replaces it.
-            return DeletionCopy.incorrectPassword
+            return "Nothing was deleted: your session has ended. Sign out, sign in again, then delete your account."
         }
     }
 }
@@ -501,6 +499,8 @@ protocol DeletionTransport: Sendable {
     func accessTokenStoredNow() -> String?
     func sendDeletionRequest(_ request: URLRequest) async throws -> DeletionHTTPAnswer
     /// Renew the session's access token, as every other call does on a 401.
+    /// Throws `DeletionStepUpFailure.sessionEnded` when the server refused
+    /// the renewal (review of #688, D4).
     func renewSessionForDeletion() async throws
 }
 
