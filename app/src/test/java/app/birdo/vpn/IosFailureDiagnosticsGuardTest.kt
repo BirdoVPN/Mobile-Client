@@ -117,6 +117,34 @@ class IosFailureDiagnosticsGuardTest {
     }
 
     /**
+     * MR-2674 (prep for the key-confirm floor, which is HELD): a post-quantum
+     * answer with no key-confirmation tag is counted, and ONLY counted. The
+     * decision (`DialFailure(plan:)`) is pinned by PQFailureTests and
+     * FailureCountsTests; this pins the wiring they cannot see: the count is
+     * taken once the plan says derive and the pair is in hand, before the
+     * native call, and the block does nothing but count, so the answer is
+     * derived unchecked exactly as before. Android counts the same answer
+     * under the same code (BirdoPqManagerTest).
+     */
+    @Test
+    fun `iOS counts a post-quantum answer with no key-confirmation tag, and only counts it`() {
+        val pq = source("$ios/Services/BirdoPQManager.swift")
+        val decap = pq.substringAfter("func tryDecapsulate(").substringBefore("\n    }\n")
+        val count = "        if let noTag = DialFailure(plan: plan) {\n" +
+            "            FailureCounts.shared.record(noTag)\n" +
+            "        }\n"
+        val counted = decap.indexOf(count)
+        assertTrue("tryDecapsulate does not count an answer with no tag", counted >= 0)
+        assertEquals("counted more than once per answer", 1, Regex(Regex.escape(count)).findAll(decap).count())
+        val inHand = decap.indexOf("guard let kp = handedOff else {")
+        assertTrue("after the plan said derive and the pair is in hand", inHand in 0 until counted)
+        assertTrue("before the native derivation", counted < decap.indexOf("birdo_pq_derive_psk("))
+        assertTrue("the counts keep the code", "case pqKeyConfirmMissing = \"pq_key_confirm_missing\"" in store)
+        val android = source("app/src/main/java/app/birdo/vpn/service/BirdoPqManager.kt")
+        assertTrue("Android counts it under the same code", "\"pq_key_confirm_missing\"" in android)
+    }
+
+    /**
      * MR-2597 review L1: iOS says the same sentence as Android
      * (SessionCopy.PQ_KEY_MISMATCH) and Desktop for a key mismatch, with the
      * code, and never the "turn off Quantum Protection" of the other PQ
@@ -198,9 +226,10 @@ class IosFailureDiagnosticsGuardTest {
         assertTrue("the store itself was not found by the walk", storePath in appSources)
         assertTrue("the walk misses the PacketTunnel extension", appSources.keys.any { it.startsWith("iosApp/PacketTunnel/") })
         assertEquals(emptyList<String>(), FailureDiagnosticsRules.appViolations(appSources - storePath))
-        // Recording: one helper and the never-handshook verdict. Reading: Copy Diagnostics only.
+        // Recording: one helper, the never-handshook verdict and (MR-2674) the
+        // no-tag count in BirdoPQManager. Reading: Copy Diagnostics only.
         val others = (appSources - storePath).values
-        assertEquals("FailureCounts.shared.record( call sites", 2, others.sumOf { Regex("""FailureCounts\.shared\.record\(""").findAll(it).count() })
+        assertEquals("FailureCounts.shared.record( call sites", 3, others.sumOf { Regex("""FailureCounts\.shared\.record\(""").findAll(it).count() })
         assertEquals("FailureCounts.shared.takeReport() call sites", 1, others.sumOf { Regex("""FailureCounts\.shared\.takeReport\(\)""").findAll(it).count() })
     }
 
