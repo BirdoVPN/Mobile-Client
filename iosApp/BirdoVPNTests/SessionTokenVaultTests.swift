@@ -571,12 +571,12 @@ final class SessionTokenVaultTests: XCTestCase {
         XCTAssertTrue(late.contains("signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
         XCTAssertFalse(late.contains("logout(bearerToken:"), "the late revoke presents a bearer")
         // P4: signed out because nothing durable could fence the spent token:
-        // the dropped pair is revoked with ITS OWN tokens (never the stored
-        // ones: #666's Android M1), with no refresh (MR-2532), and the caller
-        // signs out.
+        // the dropped pair is revoked with ITS OWN refresh token (never the
+        // stored ones: #666's Android M1; never its bearer: #666 review I1,
+        // MR-2683), with no refresh (MR-2532), and the caller signs out.
         let dropped = refresh[signedOut.upperBound...]
-        XCTAssertTrue(dropped.contains("let dropped = tokens.accessToken"))
-        XCTAssertTrue(dropped.contains("signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))"))
+        XCTAssertTrue(dropped.contains("signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
+        XCTAssertFalse(dropped.contains("tokens.accessToken"), "the dropped pair is revoked with its bearer")
         XCTAssertTrue(dropped.contains("throw APIError.unauthorized"))
         XCTAssertFalse(dropped.contains("keychain.accessToken") || dropped.contains("keychain.refreshToken"),
                        "the dropped pair is revoked with the stored token")
