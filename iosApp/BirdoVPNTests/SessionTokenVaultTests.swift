@@ -225,6 +225,30 @@ final class SessionTokenVaultTests: XCTestCase {
         XCTAssertTrue(keychain.writes.isEmpty)
     }
 
+    /// #693 review N2. The sign-out's generation bump has landed
+    /// (`sessionEnded`), and the keychain still cannot be read. Unfenced, the
+    /// vault could not tell the signed-out session's token from a new
+    /// sign-in's and answered `.replaced`: the rotated pair, a live session
+    /// nobody holds, was never revoked. The wipe's fence says the session the
+    /// rotation renewed has ended, so the pair is the late revoke's. The fence
+    /// cannot hide a new sign-in: one is stored only when its refresh token
+    /// reads back (`save`), and that clears the fence.
+    func testARotationAnsweredAfterAnUnverifiedSignOutIsEndedNotReplaced() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        keychain.failLookups = true
+        let vault = SessionTokenVault(fence: fence)
+        vault.clear(in: keychain)
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0,
+                                          sessionEnded: true, in: keychain),
+                       .ended, "a rotation of the signed-out session is kept alive on the server, never revoked")
+        XCTAssertTrue(keychain.writes.isEmpty, "a rotation wrote into a signed-out session")
+
+        // A sign-in that cannot read back is not stored, and the fence stays.
+        XCTAssertFalse(vault.save(accessToken: a2, refreshToken: r2, email: nil, in: keychain))
+        XCTAssertTrue(fence.isSet, "a sign-in that never read back cleared the fence")
+    }
+
     func testASignInReplacesAFencedSession() {
         let fence = MemoryFence()
         let keychain = signedIn()
