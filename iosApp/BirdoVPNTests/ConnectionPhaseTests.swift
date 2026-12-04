@@ -299,6 +299,34 @@ final class ConnectionPhaseTests: XCTestCase {
         XCTAssertTrue(arm.contains("ruleAlreadyArmed: ruleAlreadyArmed,"), "the verdict ignores the armed rule")
     }
 
+    /// Review of #689, I6 (MR-2680): the arm reads `isRebuildingLive` again
+    /// when its 15 s window ends, for the verdict (`HandshakeArm`, pure in
+    /// LiveRebuildTests), with no suspension between that read and what the
+    /// verdict does; a rebuild in flight then gets no teardown, no retry on
+    /// another relay and no message from the arm.
+    func testTheArmReadsTheLiveRebuildAgainWhenItsWindowEnds() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let arm = slice(vm, from: "private func armKillSwitchAfterHandshake(", to: "\n    }\n")
+        guard let loop = arm.range(of: "for _ in 0..<HandshakeArm.polls {"),
+              let verdict = arm.range(of: "switch HandshakeArm.noHandshakeOutcome("),
+              let read = arm.range(of: "liveRebuildInFlight: isRebuildingLive,"),
+              let owned = arm.range(of: "case .liveRebuildInFlight:"),
+              let failClosed = arm.range(of: "case .keepSessionFailClosed:"),
+              let failOpen = arm.range(of: "case .tearDownFailOpen:") else {
+            return XCTFail("the arm's verdict does not read isRebuildingLive when its window ends")
+        }
+        XCTAssertLessThan(loop.upperBound, verdict.lowerBound)
+        XCTAssertLessThan(verdict.lowerBound, read.lowerBound, "isRebuildingLive is read before the window ends")
+        XCTAssertFalse(arm[read.upperBound..<failOpen.lowerBound].contains("await"),
+                       "a suspension between the read and the verdict reopens the window")
+        XCTAssertLessThan(owned.upperBound, failClosed.lowerBound)
+        let ownedBody = arm[owned.upperBound..<failClosed.lowerBound]
+        for forbidden in ["retryOnAnotherRelay(", "vpnManager.disconnect()", "releaseServerSlot()",
+                          "resetSessionState()", "error = "] {
+            XCTAssertFalse(ownedBody.contains(forbidden), "a live rebuild's session gets \(forbidden) from the arm")
+        }
+    }
+
     /// Review of #634: reapplySettings keeps a change the tunnel cannot take
     /// now, and the kept change is applied after a proven handshake and after
     /// a live rebuild; the app's own dial or disconnect drops it.

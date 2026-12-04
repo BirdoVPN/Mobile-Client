@@ -492,7 +492,11 @@ enum HandshakeArm {
     /// nothing at all, so it is answered before anything is decided about the
     /// peer. A session whose rule is already armed (`ruleAlreadyArmed`) never
     /// reaches the fail-open, however long it waited.
+    ///
+    /// - Parameter liveRebuildInFlight: `isRebuildingLive`, read when the
+    ///   window ends (review of #689, I6; MR-2680). Spec scaffold: not yet read.
     static func noHandshakeOutcome(ruleAlreadyArmed: Bool,
+                                   liveRebuildInFlight: Bool,
                                    elapsed: Duration,
                                    window: Duration) -> HandshakeArmOutcome {
         if elapsed < window { return .inconclusive }
@@ -544,6 +548,12 @@ enum HandshakeArmOutcome: Equatable {
     /// `CancellationError` the caller's `try?` eats). It has proved nothing, so
     /// it decides nothing: no teardown, and no message claiming a verdict.
     case inconclusive
+    /// Review of #689, I6 (MR-2680): a live rebuild (a switch, a settings
+    /// change, a switch's retry) began inside this window and is still
+    /// running. It owns the session's handshake wait for its swap, and the
+    /// revert (and a switch's one retry) when the new peer stays silent. This
+    /// arm decides nothing: no teardown, no retry on another relay, no message.
+    case liveRebuildInFlight
 }
 
 /// #351 / #336 — the ONE "may a dial start right now?" decision, so the five

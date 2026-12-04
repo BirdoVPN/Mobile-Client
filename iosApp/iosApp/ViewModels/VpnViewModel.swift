@@ -1174,8 +1174,12 @@ final class VpnViewModel: ObservableObject {
             }
         }
         guard isConnected else { return }
+        // Review of #689, I6 (MR-2680): the guard at the top ran 15 s ago. A
+        // live switch or settings change tapped inside the window is read
+        // HERE, with no suspension point before the verdict acts on it.
         switch HandshakeArm.noHandshakeOutcome(
             ruleAlreadyArmed: ruleAlreadyArmed,
+            liveRebuildInFlight: isRebuildingLive,
             elapsed: startedAt.duration(to: ContinuousClock.now),
             window: .milliseconds(HandshakeArm.windowMs)
         ) {
@@ -1184,6 +1188,13 @@ final class VpnViewModel: ObservableObject {
             // nothing about this peer. Decide nothing: no teardown, and no
             // message claiming a verdict. Whatever cancelled it owns the state.
             debugLog("[VpnViewModel] handshake arm ended before its window — no verdict, session left alone")
+
+        case .liveRebuildInFlight:
+            // MR-2680: a live rebuild began inside the window and owns the
+            // session now: its own handshake wait, its revert, and a switch's
+            // one retry. No teardown here, and no retry on another relay that
+            // would stop the tunnel under it or spend the shared budget first.
+            debugLog("[VpnViewModel] handshake arm ended during a live rebuild — the rebuild decides")
 
         case .keepSessionFailClosed:
             // #351. This is the OLD peer a revert put back on a session that
