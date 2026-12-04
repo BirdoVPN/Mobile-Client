@@ -1203,11 +1203,13 @@ final class VpnViewModel: ObservableObject {
             debugLog("[VpnViewModel] handshake arm ended before its window — no verdict, session left alone")
 
         case .liveRebuildInFlight:
-            // MR-2680: a live rebuild was running when the window ended, and
-            // it decided the session: its own handshake wait, its revert, and
-            // a switch's one retry. No teardown here, and no retry on another
-            // relay that would stop the tunnel under it or spend the shared
-            // budget first.
+            // MR-2680: a live rebuild is still running at the bound, or one
+            // that ran past the window changed the peer under the session
+            // (#696 review F1), and it decides the session: its own handshake
+            // wait, its revert, and a switch's one retry. No teardown here, and
+            // no retry on another relay that would stop the tunnel under it or
+            // spend the shared budget first. A rebuild that swapped nothing
+            // does not land here: the arm's own verdict stands.
             debugLog("[VpnViewModel] handshake arm ended during a live rebuild — the rebuild decides")
 
         case .keepSessionFailClosed:

@@ -457,7 +457,15 @@ enum HandshakeArm {
         pass < polls || (liveRebuildInFlight && pass < polls + rebuildOverrunPolls)
     }
 
-    /// Does a live rebuild own the arm's verdict? (#696 review F1.)
+    /// Does a live rebuild own the arm's verdict? (#696 review F1.) Yes while
+    /// one runs: the arm never tears a session down under it. Once it has
+    /// ended, only if it changed the peer under the session after the window
+    /// ended: its swap and its revert both reset the handshake latch, and
+    /// then the rebuild (its own handshake wait, its revert, a restored
+    /// peer's `.connected` arm) decides. A rebuild that swapped nothing
+    /// (`.nothing`, `.releaseNewKey`: /connect failed or was refused, the
+    /// route was not confirmed) leaves the fresh dial's own peer, and no
+    /// `.connected` starts another arm, so the arm's verdict stands.
     ///
     /// - Parameters:
     ///   - runningNow: a live rebuild is running at the verdict.
@@ -465,20 +473,24 @@ enum HandshakeArm {
     ///     ended with a rebuild running (the arm then sampled on), else nil.
     ///   - peerNow: the latch's session at the verdict.
     static func liveRebuildOwnsVerdict(runningNow: Bool, peerWhenWindowEnded: Int?, peerNow: Int) -> Bool {
-        // Scaffold (spec first): main's reading, any rebuild past the window.
-        runningNow || peerWhenWindowEnded != nil
+        if runningNow { return true }
+        guard let peerWhenWindowEnded else { return false }
+        return peerNow != peerWhenWindowEnded
     }
 
     /// May a live rebuild's `.commitNew` arm the on-demand rule itself?
-    /// (#696 review F2.)
+    /// (#696 review F2.) Only when it is not armed yet: a fresh dial's, whose
+    /// arm ended at its bound before the commit, or sampled a stale zero
+    /// inside the commit. The new peer's handshake is the arm's own proof, so
+    /// the commit arms under the arm's own guard (`mayArmRule`); an armed rule
+    /// (any other session) is left as it is.
     ///
     /// - Parameters:
     ///   - ruleArmed: the profile already holds an armed on-demand Connect rule
     ///     (`KillSwitchSystemState.redialsOnDrop`).
     ///   - sessionUp, tearingDownForRedial: as for `mayArmRule`.
     static func commitArmsRule(ruleArmed: Bool, sessionUp: Bool, tearingDownForRedial: Bool) -> Bool {
-        // Scaffold (spec first): main's rebuild never arms the rule.
-        false
+        !ruleArmed && mayArmRule(sessionUp: sessionUp, tearingDownForRedial: tearingDownForRedial)
     }
 
     /// Does this follow-up leave a peer that this client RESTORED on the live
@@ -531,11 +543,12 @@ enum HandshakeArm {
     /// peer. A session whose rule is already armed (`ruleAlreadyArmed`) never
     /// reaches the fail-open, however long it waited.
     ///
-    /// - Parameter liveRebuildInFlight: a live rebuild was running when the
-    ///   window ended (the arm then sampled on until it ended, `keepsSampling`),
-    ///   or still is (review of #689, I6; MR-2680). That rebuild owns the
-    ///   session's handshake wait, its revert and a switch's one retry, for a
-    ///   fresh dial and an armed session alike: the arm decides nothing.
+    /// - Parameter liveRebuildInFlight: a live rebuild owns the verdict
+    ///   (`liveRebuildOwnsVerdict`): one is still running, or one the arm
+    ///   sampled on past its window for (`keepsSampling`) changed the peer
+    ///   (review of #689, I6; MR-2680; #696 review F1). It owns the session's
+    ///   handshake wait, its revert and a switch's one retry, for a fresh dial
+    ///   and an armed session alike: the arm decides nothing.
     static func noHandshakeOutcome(ruleAlreadyArmed: Bool,
                                    liveRebuildInFlight: Bool,
                                    elapsed: Duration,
@@ -560,10 +573,10 @@ enum HandshakeArm {
     /// until the breaker failed it open.
     ///
     /// A LIVE rebuild is deliberately not a reason to skip: it keeps the
-    /// session and never arms the rule itself (`finishRebuild`'s
-    /// `.commitNew`), so an arm still waiting for a fresh dial's first
-    /// handshake when a switch or a settings change began is the only thing
-    /// that will ever arm that session's rule.
+    /// session, and its `.commitNew` arms the rule only when the arm did not
+    /// (`commitArmsRule`, #696 review F2), so an arm still waiting for a fresh
+    /// dial's first handshake when a switch or a settings change began must
+    /// still arm on any proof it sees.
     static func mayArmRule(sessionUp: Bool, tearingDownForRedial: Bool) -> Bool {
         sessionUp && !tearingDownForRedial
     }
@@ -593,9 +606,10 @@ enum HandshakeArmOutcome: Equatable {
     /// Review of #689, I6 (MR-2680): a live rebuild (a switch, a settings
     /// change, a switch's retry) began inside this window and was still
     /// running when it ended. The arm sampled on until the rebuild ended (it
-    /// arms the rule on the rebuild's proof), but the rebuild owns the
-    /// session's handshake wait, its revert and a switch's one retry. This
-    /// arm decides nothing: no teardown, no retry on another relay, no message.
+    /// arms the rule on the rebuild's proof). If the rebuild is still running,
+    /// or changed the peer (#696 review F1), it owns the session's handshake
+    /// wait, its revert and a switch's one retry. This arm decides nothing:
+    /// no teardown, no retry on another relay, no message.
     case liveRebuildInFlight
 }
 
