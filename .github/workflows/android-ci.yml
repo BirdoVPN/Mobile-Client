@@ -268,7 +268,8 @@ jobs:
       # and the APK/AAB check that Play Billing's log uploader stays removed
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
-      # (MR-2536).
+      # (MR-2536), and the build asc-create-version.yml attaches to a version,
+      # which runs only by hand (MR-2691).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -276,6 +277,7 @@ jobs:
           bash scripts/tests/check_instrumentation_result_test.sh
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
+          python3 scripts/tests/asc_create_version_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
           bash .github/scripts/gradlew-offline-first-test.sh
 
