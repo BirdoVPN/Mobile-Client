@@ -569,6 +569,12 @@ struct DeletionHoldNamed: Error, Sendable {
     let answer: DeletionHoldAnswer
 }
 
+/// Review of #695, L2 (MR-2679): the hold request's own check refused it, a
+/// 401 from the handler (`DeletionWire.isHandlersRefusal`: the password
+/// check), told apart from the JWT guard's 401 and a refused renewal, which
+/// reach the caller as `APIError.unauthorized`: an ended session.
+struct DeletionHoldPasswordRefusal: Error, Equatable, Sendable {}
+
 /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): a deletion-hold
 /// request of the Sign Out flow (the confirmation's list read, Profile's check
 /// before Sign out, the cancel-first and the read after it) that was not sent
