@@ -336,11 +336,15 @@ final class PQFailureTests: XCTestCase {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let url = root.appendingPathComponent("iosApp/Services/BirdoPQManager.swift")
         let manager = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
-        guard let checked = manager.range(of: "let checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)"),
+        guard let checked = manager.range(of: "checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)"),
               let handed = manager.range(of: "Self.withTagBytes(checkedTag)") else {
             return XCTFail("the native derivation is handed a tag that was not checked")
         }
         XCTAssertLessThan(checked.lowerBound, handed.lowerBound)
+        // #697 review N2: its refusal is logged as the plan's are.
+        XCTAssertTrue(manager[checked.upperBound..<handed.lowerBound].prefix(260)
+                        .contains("debugLog(\"BirdoPQ: bilateral PQ aborted (%@)\""),
+                      "a tag refused before the native call leaves no trace in DEBUG builds")
         XCTAssertFalse(manager.contains("Self.withTagBytes(confirmTag)"))
         guard let start = manager.range(of: "private static func withTagBytes<R>("),
               let end = manager.range(of: "\n    }\n", range: start.upperBound..<manager.endIndex) else {

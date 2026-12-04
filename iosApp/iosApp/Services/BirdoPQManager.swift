@@ -239,7 +239,14 @@ final class BirdoPQManager: @unchecked Sendable {
         // MR-2682 (review of #686, I3): only no tag reaches the native call as
         // (NULL, 0); a tag of any length but BIRDO_PQ_CONFIRM_TAG_LEN is a
         // mismatch here. Unreachable today (the plan decodes exactly 32 bytes).
-        let checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)
+        // Logged as the plan's refusals are (#697 review N2).
+        let checkedTag: Data?
+        do {
+            checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)
+        } catch {
+            debugLog("BirdoPQ: bilateral PQ aborted (%@)", (error as? PQFailure)?.code ?? "unknown")
+            throw error
+        }
 
         // MR-2674 (prep): an answer with no key-confirmation tag is derived
         // without the check, exactly as before, and only counted, so the soak
@@ -302,6 +309,13 @@ final class BirdoPQManager: @unchecked Sendable {
     /// (`BirdoPQKeyConfirmTag.forDerivation`), so its bytes have an address;
     /// an empty `Data`, whose base address can be nil, would have gone out as
     /// (NULL, count), the unchecked path. Anything else stops here.
+    ///
+    /// `precondition`, not `assert` (#697 review N1): it traps in Release
+    /// builds too, in the app's process. It is unreachable: `forDerivation`
+    /// is the only way in (PQFailureTests pins the call site), and it throws
+    /// `.keyMismatch` first. If it were ever reached, stopping is the
+    /// fail-closed answer: an empty tag would go out as (NULL, 0), the
+    /// unchecked derivation.
     private static func withTagBytes<R>(_ tag: Data?, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
         guard let tag else { return body(nil, 0) }
         precondition(tag.count == Int(BIRDO_PQ_CONFIRM_TAG_LEN), "a key-confirmation tag of the wrong length")
