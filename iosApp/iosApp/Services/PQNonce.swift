@@ -70,6 +70,12 @@ enum BirdoPQKeyConfirmTag {
             return .tag(tag)
         }
     }
+
+    /// MR-2682 (review of #686, I3): the tag as `birdo_pq_derive_psk` may
+    /// take it. Spec scaffold: hands any tag on, as main does.
+    static func forDerivation(_ tag: Data?) throws -> Data? {
+        tag
+    }
 }
 
 /// The Base64 rule the nonce and the tag share: what Rust's `base64` STANDARD
