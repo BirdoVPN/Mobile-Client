@@ -171,7 +171,7 @@ final class SessionEndFenceTests: XCTestCase {
               let sent = confirm.range(of: "api.rotateNumberConfirm("),
               let committed = confirm.range(of: "sentFrom: session, current: authVM.sessionEpoch)"),
               // #666 review I1 (MR-2683): the dropped pair's own refresh
-              // token, never its bearer: it ends exactly that session (web #960).
+              // token, never its bearer: it never ends a later sign-in (web #960).
               let revoke = confirm.range(of: "await api.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken))") else {
             return XCTFail("the rotation's commit is not fenced by the session the confirm was sent from")
         }

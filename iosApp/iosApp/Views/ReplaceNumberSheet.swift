@@ -149,7 +149,9 @@ final class ReplaceNumberModel: ObservableObject {
                 // refused write: it is the way back in. MR-2532: revoked with
                 // the new pair's OWN refresh token, never a refresh (`signOut`),
                 // and bearer-free (#666 review I1, MR-2683): the refresh token
-                // ends exactly that session (web #960).
+                // ends that session, its sign-in's successor and the device's
+                // older sign-ins, never a later sign-in (web #960); the bearer
+                // would end the account's whole lineage on the device.
                 let api = self.api
                 Task.detached { await api.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken)) }
             }

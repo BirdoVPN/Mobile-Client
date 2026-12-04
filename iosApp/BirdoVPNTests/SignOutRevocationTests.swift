@@ -174,8 +174,8 @@ final class SignOutRevocationTests: XCTestCase {
         XCTAssertTrue(ended.contains(
             "await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
         // P4: the dropped pair's OWN refresh token, never the stored ones, and
-        // never its bearer (#666 review I1, MR-2683): the refresh token ends
-        // exactly that session (web #960).
+        // never its bearer (#666 review I1, MR-2683): the refresh token never
+        // ends a later sign-in (web #960).
         XCTAssertTrue(signedOut.contains(
             "await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
         XCTAssertFalse(signedOut.contains("tokens.accessToken"), "the dropped pair is revoked with its bearer")

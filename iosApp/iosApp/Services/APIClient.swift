@@ -1323,8 +1323,10 @@ final class APIClient: @unchecked Sendable {
             // ends now rather than risk presenting it after a relaunch. The
             // dropped pair is revoked with ITS OWN refresh token, never the
             // stored ones (#666's Android M1), with no refresh (MR-2532), and
-            // bearer-free (#666 review I1, MR-2683): the refresh token ends
-            // exactly that session (web #960), as `.ended`'s revoke does.
+            // bearer-free (#666 review I1, MR-2683), as `.ended`'s revoke is:
+            // the refresh token ends that session, its sign-in's successor and
+            // the device's older sign-ins, never a later sign-in (web #960);
+            // the bearer would end the account's whole lineage on the device.
             Task.detached { [weak self] in
                 await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))
             }
