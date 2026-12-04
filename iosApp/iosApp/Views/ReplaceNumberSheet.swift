@@ -147,10 +147,11 @@ final class ReplaceNumberModel: ObservableObject {
                 // stored, and the new session must not outlive the sign-out on
                 // the server either. The number is shown again, as for a
                 // refused write: it is the way back in. MR-2532: revoked with
-                // the new pair's OWN tokens, never a refresh (`signOut`).
+                // the new pair's OWN refresh token, never a refresh (`signOut`),
+                // and bearer-free (#666 review I1, MR-2683): the refresh token
+                // ends exactly that session (web #960).
                 let api = self.api
-                let access = tokens.accessToken
-                Task.detached { await api.signOut(SignOutTokens(accessToken: access, refreshToken: tokens.refreshToken)) }
+                Task.detached { await api.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken)) }
             }
             // MR-2539: the stored pair is a new session, as a sign-in's is
             // (`completeAuthentication`), so the refresh wait, backoff step and

@@ -1322,12 +1322,12 @@ final class APIClient: @unchecked Sendable {
         case .signedOut:
             // P4: nothing durable could fence the spent token, so the session
             // ends now rather than risk presenting it after a relaunch. The
-            // dropped pair is revoked with ITS OWN tokens, never the stored
-            // ones (#666's Android M1), with no refresh (MR-2532): the bearer
-            // while it is usable, its refresh token on a 401.
-            let dropped = tokens.accessToken
+            // dropped pair is revoked with ITS OWN refresh token, never the
+            // stored ones (#666's Android M1), with no refresh (MR-2532), and
+            // bearer-free (#666 review I1, MR-2683): the refresh token ends
+            // exactly that session (web #960), as `.ended`'s revoke does.
             Task.detached { [weak self] in
-                await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))
+                await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))
             }
             throw APIError.unauthorized
         }
