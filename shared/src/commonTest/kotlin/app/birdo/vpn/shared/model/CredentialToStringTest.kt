@@ -1,5 +1,6 @@
 package app.birdo.vpn.shared.model
 
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -35,6 +36,8 @@ class CredentialToStringTest {
         "xray-short-id-456",
         "pq-ciphertext-789",
         "attestation-nonce-abc",
+        // MR-2597: public by design, still never printed.
+        "pq-confirm-tag-000",
     )
 
     private val tokens = TokenPair(accessToken = "access-secret-abc", refreshToken = "refresh-secret-def")
@@ -192,6 +195,7 @@ class CredentialToStringTest {
             xrayUuid = "xray-uuid-123",
             xrayShortId = "xray-short-id-456",
             rosenpassPublicKey = "pq-ciphertext-789",
+            pqKeyConfirmTag = JsonPrimitive("pq-confirm-tag-000"),
         )
         assertNoSecret(single.toString())
         assertTrue(single.toString().contains("endpoint=203.0.113.7:51820"), "ConnectResponse lost endpoint")
@@ -205,6 +209,7 @@ class CredentialToStringTest {
             xrayUuid = "xray-uuid-123",
             xrayShortId = "xray-short-id-456",
             rosenpassPublicKey = "pq-ciphertext-789",
+            pqKeyConfirmTag = JsonPrimitive("pq-confirm-tag-000"),
         )
         assertNoSecret(multi.toString())
         assertTrue(multi.toString().contains("keyId=key-1"), "MultiHopConnectResponse lost keyId")

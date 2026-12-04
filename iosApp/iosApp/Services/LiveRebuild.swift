@@ -303,6 +303,26 @@ enum LiveRebuildFollowUp: Equatable {
     /// FAIL CLOSED: keep the session and the armed rule; the heartbeat / breaker
     /// own recovery, the user is told traffic is blocked until then.
     case stayFailedClosed(persistedProfileIsOld: Bool)
+
+    /// MR-2373, review of #674 L2: whether the NEW peer is the session once
+    /// this follow-up has run, so the session's BirdoShield gate becomes the
+    /// one the NEW request was built under (`VPNConnectionConfig.dialedShieldGate`).
+    /// `VpnViewModel.finishRebuild` reads it; it never sets the gate by hand.
+    ///
+    /// Exhaustive on purpose (no `default`): a follow-up added later cannot
+    /// compile until someone has decided whose session it leaves.
+    var sessionIsNewPeer: Bool {
+        switch self {
+        // The new peer handshaked; the OS re-dials the persisted NEW profile
+        // under the still-armed rule; or the restore failed with the NEW
+        // profile persisted, and the new key is adopted.
+        case .commitNew, .handOffToOnDemandRedial, .stayFailedClosed(persistedProfileIsOld: false):
+            return true
+        // Nothing was swapped, or the OLD profile is back (or still persisted).
+        case .nothing, .releaseNewKey, .revertToOld, .stayFailedClosed(persistedProfileIsOld: true):
+            return false
+        }
+    }
 }
 
 enum LiveRebuildDirective: Equatable {
@@ -658,4 +678,135 @@ enum RedialTeardownSite: String, CaseIterable {
     /// fresh dial never handshaked (A-H15 #549, widened by MR-2212). It held
     /// the flag since #549 without being listed here.
     case relayRetry
+}
+
+// MARK: - MR-2624: a live switch's one retry (owner, 2026-12-02)
+//
+// Here, not in RelayRetry.swift: that file is also compiled into the
+// PacketTunnel extension (MR-2524), which has none of this file's types.
+
+/// MR-2624: what an in-place live rebuild (`VpnViewModel.rebuildLive`) was
+/// started for. Only a switch the user made gets the one retry
+/// (`LiveSwitchRetry.applies`): a settings change rebuilds the same route and
+/// is never a switch, and the retry's own rebuild never retries again.
+enum LiveRebuildCause: String, Equatable, Sendable, CaseIterable {
+    /// A tap on another server while connected (`VpnViewModel.selectServerLive`).
+    case serverSwitch
+    /// A settings change rebuilt the same route (`VpnViewModel.reapplySettings`).
+    case settingsReapply
+    /// The one retry of a switch whose new server never answered.
+    case switchRetry
+}
+
+/// MR-2624 (owner, 2026-12-02, "Retry once, same country"): a live IN-PLACE
+/// switch whose NEW server never answers its first handshake gets exactly ONE
+/// retry, on another eligible server in the SAME country as the server
+/// switched TO; never abroad. With nothing eligible there, no retry, and the
+/// switch ends as it did before: the previous location kept, with
+/// `revertedMessage`. The rule of a fresh connect (MR-2514), Desktop and
+/// Android (Mobile #675, MR-2595 L2).
+///
+/// Unlike Android, iOS swaps the previous peer back first
+/// (`LiveRebuildFollowUp.revertToOld`), and the retry starts from there:
+///   * its requests go through the tunnel, which needs a peer that answers;
+///   * it is an in-place rebuild like the switch itself, deferring the same
+///     key, so a retry server that is silent too is swapped back the same way.
+/// So the session never stops: with the kill switch ON the block holds from
+/// the no-answer through the retry, and with it OFF nothing is forced on
+/// (`directive`). And the server the session rides again is never the
+/// retry's target (`plan`).
+///
+/// Foundation-only, pinned by LiveSwitchRetryTests; `VpnViewModel` carries
+/// it out (`retrySilentSwitch`).
+enum LiveSwitchRetry {
+    /// The switch's ending when its new server did not answer and no retry
+    /// ran, or the retry's server did not answer either: today's words.
+    static let revertedMessage = "Couldn't reach that server. You're still connected to your previous location."
+
+    /// Does a live rebuild that ended on `event`, with the previous peer back
+    /// on the session, get the one retry? Only a single-hop switch the user
+    /// made whose NEW peer never answered. Not a refused swap (this device's
+    /// own failure, not a no-answer), not a settings change (never a switch),
+    /// not the retry itself (one only), never Multi-Hop (the pair is the
+    /// user's to choose).
+    static func applies(after event: LiveRebuildEvent, cause: LiveRebuildCause, multiHop: Bool) -> Bool {
+        event == .newPeerSilent && cause == .serverSwitch && !multiHop
+    }
+
+    /// The retry's target, with the one allowance taken, or nil with the
+    /// allowance untouched: already spent, no `fresh` list (a list already
+    /// held is never used), or nothing qualifies.
+    ///
+    /// The rule is `RelayRetry.next`'s for a location the user picked,
+    /// whoever picked `switchedTo`: the same city first, then the best other
+    /// server in the same country, online and open to this plan; a server
+    /// the fresh list no longer carries keeps its country from `cached`, the
+    /// list the switch was chosen from. Never `current`, the server the
+    /// session rides again: staying there is what the switch's ending gives.
+    static func plan<S: RelayRetryCandidate>(after switchedTo: String, leaving current: String?,
+                                             fresh: [S]?, cached: [S]?,
+                                             budget: inout RelayRetryBudget) -> RelayRetry.Choice<S>? {
+        guard let fresh else { return nil }
+        let others = fresh.filter { $0.id != current }
+        let known = cached?.filter { $0.id != current }
+        return RelayRetry.plan(after: switchedTo, in: others, cached: known, origin: .user, budget: &budget)
+    }
+
+    /// Review of #689 (F2, F3): is the session up still the one the retry was
+    /// planned for, the previous peer the revert put back (`ridingKey`),
+    /// single-hop? A Multi-Hop dial or the heartbeat's move can replace it
+    /// inside the retry's list wait without moving the generation. Then the
+    /// retry neither dials (a pair rebuilt to one hop, a revert labelled with
+    /// the wrong server) nor speaks over whatever owns the session now.
+    static func ridesPlannedSession(activeKeyId: String?, ridingKey: String, multiHop: Bool) -> Bool {
+        activeKeyId == ridingKey && !multiHop
+    }
+
+    /// The table a rebuild's ending is read from. A user's switch and a
+    /// settings change keep `LiveRebuildPolicy` exactly. The retry never
+    /// stops the tunnel: where a switch would go disconnect-first (the
+    /// server does not know, or will not defer, the key the session rides),
+    /// the retry keeps the session on the previous peer and releases only a
+    /// key it minted.
+    static func directive(for event: LiveRebuildEvent, cause: LiveRebuildCause) -> LiveRebuildDirective {
+        let directive = LiveRebuildPolicy.directive(for: event)
+        guard cause == .switchRetry, case .legacyDisconnectFirst(let releaseNewKeyFirst) = directive else {
+            return directive
+        }
+        return .keepSession(releaseNewKeyFirst ? .releaseNewKey : .nothing)
+    }
+
+    /// The one line for the retry's decision: a count, a reach class or a
+    /// reason, never a server's id, name, city, country or address.
+    /// - Parameters:
+    ///   - alreadySpent: the allowance was spent before this decision.
+    ///   - listed: a fresh server list came in time.
+    ///   - sessionUp: the session could take a rebuild (nothing was planned
+    ///     when it could not).
+    static func logLine<S: RelayRetryCandidate>(for choice: RelayRetry.Choice<S>?, alreadySpent: Bool,
+                                                listed: Bool, sessionUp: Bool) -> String {
+        let head = "[RelayRetry] live switch, no handshake:"
+        if let choice { return "\(head) automatic retry 1 of 1 (\(choice.reach.rawValue))" }
+        if !sessionUp { return "\(head) the session cannot take a retry (0 of 1)" }
+        if alreadySpent { return "\(head) the automatic retry is spent (1 of 1)" }
+        if !listed { return "\(head) no fresh server list, no retry (0 of 1)" }
+        return "\(head) no server in its country qualifies (0 of 1)"
+    }
+}
+
+/// MR-2624: how many live-switch retries ran and how many answered, for the
+/// log. Counted when a retry ENDS, never when a disconnect, a sign-out or a
+/// deletion ended it first (Android #675, review L4). Memory only.
+struct LiveSwitchRetryCounts: Equatable, Sendable {
+    private(set) var made = 0
+    private(set) var answered = 0
+
+    init() {}
+
+    /// Count one retry that ended, and return the line that says so.
+    mutating func settle(answered didAnswer: Bool) -> String {
+        made += 1
+        if didAnswer { answered += 1 }
+        return "[RelayRetry] live switch retry ended: answered=\(didAnswer ? 1 : 0) (\(answered) of \(made) answered)"
+    }
 }

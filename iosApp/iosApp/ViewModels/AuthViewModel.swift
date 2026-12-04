@@ -178,10 +178,21 @@ final class AuthViewModel: ObservableObject {
     @Published private(set) var isSendingDeleteCode = false
     /// MR-179 hold fallback (birdo-web #883): the account's deletion on hold,
     /// from the hold request (202 / 409) or `GET /auth/pending-changes` (read
-    /// when Profile opens and when the app becomes active). The account is
-    /// NOT deleted: Profile shows when it will be, with Cancel. Nil for none.
-    @Published private(set) var pendingDeletion: PendingDeletion?
+    /// when Profile opens, when the app becomes active and before a sign-out
+    /// confirmation decides what to say). The account is NOT deleted: Profile
+    /// shows when it will be, with Cancel. Nil for none.
+    var pendingDeletion: PendingDeletion? { heldDeletion.pending }
+    /// The hold and whether THIS session filed it (its own 202), which decides
+    /// what signing out of this app does to it (`HeldDeletionRecord`). The
+    /// filed id is kept in the keychain with the session, so a cold start
+    /// still knows (`KeychainService.heldDeletionFiledHereId`).
+    @Published private(set) var heldDeletion = HeldDeletionRecord()
     @Published private(set) var isCancellingPendingDeletion = false
+    /// MR-2389: a list read has answered in this session, so "no hold" is
+    /// known rather than assumed (`HeldDeletionController.listAnswered`). The
+    /// deletion dialog's hold step says "signing out cancels the deletion"
+    /// only then.
+    @Published private(set) var heldDeletionListAnswered = false
     /// A cancel that failed, shown on the banner. Never a deletion error.
     @Published private(set) var pendingDeletionError: String?
     /// One-shot: a hold request was answered with a hold. ProfileView closes
@@ -326,8 +337,10 @@ final class AuthViewModel: ObservableObject {
         Task { [weak self, twoFactorCode] in
             guard let self else { return }
             do {
-                let pending = try await api.requestDeletionHold(password: password, twoFactorCode: twoFactorCode)
-                showDeletionHold(pending)
+                // A 202 was filed by this session; a 409 names one filed
+                // earlier, maybe on the website or another device.
+                let answer = try await api.requestDeletionHold(password: password, twoFactorCode: twoFactorCode)
+                showDeletionHold(answer.pending, filedHere: answer.filedHere)
             } catch let refusal as DeletionRefusal {
                 // Nothing was deleted. The 2FA prompt works as for a deletion.
                 switch refusal {
@@ -346,7 +359,8 @@ final class AuthViewModel: ObservableObject {
                 // A hold may exist but the answer did not name it: read the list.
                 await reloadPendingDeletion()
                 if let pending = pendingDeletion {
-                    showDeletionHold(pending)
+                    // A list read never says which session filed it.
+                    showDeletionHold(pending, filedHere: false)
                 } else {
                     deleteHoldError = Self.holdFailedMessage
                 }
@@ -374,9 +388,17 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// A filed hold: the banner carries it; the dialog closes (`deletionHoldFiled`).
-    private func showDeletionHold(_ pending: PendingDeletion) {
-        pendingDeletionEpoch += 1
-        pendingDeletion = pending
+    /// `filedHere` only for this session's own 202 (MR-179 hold origin): a 409
+    /// or a list read names a hold that may come from the website or another
+    /// device, which this app's sign-out may not cancel.
+    private func showDeletionHold(_ pending: PendingDeletion, filedHere: Bool) {
+        // Review of #632 (L2, Android #623): an answer naming a hold this
+        // session already cancelled is late, not a new hold. The list
+        // decides; nothing is claimed and the dialog stays as it is.
+        guard heldDeletions.show(filedHere ? .filed(pending) : .alreadyPending(pending)) else {
+            refreshPendingDeletion()
+            return
+        }
         pendingDeletionError = nil
         deleteError = nil
         deleteHoldError = nil
@@ -388,17 +410,50 @@ final class AuthViewModel: ObservableObject {
         deletionHoldFiled = false
     }
 
-    /// Bumped whenever this app itself changes the hold (filed, cancelled):
-    /// a list read that started before then is stale and must not put an old
-    /// hold back on screen (review of #616).
-    private var pendingDeletionEpoch = 0
+    /// MR-179 (hold origin): every read, write and cancel of the held deletion
+    /// goes through `HeldDeletionController` (read ordering, the single cancel
+    /// in flight, the keychain copy of the id this session filed).
+    /// `heldDeletion` and `isCancellingPendingDeletion` mirror it for the views.
+    /// Built first thing in `init` (`makeHeldDeletions`), never nil after.
+    private var heldDeletions: HeldDeletionController!
 
-    /// MR-179: re-read the deletion on hold. Called when Profile opens and
-    /// when the app becomes active. A hold the server cancelled by itself
-    /// (sign-out elsewhere, number rotation, a password or 2FA change) or
-    /// swept simply leaves the list: no error. A failure keeps what is shown;
-    /// a definitive 401 is the ordinary sign-out, never taken for a deletion.
-    /// Skipped while a cancel is in flight, whose own answer decides.
+    private func makeHeldDeletions() -> HeldDeletionController {
+        let api = self.api
+        let controller = HeldDeletionController(
+            server: HeldDeletionController.Server(
+                list: { try await api.pendingDeletion() },
+                cancel: { id in try await api.cancelPendingChange(id: id) },
+                // MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the
+                // Sign Out flow's read and cancel-first go once, with the
+                // access token on file read here (before the wipe), never
+                // through a refresh.
+                listForSignOut: { try await api.pendingDeletionForSignOut(bearer: api.storedAccessToken) },
+                cancelForSignOut: { id in
+                    try await api.cancelPendingChangeForSignOut(id: id, bearer: api.storedAccessToken)
+                }),
+            store: keychain,
+            endsSession: { [weak self] error in self?.logoutIfUnauthorized(error) ?? false },
+            isSignedIn: { [weak self] in self?.isLoggedIn ?? false })
+        controller.onChange = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            if heldDeletion != controller.record { heldDeletion = controller.record }
+            if isCancellingPendingDeletion != controller.isCancelling {
+                isCancellingPendingDeletion = controller.isCancelling
+            }
+            if heldDeletionListAnswered != controller.listAnswered {
+                heldDeletionListAnswered = controller.listAnswered
+            }
+        }
+        return controller
+    }
+
+    /// MR-179: re-read the deletion on hold. Called when Profile opens, when
+    /// the app becomes active and after a number rotation. A hold the server
+    /// cancelled by itself (sign-out elsewhere, number rotation, a password or
+    /// 2FA change) or swept simply leaves the list: no error. A failure keeps
+    /// what is shown; a definitive 401 is the ordinary sign-out, never taken
+    /// for a deletion. Skipped while a cancel is in flight, whose own answer
+    /// decides. An answer older than one already applied is dropped.
     func refreshPendingDeletion() {
         guard isLoggedIn, !isCancellingPendingDeletion else { return }
         pendingDeletionTask?.cancel()
@@ -407,44 +462,73 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
-    private func reloadPendingDeletion() async {
-        let epoch = pendingDeletionEpoch
-        do {
-            let listed = try await api.pendingDeletion()
-            guard !Task.isCancelled, isLoggedIn, epoch == pendingDeletionEpoch,
-                  !isCancellingPendingDeletion else { return }
-            pendingDeletion = listed
-        } catch {
-            logoutIfUnauthorized(error)
+    /// True when what is known is at least as fresh as the server's answer.
+    @discardableResult
+    private func reloadPendingDeletion() async -> Bool {
+        await heldDeletions.read()
+    }
+
+    /// MR-179 (hold origin): the list read a sign-out confirmation waits for
+    /// (`SignOutHold.check`, and the read after `prepareSignOut`'s
+    /// cancel-first). True when the server answered. MR-2589 (owner
+    /// 2026-11-24, "never refresh at sign-out"): sent once, never through a
+    /// refresh, and not sent without a usable access token, which reads as
+    /// "could not check".
+    func readHeldDeletionForSignOut() async -> Bool {
+        await heldDeletions.read(forSignOut: true)
+    }
+
+    /// The ordinary read, awaited (a 401 may refresh), after "Cancel deletion"
+    /// in a sign-out confirmation: the user stays signed in for that, as on
+    /// Desktop #475 (`cancelHeldDeletion(hold.id)` and its re-read).
+    func readHeldDeletion() async -> Bool {
+        await reloadPendingDeletion()
+    }
+
+    /// MR-179: cancel the deletion on hold (the Profile banner), then read the
+    /// list again. A 404 means it is already gone (cancelled elsewhere, or
+    /// applied). Once the cancel went through, a list read still in flight is
+    /// dropped, so it cannot bring the hold back.
+    func cancelPendingDeletion() {
+        guard let pending = pendingDeletion, !isCancellingPendingDeletion else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            switch await cancelHeldDeletion(id: pending.id) {
+            case .cancelled, .alreadyGone:
+                refreshPendingDeletion()
+            case .failed, .sessionEnded:
+                break
+            }
         }
     }
 
-    /// MR-179: cancel the deletion on hold. A 404 means it is already gone
-    /// (cancelled elsewhere, or applied): the list is read again. A list read
-    /// already in flight is dropped first, so it cannot bring the hold back.
-    func cancelPendingDeletion() {
-        guard let pending = pendingDeletion, !isCancellingPendingDeletion else { return }
-        pendingDeletionTask?.cancel()
-        pendingDeletionEpoch += 1
-        isCancellingPendingDeletion = true
+    /// The same cancel, awaited: the sign-out confirmations' "Cancel deletion"
+    /// and, `forSignOut`, the cancel a sign-out makes first for a hold filed
+    /// here (`SignOutHold.prepareSignOut`). One at a time: a second call for
+    /// the same id waits for the first. Only `.cancelled` / `.alreadyGone` are
+    /// the server's word that the hold is gone. The caller reads the list again.
+    /// Capped at `HeldDeletionController.cancelCap` (MR-2389 R2).
+    ///
+    /// MR-2389 (R3): a list read already in flight is left alone until the
+    /// cancel SUCCEEDS. If the cancel fails, that read's answer still stands
+    /// (as Android #623); once it succeeds, the read is stale and dropped.
+    ///
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): `forSignOut`
+    /// sends it once, never through a refresh, and not without a usable
+    /// access token (then it failed, and the sign-out stops). "Cancel
+    /// deletion" keeps the ordinary path: the user stays signed in for it.
+    func cancelHeldDeletion(id: String, forSignOut: Bool = false) async -> HeldDeletionCancelOutcome {
         pendingDeletionError = nil
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                let cancelled = try await api.cancelPendingChange(id: pending.id)
-                pendingDeletionEpoch += 1
-                pendingDeletion = nil
-                isCancellingPendingDeletion = false
-                if !cancelled { await reloadPendingDeletion() }
-            } catch {
-                if !logoutIfUnauthorized(error) {
-                    pendingDeletionError = error is URLError
-                        ? "Unable to reach server. Check your connection."
-                        : "The deletion could not be cancelled. Please try again."
-                }
-            }
-            isCancellingPendingDeletion = false
+        let outcome = await heldDeletions.cancel(id: id, forSignOut: forSignOut)
+        switch outcome {
+        case .cancelled, .alreadyGone:
+            pendingDeletionTask?.cancel()
+        case .failed(let message):
+            pendingDeletionError = message
+        case .sessionEnded:
+            break
         }
+        return outcome
     }
 
     private static let holdFailedMessage = "Nothing was deleted. Please try again."
@@ -544,6 +628,9 @@ final class AuthViewModel: ObservableObject {
     init(api: APIClient = .shared, keychain: KeychainService = .shared) {
         self.api = api
         self.keychain = keychain
+        // MR-179 (hold origin): every other stored property has its default,
+        // so the controller's closures may capture self (weakly) from here.
+        heldDeletions = makeHeldDeletions()
 
         // MR-703 / MR-1742: delete the legacy BirdoPQ keypair item BEFORE the
         // migration below, which would otherwise re-write it into the host
@@ -583,7 +670,11 @@ final class AuthViewModel: ObservableObject {
         // Cold-start routing from local tokens only: logged in iff either
         // stored JWT is unexpired. Unparseable = expired (fail-safe). Never on
         // a previous install's session that a failed clean-up left behind.
+        // #671 review (MR-2580): nor on a refresh token a rotation spent and
+        // could not replace (`SessionTokenVault`): it is never presented, and
+        // the session is signed out here, locally, with no request.
         let sessionLive = !install.storedSessionUnusable
+            && !keychain.storedRefreshTokenIsSpent
             && (Self.isTokenLive(keychain.accessToken) || Self.isTokenLive(keychain.refreshToken))
         // A signed-in session is no longer grandfathered into consent: it
         // used to set `gdpr_consented` here, which made a signed-in user
@@ -595,6 +686,9 @@ final class AuthViewModel: ObservableObject {
         if sessionLive {
             isLoggedIn = true
             userEmail = keychain.userEmail
+            // MR-179 (hold origin): the hold this session filed, if any. Shown
+            // as filed here only once a list read names the same hold.
+            heldDeletions.restore()
             if RootRoute.decide(hasConsented: storedConsent, consentDeferred: storedDeferral) == .shell {
                 Task { [weak self] in
                     await self?.hydrateOnColdStart()
@@ -612,7 +706,7 @@ final class AuthViewModel: ObservableObject {
             // account number included (#485 review): `clear()` alone kept
             // `anonymous_id`, a signed-out device's copy of a previous
             // account's number.
-            if keychain.accessToken != nil || keychain.refreshToken != nil {
+            if keychain.accessToken != nil || keychain.refreshToken != nil || keychain.storedRefreshTokenIsSpent {
                 LocalSignOut.wipe(keychain)
             }
         }
@@ -1152,6 +1246,7 @@ final class AuthViewModel: ObservableObject {
                 error = "Your account was created, but this device could not store the session. Sign in with the account number you just saved."
                 return
             }
+            sessionEpoch &+= 1
             AnonymousNumberRecord.recordSignIn(anonymous: true, number: minted, in: keychain)
             keychain.setSignedInWithApple(false)
             isLoggedIn = true
@@ -1299,12 +1394,16 @@ final class AuthViewModel: ObservableObject {
     /// `VpnViewModel.disconnect()` BEFORE this — logout wipes the shared
     /// keychain the tunnel extension reads. Server-side revocation is
     /// best-effort and never blocks the local wipe.
+    ///
+    /// MR-2532: both tokens are read before the wipe, and the server half
+    /// (`APIClient.signOut`) presents the refresh token whenever the access
+    /// token cannot end the session. It never refreshes.
     func logout() {
-        let token = keychain.accessToken
-        if token != nil {
+        let tokens = SignOutTokens(accessToken: keychain.accessToken, refreshToken: keychain.refreshToken)
+        if tokens.accessToken != nil || tokens.refreshToken != nil {
             let api = self.api
             Task.detached {
-                await api.logout(bearerToken: token)
+                await api.signOut(tokens)
             }
         }
         completeLocalLogout()
@@ -1318,13 +1417,26 @@ final class AuthViewModel: ObservableObject {
     @discardableResult
     func logoutIfUnauthorized(_ error: Error) -> Bool {
         guard case APIError.unauthorized = error else { return false }
+        // MR-2581 (I5 of the #653 review): only the session that died is
+        // signed out. A pair stored after its 401 (a number rotation's
+        // commit, a sign-in) is a session that 401 said nothing about.
+        guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
             completeLocalLogout()
         }
         return true
     }
 
+    /// MR-2581: which session this app is in, counted on the main actor. A
+    /// sign-out and every sign-in start a new one, synchronously, before
+    /// anything else. A number rotation stores its pair only if the session it
+    /// sent its confirm from is still the current one
+    /// (`AnonNumberRotationCommit`). APIClient's own generation cannot fence
+    /// that: a sign-out bumps it later, from a Task.
+    private(set) var sessionEpoch: UInt64 = 0
+
     private func completeLocalLogout() {
+        sessionEpoch &+= 1
         // Keychain keeps `device_id` (stable device identity) — everything else
         // goes, the anonymous account number too, as on Android
         // (`TokenManager.clearAll()`): no signed-out screen reads it, and a
@@ -1368,12 +1480,14 @@ final class AuthViewModel: ObservableObject {
         deleteEmailCodeSentTo = nil
         deleteNotice = nil
         deletionApple.clear()
-        // MR-179: a hold belongs to the account that filed it.
+        // MR-179: a hold belongs to the account that filed it, and "filed
+        // here" to this session (the keychain copy went with the wipe above).
         pendingDeletionTask?.cancel()
-        pendingDeletion = nil
+        heldDeletions.endSession()
         pendingDeletionError = nil
         deleteHoldError = nil
         isCancellingPendingDeletion = false
+        heldDeletionListAnswered = false
         deletionHoldFiled = false
         isLoading = false
         isDeleting = false
@@ -1516,12 +1630,16 @@ final class AuthViewModel: ObservableObject {
                 case .held(let pending):
                     // MR-179: the server held this deletion instead (202). Not a
                     // deletion: nothing is torn down; the banner shows the hold.
+                    // Not marked filed here (MR-179 hold origin): this request
+                    // did not ask for a hold, so this answer is unexpected and
+                    // the sign-out text stays the one that is true for a hold
+                    // from anywhere.
                     if let pending {
-                        showDeletionHold(pending)
+                        showDeletionHold(pending, filedHere: false)
                     } else {
                         await reloadPendingDeletion()
                         if let listed = pendingDeletion {
-                            showDeletionHold(listed)
+                            showDeletionHold(listed, filedHere: false)
                         } else {
                             // Review of #616: never a silent dialog.
                             deleteError = Self.holdFailedMessage
@@ -1741,6 +1859,8 @@ final class AuthViewModel: ObservableObject {
             error = "Could not securely store your session. Please try again."
             return false
         }
+        // MR-2581: a new session, synchronously, before the await below.
+        sessionEpoch &+= 1
         // L1 (review of #653): a refresh wait, backoff or retry the previous
         // session earned is not this one's, with or without a sign-out first.
         await api.beginSession()
@@ -1759,6 +1879,9 @@ final class AuthViewModel: ObservableObject {
         // replaced by any other method), so deletion knows to re-authenticate
         // with Apple. /auth/me does not say whether an account is Apple-linked.
         keychain.setSignedInWithApple(context == .apple)
+        // MR-179 (hold origin): a new session has filed nothing, whatever an
+        // earlier one left in the keychain.
+        heldDeletions.startSession()
         // Hydration — login NEVER blocks on the profile call: a failure still
         // lands on Home with `user == nil`.
         if let profile = try? await api.fetchProfile() {
