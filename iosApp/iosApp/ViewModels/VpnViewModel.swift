@@ -824,6 +824,11 @@ final class VpnViewModel: ObservableObject {
     /// the local wipe that follows does not wait for it. It used to await
     /// `api.disconnect(keyId:)`, whose 401 refreshed and retried, each step
     /// bounded only by URLSession's 30 s / 60 s.
+    ///
+    /// Review of #632 (L1, MR-2389): the sign-out confirmation, which cannot
+    /// be dismissed while signing out, no longer waits on the release at all,
+    /// so the 5 s cap L1 put around the awaited (and refreshing)
+    /// `api.disconnect(keyId:)` has nothing left to bound and is gone.
     func disconnectForSignOut() async {
         isReapplyingSettings = false
         // Review of #662 (F2): a retry, a probe or a heartbeat redial still
