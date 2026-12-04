@@ -182,10 +182,18 @@ final class DeletionAppleNonceTests: XCTestCase {
         private var answers: [DeletionHTTPAnswer]
         private(set) var sent: [URLRequest] = []
         private(set) var renewals = 0
+        /// What every renewal throws, if anything (the server refused it).
+        private var renewalRefusal: Error?
 
         init(token: String?, answers: [DeletionHTTPAnswer]) {
             self.token = token
             self.answers = answers
+        }
+
+        /// The renewal is refused from now on, with `error`.
+        func refuseRenewals(with error: Error) {
+            lock.lock(); defer { lock.unlock() }
+            renewalRefusal = error
         }
 
         /// Another call renewed the session: the keychain holds a new token.
@@ -204,7 +212,7 @@ final class DeletionAppleNonceTests: XCTestCase {
         }
 
         func renewSessionForDeletion() async throws {
-            renewed()
+            try renewed()
         }
 
         private func record(_ request: URLRequest) throws -> DeletionHTTPAnswer {
@@ -214,9 +222,10 @@ final class DeletionAppleNonceTests: XCTestCase {
             return answers.removeFirst()
         }
 
-        private func renewed() {
+        private func renewed() throws {
             lock.lock(); defer { lock.unlock() }
             renewals += 1
+            if let renewalRefusal { throw renewalRefusal }
             token = "access-renewed-\(renewals)"
         }
 
@@ -702,6 +711,70 @@ final class DeletionAppleNonceTests: XCTestCase {
         for other in others {
             XCTAssertFalse(DeletionAppleFlow.mayFallBackWithoutNonce(after: other, enforced: false), "\(other)")
         }
+    }
+
+    // MARK: - Review of #688, D4 (MR-2679): a renewal the server refused
+
+    /// The JWT guard's 401 on a body without the nonce renews the session
+    /// (finding #217). When the server refuses that renewal (a dead refresh
+    /// token, or none stored), APIClient's transport throws
+    /// `DeletionStepUpFailure.sessionEnded`: it is the attempt's answer, and
+    /// nothing is sent again.
+    func testARefusedRenewalIsTheAnswerAndNothingIsResent() async {
+        let guardRefusal = #"{"statusCode":401,"message":"Unauthorized"}"#
+        let bodies = [
+            DeleteAccountBody(password: nil, appleAuthorizationCode: "code-only-1"),   // the code path (an Apple account)
+            DeleteAccountBody(password: nil),                                          // SSO / anonymous
+            DeleteAccountBody(password: "pw"),                                         // a password account
+        ]
+        for body in bodies {
+            let wire = Wire(token: "access-stale", answers: [answer(401, guardRefusal), answer(200)])
+            wire.refuseRenewals(with: DeletionStepUpFailure.sessionEnded)
+            do {
+                _ = try await send(body, over: wire)
+                XCTFail("a refused renewal was not the answer")
+            } catch {
+                XCTAssertEqual(error as? DeletionStepUpFailure, .sessionEnded)
+            }
+            XCTAssertEqual(wire.renewals, 1)
+            XCTAssertEqual(wire.sent.count, 1, "the DELETE was sent again after a refused renewal")
+        }
+    }
+
+    /// D4: a password-less Apple account whose renewal was refused saw
+    /// "Incorrect password. Nothing was deleted." No password was checked:
+    /// the session has ended, and the way on is to sign in again.
+    func testARefusedRenewalSaysSignInAgainNotIncorrectPassword() {
+        let text = DeletionStepUpFailure.sessionEnded.userMessage
+        XCTAssertTrue(text.contains("Nothing was deleted"), text)
+        XCTAssertTrue(text.lowercased().contains("sign in again"), text)
+        XCTAssertFalse(text.lowercased().contains("password"), "a password-less account is told its password was wrong")
+        XCTAssertNotEqual(text, DeletionCopy.incorrectPassword)
+        XCTAssertFalse(text.contains("Apple"), "the renewal is the same for every account")
+        // Not a refusal D1 answers by offering Apple's sheet again.
+        var state = DeletionAppleState()
+        state.record(.cancelled)
+        let offered = state.offerAppleAgain(after: .sessionEnded)
+        XCTAssertFalse(offered)
+    }
+
+    /// Where it is decided (APIClient and AuthViewModel cannot be compiled
+    /// into this bundle): the renewal turns the refresh's 401
+    /// (`APIError.unauthorized`) into `.sessionEnded`, and the dialog maps a
+    /// `DeletionStepUpFailure` before its `.unauthorized` ("Incorrect
+    /// password") case.
+    func testTheRefusedRenewalIsNamedBeforeTheDialogMapsIt() throws {
+        let client = try source("iosApp/Services/APIClient.swift")
+        let renew = slice(client, from: "func renewSessionForDeletion() async throws {", to: "\n    }\n")
+        XCTAssertTrue(renew.contains("} catch APIError.unauthorized {"),
+                      "a refused renewal reaches the dialog as .unauthorized, shown as \"Incorrect password\"")
+        XCTAssertTrue(renew.contains("throw DeletionStepUpFailure.sessionEnded"))
+        XCTAssertTrue(renew.contains("refreshActor.refresh"), "the renewal no longer goes through the coordinator")
+        let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let map = slice(vm, from: "private static func mapDeleteError(_ error: Error) -> String {", to: "\n    }\n")
+        let named = try XCTUnwrap(map.range(of: "if let failure = error as? DeletionStepUpFailure { return failure.userMessage }"))
+        let unauthorized = try XCTUnwrap(map.range(of: "case .unauthorized:"))
+        XCTAssertLessThan(named.lowerBound, unauthorized.lowerBound)
     }
 
     // MARK: - The identity token travels with its nonce, or not at all

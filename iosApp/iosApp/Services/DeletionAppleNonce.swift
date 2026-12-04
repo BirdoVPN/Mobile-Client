@@ -400,6 +400,11 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     /// for a tap that would get the same answer, each one charged, until the
     /// 429. `byApple`: the request carried Apple's code or identity token.
     case notConfirmed(byApple: Bool)
+    /// Review of #688, D4 (MR-2679): the JWT guard's 401 on a deletion
+    /// without the nonce renews the session (finding #217), and the server
+    /// refused that renewal: the refresh token is dead, or none is stored.
+    /// The session has ended; no password was checked.
+    case sessionEnded
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
         switch answer.status {
@@ -424,6 +429,10 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
             return byApple
                 ? "Apple could not confirm this Apple ID for this account. Nothing was deleted."
                 : "We could not confirm that it is you. Nothing was deleted."
+        case .sessionEnded:
+            // Spec scaffold: what the dialog shows today (`mapDeleteError`'s
+            // `.unauthorized`). The fix replaces it.
+            return DeletionCopy.incorrectPassword
         }
     }
 }
