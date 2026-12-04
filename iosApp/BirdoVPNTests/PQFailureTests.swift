@@ -253,4 +253,48 @@ final class PQFailureTests: XCTestCase {
             XCTAssertFalse(printed.contains("pq-confirm-tag-000"))
         }
     }
+
+    // MARK: - MR-2674 (prep): the no-tag count
+
+    /// The floor (refuse a post-quantum answer with no key-confirmation tag)
+    /// is HELD until a live /connect is seen returning the tag and a 14-day
+    /// soak shows no `pq_key_mismatch`. Until then an answer with no tag,
+    /// absent or JSON `null`, is derived without the check exactly as before,
+    /// and is counted once, under Android's code for it.
+    func testAnAnswerWithNoTagIsDerivedAsBeforeAndCountedOnce() throws {
+        for tagJSON in [nil, "null"] {
+            let answer = try config(tagJSON: tagJSON)
+            let planned = try PQDecapsulationPlan.make(quantumEnabled: answer.quantumEnabled ?? false,
+                                                       ciphertextBase64: answer.rosenpassPublicKey,
+                                                       nonce: BirdoPQNonce.decode(answer.rosenpassEndpoint),
+                                                       confirmTag: answer.pqKeyConfirmTag,
+                                                       ciphertextLength: ctLen,
+                                                       hasKeypair: true)
+            XCTAssertEqual(planned, .derive(ciphertext: bytes(ctLen), nonce: bytes(32), confirmTag: nil),
+                           tagJSON ?? "absent")
+            XCTAssertEqual(DialFailure(plan: planned), .pqKeyConfirmMissing, tagJSON ?? "absent")
+        }
+        XCTAssertEqual(DialFailure.pqKeyConfirmMissing.rawValue, "pq_key_confirm_missing")
+    }
+
+    /// Only an answer that is derived with no tag is counted: not one with
+    /// its tag, and not a classical session.
+    func testATaggedAnswerOrAClassicalSessionIsNotCounted() throws {
+        let tagged = try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: bytes(32),
+                              confirmTag: .text(tagBytes.base64EncodedString()))
+        XCTAssertNil(DialFailure(plan: tagged))
+        XCTAssertNil(DialFailure(plan: try plan(quantumEnabled: false, ciphertext: nil, nonce: nil)))
+    }
+
+    /// A tag that cannot be one is still the hard mismatch, counted as
+    /// `pq_key_mismatch` as before, never as a missing tag.
+    func testAMismatchIsStillCountedAsAMismatchNotAsMissing() {
+        XCTAssertThrowsError(try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: bytes(32),
+                                      confirmTag: .notAString)) { error in
+            XCTAssertEqual(error as? PQFailure, .keyMismatch)
+            if let failure = error as? PQFailure {
+                XCTAssertEqual(DialFailure(failure), .pqKeyMismatch)
+            }
+        }
+    }
 }

@@ -1067,6 +1067,11 @@ class DataplaneFaultReportingTest {
                 // that is not a tag at all.
                 "pq_key_mismatch",
                 "pq_key_confirm_not_a_tag",
+                // MR-2674 (prep): a post-quantum reply with NO tag. Not an
+                // abort: it still connects, unchecked, as before. Counted
+                // here (the soak before the held floor needs the number),
+                // and the floor will refuse it under this same code.
+                "pq_key_confirm_missing",
             ),
         )
     }
