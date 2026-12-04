@@ -92,7 +92,10 @@ internal object BirdoPqWire {
 
     /** `pqKeyConfirmTag`, read. */
     sealed class ConfirmTag {
-        /** No tag, or JSON null: an older server. The PSK is derived unchecked, as before. */
+        /**
+         * No tag, or JSON null: an older server. The PSK is derived unchecked,
+         * as before, and the reply is counted (MR-2674 prep).
+         */
         data object Absent : ConfirmTag()
 
         /** The 32 tag bytes. Public by design, still never printed. */
@@ -160,6 +163,11 @@ internal object BirdoPqWire {
  * (an older server) derives the PSK unchecked, as before. Desktop-Client #476
  * runs the same check; the nonce must be exactly 32 bytes on all three
  * clients (MR-2417 review L1).
+ *
+ * MR-2674 (prep): a reply with no tag is counted (`pq_key_confirm_missing`,
+ * the code iOS's failure counts use too) and still derived unchecked. The
+ * floor that would refuse it is held until a live /connect is seen returning
+ * the tag and a 14-day soak shows no `pq_key_mismatch`.
  *
  * ## Lifecycle
  *
@@ -606,7 +614,24 @@ object BirdoPqManager {
             // field that cannot be a tag is a mismatch: never the no-tag path,
             // which would quietly skip the check. Reasons name lengths only.
             val confirmTag = when (val field = BirdoPqWire.confirmTag(config.pqKeyConfirmTag)) {
-                is BirdoPqWire.ConfirmTag.Absent -> null
+                is BirdoPqWire.ConfirmTag.Absent -> {
+                    // MR-2674 (prep): counted, never refused. The floor that
+                    // would refuse a post-quantum reply with no tag is HELD
+                    // until a live /connect is seen returning the tag and a
+                    // 14-day soak shows no pq_key_mismatch; this count is that
+                    // soak's data, under the code iOS counts it under too.
+                    // Reported (it leaves the device only with the user's
+                    // opt-in crash reports) because a log line is stripped
+                    // from release builds. A fixed sentence: nothing from the
+                    // reply, so what the reports add up to is a number.
+                    FaultReporter.report(
+                        FaultReporter.PATH_QUANTUM,
+                        "pq_key_confirm_missing",
+                        "The post-quantum reply carried no key-confirmation tag; " +
+                            "PSK derived without the check, as before",
+                    )
+                    null
+                }
                 is BirdoPqWire.ConfirmTag.Present -> field.bytes
                 is BirdoPqWire.ConfirmTag.NotATag -> {
                     // Its own code: fault codes are unique (one throttle bucket each).
@@ -617,9 +642,6 @@ object BirdoPqManager {
                     )
                     return RosenpassNative.Derivation.KeyMismatch
                 }
-            }
-            if (confirmTag == null) {
-                Log.i(TAG, "BirdoPQ: the server sent no key-confirmation tag (an older server); PSK derived without the check")
             }
 
             val derivation = try {
