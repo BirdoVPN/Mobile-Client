@@ -452,9 +452,9 @@ enum HandshakeArm {
 
     /// Does the arm take another sample after `pass` passes? Through its
     /// window always; past it only while a live rebuild runs, and at most
-    /// `rebuildOverrunPolls` more. Spec scaffold: the window only, as before.
+    /// `rebuildOverrunPolls` more.
     static func keepsSampling(afterPass pass: Int, liveRebuildInFlight: Bool) -> Bool {
-        pass < polls
+        pass < polls || (liveRebuildInFlight && pass < polls + rebuildOverrunPolls)
     }
 
     /// Does this follow-up leave a peer that this client RESTORED on the live
@@ -509,12 +509,15 @@ enum HandshakeArm {
     ///
     /// - Parameter liveRebuildInFlight: a live rebuild was running when the
     ///   window ended (the arm then sampled on until it ended, `keepsSampling`),
-    ///   or still is (review of #689, I6; MR-2680). Spec scaffold: not yet read.
+    ///   or still is (review of #689, I6; MR-2680). That rebuild owns the
+    ///   session's handshake wait, its revert and a switch's one retry, for a
+    ///   fresh dial and an armed session alike: the arm decides nothing.
     static func noHandshakeOutcome(ruleAlreadyArmed: Bool,
                                    liveRebuildInFlight: Bool,
                                    elapsed: Duration,
                                    window: Duration) -> HandshakeArmOutcome {
         if elapsed < window { return .inconclusive }
+        if liveRebuildInFlight { return .liveRebuildInFlight }
         if ruleAlreadyArmed { return .keepSessionFailClosed }
         return .tearDownFailOpen
     }
