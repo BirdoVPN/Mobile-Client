@@ -342,6 +342,13 @@ targets:
       # tunnel it just revoked), and the two-factor refusal classification.
       # Pinned by AccountDeletionTests; AuthViewModel cannot be compiled here.
       - path: iosApp/Services/AccountDeletion.swift
+      # MR-2627 (birdo-web #987): the Apple step of a deletion against the
+      # server's single-use nonce: the reply, the flow (nonce first, then
+      # Apple's sheet with its SHA-256), the one-send state and the DELETE's
+      # wire over a transport seam. Foundation + CryptoKit only, run over stubs
+      # by DeletionAppleNonceTests; APIClient, AuthViewModel and
+      # AppleSignInService cannot be compiled into this bundle.
+      - path: iosApp/Services/DeletionAppleNonce.swift
       # A-M38: the scaled typography tokens and their modifier. SwiftUI-only
       # (no app types), pinned by DynamicTypeTests at .large and at the
       # accessibility sizes.

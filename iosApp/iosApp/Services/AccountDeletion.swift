@@ -103,6 +103,11 @@ struct DeleteAccountBody: Encodable, Equatable {
     let emailCode: String?
     /// MR-179: a fresh Sign in with Apple identity token (and the raw nonce it
     /// was requested with) for an Apple account that has no e-mail address.
+    /// MR-2627 (birdo-web #987): the nonce is the one the server issued
+    /// (`DeletionAppleNonce`), and the two travel TOGETHER or not at all: on
+    /// #987's token path a token sent without its nonce is refused anyway.
+    /// (This is not #989 F3, which is the server's code path; see
+    /// DeletionAppleNonce.swift.)
     let appleIdentityToken: String?
     let appleNonce: String?
     /// MR-179 hold fallback (birdo-web #883): `"hold"` asks the server to
@@ -124,8 +129,12 @@ struct DeleteAccountBody: Encodable, Equatable {
         self.appleAuthorizationCode = Self.nonBlank(appleAuthorizationCode)
         self.accountNumber = Self.nonBlank(accountNumber.map(AccountDeletion.digitsOnly))
         self.emailCode = Self.nonBlank(emailCode.map(AccountDeletion.digitsOnly))
-        self.appleIdentityToken = Self.nonBlank(appleIdentityToken)
-        self.appleNonce = Self.nonBlank(appleNonce)
+        // MR-2627: the identity token and its nonce, both or neither.
+        let token = Self.nonBlank(appleIdentityToken)
+        let nonce = Self.nonBlank(appleNonce)
+        let paired = token != nil && nonce != nil
+        self.appleIdentityToken = paired ? token : nil
+        self.appleNonce = paired ? nonce : nil
         self.stepUpMethod = Self.nonBlank(stepUpMethod)
     }
 
@@ -203,6 +212,10 @@ struct DeletionStepUp: Decodable, Sendable, Equatable {
     var needsAccountNumber: Bool { factors?.contains("account_number") ?? false }
     var needsEmailCode: Bool { factors?.contains("email_code") ?? false }
     var needsAppleReauth: Bool { factors?.contains("apple_reauth") ?? false }
+    /// Review of #688, L1: the account has two-factor authentication. The
+    /// dialog asks for the code BEFORE the first attempt, so an Apple account
+    /// sees Apple's sheet once, last, right before the request.
+    var needsTwoFactor: Bool { factors?.contains("two_factor") ?? false }
 }
 
 /// `POST /api/v1/gdpr/delete/code` reply: the masked address the code went to.
@@ -215,10 +228,14 @@ struct DeletionCodeSent: Decodable, Sendable, Equatable {
 /// token plus the RAW nonce that prove a fresh Apple sign-in to the backend
 /// (`apple_reauth`). Lives here, Foundation-only, so the test bundle compiles
 /// it with its redaction (AppleSignInService.swift is not in that bundle).
+/// MR-2627 (birdo-web #987): `nonce` is the one the server issued to this
+/// session, sent with ONE deletion request only (`DeletionAppleState`). Nil on
+/// the code path (review of #688, M2): Apple's sheet ran with no nonce, and
+/// only the `authorizationCode` is sent.
 struct DeletionAppleProof: Equatable, Sendable {
     let authorizationCode: String
     let identityToken: String?
-    let nonce: String
+    let nonce: String?
 }
 
 // MARK: - MR-179 hold fallback (birdo-web #883)
@@ -277,6 +294,29 @@ extension AccountDeletion {
         }
         if outcomeIsUnknown(error) { return .outcomeUnknown }
         return .failed
+    }
+}
+
+/// Review of #688, N1: the deletion dialog's failure sentences
+/// (`AuthViewModel.mapDeleteError`). Each says "Nothing was deleted" where that
+/// is certain: a 4xx refusal (the server refused before the erasure), a 503
+/// (nothing reached it), or a request that provably never left. A 500, 502,
+/// 504 or an unreadable answer does not say it: the erasure may have run.
+enum DeletionCopy {
+    static let incorrectPassword = "Incorrect password. Nothing was deleted."
+    static let tooManyAttempts = "Too many attempts. Nothing was deleted. Please wait a moment."
+    static let unreachable = "Unable to reach server. Check your connection. Nothing was deleted."
+    static let nothingSent = "Account deletion failed. Nothing was deleted. Please try again."
+
+    /// Whether an answer with this status proves nothing was deleted.
+    static func nothingWasDeleted(status: Int?) -> Bool {
+        guard let status else { return false }
+        return (400..<500).contains(status) || status == 503
+    }
+
+    /// The generic failure for an answer with this HTTP status (nil: none).
+    static func failed(status: Int?) -> String {
+        nothingWasDeleted(status: status) ? nothingSent : "Account deletion failed. Please try again."
     }
 }
 

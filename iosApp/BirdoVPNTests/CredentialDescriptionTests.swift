@@ -186,6 +186,26 @@ final class CredentialDescriptionTests: XCTestCase {
         XCTAssertTrue(hold.description.contains("stepUpMethod: hold"), "DeleteAccountBody hides which method was asked for")
     }
 
+    /// MR-2627 (birdo-web #987): the deletion's server-issued Apple nonce,
+    /// Apple's answer, the proof and the step that holds it print none of the
+    /// nonce, the code or the identity token.
+    func testDeletionAppleNonceAndStepPrintNoSecret() {
+        let proof = DeletionAppleProof(authorizationCode: "apple-authorization-code-123",
+                                       identityToken: "apple-identity-token-pqr", nonce: "apple-nonce-stu")
+        let issued = DeletionAppleNonce(nonce: "apple-nonce-stu", expiresInSeconds: 300)
+        assertNoSecret(issued)
+        assertNoSecret(DeletionAppleCredential(authorizationCode: "apple-authorization-code-123",
+                                               identityToken: "apple-identity-token-pqr"))
+        assertNoSecret(proof)
+        assertNoSecret(DeletionAppleFlow.Outcome.proof(proof))
+        var state = DeletionAppleState()
+        state.record(.proof(proof))
+        assertNoSecret(state)
+        // The lifetime is not a secret and still shows.
+        XCTAssertTrue(String(describing: issued).contains("expiresInSeconds: 300"))
+        XCTAssertTrue(String(describing: issued).contains("nonce: [REDACTED]"))
+    }
+
     // MARK: - App Store purchases
 
     func testStoreModelsPrintNoTransactionOrAccountToken() throws {
