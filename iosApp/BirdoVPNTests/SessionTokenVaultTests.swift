@@ -435,10 +435,10 @@ final class SessionTokenVaultTests: XCTestCase {
     }
 
     /// A sign-out and then a sign-in: the stored session is the new one, so
-    /// the old session's rotated pair is never revoked. The server ends that
-    /// session and the device's older sign-ins; until web #960 D1 is fixed it
-    /// can also end a later sign-in that shares `signedInAt` (native SSO), so
-    /// nothing is revoked while a session is stored.
+    /// the old session's rotated pair is never revoked. Its revoke would end
+    /// that session, its sign-in's successor and the device's older sign-ins,
+    /// never a later sign-in (web #960); nothing is revoked while a session is
+    /// stored anyway.
     func testARotationAfterASignOutAndASignInIsReplacedAndNeverRevoked() {
         let keychain = MemoryKeychain(access: a2, refresh: r2)
         let vault = SessionTokenVault(fence: MemoryFence())

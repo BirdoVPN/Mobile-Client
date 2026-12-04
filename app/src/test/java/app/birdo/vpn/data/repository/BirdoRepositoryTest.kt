@@ -1340,9 +1340,9 @@ class BirdoRepositoryTest {
     /**
      * Review of #666 (M1, L3): a refresh that outlived a sign-out lands after
      * the user signed in again. Its session is NOT revoked then: the server
-     * ends that session and the device's older sign-ins, and until web #960
-     * D1 is fixed it can also end a later sign-in that shares `signedInAt`
-     * (native SSO), so nothing is revoked while a session is stored.
+     * would end that session, its sign-in's successor and the device's older
+     * sign-ins, never a later sign-in (web #960); nothing is revoked while a
+     * session is stored anyway.
      */
     @Test
     fun `a late rotation after a re-sign-in revokes nothing`() = runTest {
