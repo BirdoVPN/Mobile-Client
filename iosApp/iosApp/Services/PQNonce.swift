@@ -72,9 +72,16 @@ enum BirdoPQKeyConfirmTag {
     }
 
     /// MR-2682 (review of #686, I3): the tag as `birdo_pq_derive_psk` may
-    /// take it. Spec scaffold: hands any tag on, as main does.
+    /// take it. Only nil (no tag: an older server) becomes the native
+    /// (NULL, 0), the unchecked derivation. A tag is exactly `bytes`
+    /// (`BIRDO_PQ_CONFIRM_TAG_LEN`) long, or it is a mismatch before the
+    /// native call: an empty one's bytes can have no address, which the
+    /// native entry would read as "no tag". `decode` already guarantees the
+    /// length, so this fails closed only if that ever changes.
     static func forDerivation(_ tag: Data?) throws -> Data? {
-        tag
+        guard let tag else { return nil }
+        guard tag.count == bytes else { throw PQFailure.keyMismatch }
+        return tag
     }
 }
 

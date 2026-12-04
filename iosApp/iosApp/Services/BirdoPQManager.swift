@@ -236,6 +236,10 @@ final class BirdoPQManager: @unchecked Sendable {
         guard let kp = handedOff else {
             throw PQFailure.keypairUnavailable
         }
+        // MR-2682 (review of #686, I3): only no tag reaches the native call as
+        // (NULL, 0); a tag of any length but BIRDO_PQ_CONFIRM_TAG_LEN is a
+        // mismatch here. Unreachable today (the plan decodes exactly 32 bytes).
+        let checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)
 
         // MR-2674 (prep): an answer with no key-confirmation tag is derived
         // without the check, exactly as before, and only counted, so the soak
@@ -250,7 +254,7 @@ final class BirdoPQManager: @unchecked Sendable {
         let rc = kp.sk.withUnsafeBytes { skPtr -> Int32 in
             ct.withUnsafeBytes { ctPtr -> Int32 in
                 nonce.withUnsafeBytes { noncePtr -> Int32 in
-                    Self.withTagBytes(confirmTag) { (tagPtr, tagCount) -> Int32 in
+                    Self.withTagBytes(checkedTag) { (tagPtr, tagCount) -> Int32 in
                         birdo_pq_derive_psk(
                             skPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
                             skPtr.count,
@@ -292,9 +296,19 @@ final class BirdoPQManager: @unchecked Sendable {
     /// MR-2597: `body` with the key-confirmation tag's bytes, or (NULL, 0)
     /// when the server sent none (`birdo_pq_derive_psk` then derives
     /// unchecked, as before).
+    ///
+    /// MR-2682 (review of #686, I3): only nil is "none". A tag arrives here
+    /// exactly BIRDO_PQ_CONFIRM_TAG_LEN bytes long
+    /// (`BirdoPQKeyConfirmTag.forDerivation`), so its bytes have an address;
+    /// an empty `Data`, whose base address can be nil, would have gone out as
+    /// (NULL, count), the unchecked path. Anything else stops here.
     private static func withTagBytes<R>(_ tag: Data?, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
         guard let tag else { return body(nil, 0) }
-        return tag.withUnsafeBytes { body($0.baseAddress?.assumingMemoryBound(to: UInt8.self), $0.count) }
+        precondition(tag.count == Int(BIRDO_PQ_CONFIRM_TAG_LEN), "a key-confirmation tag of the wrong length")
+        return tag.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { preconditionFailure("a key-confirmation tag without bytes") }
+            return body(base.assumingMemoryBound(to: UInt8.self), raw.count)
+        }
     }
 
     /// MR-2374: the dial (or rebuild) whose /connect uploaded `publicKey` has
