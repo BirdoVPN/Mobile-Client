@@ -26,16 +26,13 @@ final class TunnelRouteContractGuardTests: XCTestCase {
             .replacingOccurrences(of: "\r\n", with: "\n")
     }
 
-    /// Code only: line comments dropped, so prose about the old behaviour
-    /// cannot satisfy or trip a check.
+    /// Code only: comments blanked, so prose about the old behaviour cannot
+    /// satisfy or trip a check. MR-2833 (vpn-88's #710 NIT): SwiftSourceScan
+    /// reads comments as the compiler does. The line-based cut it replaced
+    /// dropped the rest of a line at a `//` inside a string, a URL's, and kept
+    /// block comments.
     private func code(_ relative: String) throws -> String {
-        try source(relative)
-            .components(separatedBy: .newlines)
-            .map { line -> String in
-                guard let range = line.range(of: "//") else { return line }
-                return String(line[..<range.lowerBound])
-            }
-            .joined(separator: "\n")
+        SwiftSourceScan.code(try source(relative))
     }
 
     /// From `start` to the end of that member (`\n    }`), failing when absent.
@@ -255,8 +252,11 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         let cancelled = try XCTUnwrap(legacy.components(separatedBy: "case .cancelled:").last)
         XCTAssertTrue(cancelled.prefix(200).contains("ended()"), "the delegate is let go only at .cancelled")
         XCTAssertFalse(legacy.contains("__NWTCPConnection?"), "a connection outside the slot is back")
+        // The window counts comments: SwiftSourceScan blanks them in place
+        // (MR-2833), it no longer drops them, so the comment above the call
+        // stays inside it.
         let disconnected = try XCTUnwrap(legacy.components(separatedBy: "case .disconnected:").last)
-        XCTAssertTrue(disconnected.prefix(400).contains("HeartbeatExchangeOutcome.atClose("))
+        XCTAssertTrue(disconnected.prefix(600).contains("HeartbeatExchangeOutcome.atClose("))
         let modern = try XCTUnwrap(transport.components(separatedBy: "private final class InterfaceExchange").last)
         XCTAssertTrue(modern.contains("guard !stopped else { return }"))
     }
