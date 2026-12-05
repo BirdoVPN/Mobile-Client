@@ -150,6 +150,32 @@ final class TunnelRouteContractGuardTests: XCTestCase {
                        "every NWConnection must be the one built on the tunnel's interface")
     }
 
+    /// MR-2833 (vpn-88's #710 NIT): the checks above read two files by name.
+    /// This one reads every Swift file the PacketTunnel target compiles
+    /// (`SwiftSourceScan.packetTunnelSources`, from project.yml), so a file
+    /// added to the target cannot open a connection outside the tunnel unseen:
+    /// the transport's NWConnection and the dead-key probe's URLSession stay
+    /// the only ones, each in its own file.
+    func testNoOtherFileInTheExtensionOpensAConnection() throws {
+        let files = try SwiftSourceScan.packetTunnelSources(iosRoot: iosRoot)
+        XCTAssertTrue(files.contains("PacketTunnel/PacketTunnelProvider.swift"))
+        XCTAssertTrue(files.contains("PacketTunnel/TunnelHeartbeatTransport.swift"))
+        var sources: [String: String] = [:]
+        for file in files { sources[file] = try code(file) }
+        func holders(_ needle: String) -> [String] { sources.filter { $0.value.contains(needle) }.map(\.key).sorted() }
+        func total(_ needle: String) -> Int { sources.values.reduce(0) { $0 + count(needle, in: $1) } }
+
+        XCTAssertEqual(holders("NWConnection("), ["PacketTunnel/TunnelHeartbeatTransport.swift"])
+        XCTAssertEqual(total("NWConnection("), 1, "every NWConnection must be the one built on the tunnel's interface")
+        XCTAssertEqual(holders("URLSession("), ["PacketTunnel/PacketTunnelProvider.swift"])
+        XCTAssertEqual(total("URLSession("), 1, "the dead-key probe's session is the extension's only URLSession")
+        XCTAssertEqual(total(".data(for:"), 1, "the probe's send is the extension's one URLSession request")
+        for outside in ["createTCPConnection(to:", "createUDPSession(to:", "URLSession.shared", ".dataTask(with:",
+                        ".upload(for:", ".download(for:", ".bytes(for:", "nw_connection_create(", "CFStreamCreatePairWith"] {
+            XCTAssertEqual(holders(outside), [], "\(outside) in the extension")
+        }
+    }
+
     /// The pin check runs on both ways in, before a byte is written.
     func testTheTransportIsPinned() throws {
         let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
