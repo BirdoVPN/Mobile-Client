@@ -85,6 +85,32 @@ final class ReapChainGuardTests: XCTestCase {
         }
     }
 
+    /// The body of the switch arm that starts with `arm`, up to the next arm
+    /// (`case ` or `default:`) or the switch's closing brace at the arm's own
+    /// indent, with comments and whitespace removed. "" (failing) when absent.
+    private func caseBody(_ text: String, arm: String, link: String,
+                          file: StaticString = #filePath, line: UInt = #line) -> String {
+        guard let a = text.range(of: arm) else {
+            XCTFail("reap chain, \(link): not found: \(arm)", file: file, line: line)
+            return ""
+        }
+        let lineStart = text[..<a.lowerBound].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        let indent = String(text[lineStart..<a.lowerBound])
+        let rest = text[a.upperBound...]
+        let end = ["\n\(indent)case ", "\n\(indent)default:", "\n\(indent)}"]
+            .compactMap { rest.range(of: $0)?.lowerBound }
+            .min() ?? rest.endIndex
+        let body = String(rest[..<end])
+            .replacingOccurrences(of: #"/\*[\s\S]*?\*/"#, with: "", options: .regularExpression)
+        return body.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { (code: Substring) -> Substring in
+                guard let comment = code.range(of: "//") else { return code }
+                return code[..<comment.lowerBound]
+            }
+            .joined()
+            .filter { !$0.isWhitespace }
+    }
+
     /// `call` is a line of code in `text` (not a mention in a comment).
     private func assertCalls(_ call: String, in text: String, link: String,
                              file: StaticString = #filePath, line: UInt = #line) {
@@ -112,17 +138,16 @@ final class ReapChainGuardTests: XCTestCase {
                 return XCTFail("multiHop \(multiHop): a reap found by the probe is not handed to the host: \(action)")
             }
             XCTAssertEqual(verdict, .rebuild, "multiHop \(multiHop)")
+            //    The hand-off it writes crosses the process boundary as it was written.
+            let handOff = HeartbeatHandOff(keyId: "k1", verdict: verdict, decidedAt: now.timeIntervalSince1970)
+            let crossed = try JSONDecoder().decode(HeartbeatHandOff.self, from: JSONEncoder().encode(handOff))
+            XCTAssertEqual(crossed, handOff)
 
             // 4. The dead tunnel waits for the host instead of re-dialling a released key.
             let answer = DeadTunnelProbe.answer(reply: reply, handling: .acted(action))
             XCTAssertEqual(answer, .leftToHost, "multiHop \(multiHop)")
             XCTAssertEqual(DeadTunnelProbe.decision(verdict: .unanswered, answer: answer), .keepWatching,
                            "multiHop \(multiHop): the tunnel is not left to the host's rebuild")
-
-            // 3. The hand-off crosses the process boundary as it was written.
-            let handOff = HeartbeatHandOff(keyId: "k1", verdict: verdict, decidedAt: now.timeIntervalSince1970)
-            let crossed = try JSONDecoder().decode(HeartbeatHandOff.self, from: JSONEncoder().encode(handOff))
-            XCTAssertEqual(crossed, handOff)
 
             // 5. The host: the gate, the session's route, the step (also past a
             //    trip the data-plane check recorded on the released key), the budget.
@@ -181,6 +206,8 @@ final class ReapChainGuardTests: XCTestCase {
         let keep = slice(live, from: "case .keepWatching:", to: "case .done:", link: "4, the tunnel is left up")
         XCTAssertTrue(keep.contains("liveness.unansweredSince = nil"),
                       "reap chain, 4: the FAST rule's clock is not started again")
+        // A deny-list of the teardown helpers known today: a new teardown
+        // helper must be added here, or this check will not see it.
         for teardown in ["cancelTunnelWithError", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
                          "stopTunnel", "recordFailure"] {
             XCTAssertFalse(keep.contains(teardown),
@@ -218,6 +245,11 @@ final class ReapChainGuardTests: XCTestCase {
                        "heartbeatRebuildBudget.admit(decided, now: now)",
                        "case .rebuild:\n            rebuildAfterReap()"],
                       in: host, link: "5, the host rebuilds a handed-over reap")
+        // "Nothing else": the `.rebuild` arm's whole body, without comments and
+        // whitespace, is that one call. A second call in the arm fails here.
+        let rebuildArm = caseBody(host, arm: "case .rebuild:\n", link: "5, the `.rebuild` arm")
+        XCTAssertEqual(rebuildArm, "rebuildAfterReap()",
+                       "reap chain, 5: the `.rebuild` arm does more than rebuildAfterReap(): \(rebuildArm)")
         XCTAssertTrue(vm.contains("private func rebuildAfterReap() {"), "reap chain, 5: the rebuild is gone")
     }
 }
