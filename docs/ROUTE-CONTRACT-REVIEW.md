@@ -62,7 +62,10 @@ still cannot resume, the provider treats the tunnel as dead and sends it
 through the circuit breaker, instead of leaving the system saying connected
 with no connectivity. Upstream signalled its condition without the lock, which
 could turn an early answer into a timeout; that is fixed with it. A success
-from any request is final, an error only from the latest one.
+from any request is final, an error only from the latest one. One dead tunnel
+is charged to the breaker once per session (`TunnelChargeLatch`), whichever
+detector reports it first, so a held tunnel whose resume later fails does not
+spend a second re-dial.
 
 ### Excluded routes
 

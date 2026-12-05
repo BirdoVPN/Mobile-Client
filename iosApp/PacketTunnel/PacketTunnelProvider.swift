@@ -99,6 +99,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _breakerNodeId = newValue }
     }
 
+    /// MR-2342: one dead tunnel is charged to the breaker once. Claimed at the
+    /// top of `handleDataPlaneFailure`, reset at each session start (the start
+    /// and a reconfigure to a new peer). See `TunnelChargeLatch`.
+    private let chargeLatch = TunnelChargeLatch()
+
     /// Dedicated URLSession for the heartbeat. Ephemeral + no cache so no auth
     /// header or body is ever written to disk, matching the host APIClient —
     /// and SPKI-PINNED like the host APIClient. This session carries the
@@ -285,6 +290,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
 
+        // MR-2342: a new session; its first data-plane failure is charged.
+        // Reset before the adapter starts: nothing can charge it before that.
+        chargeLatch.reset()
         adapter.start(tunnelConfiguration: tunnelConfiguration) { [weak self] adapterError in
             // `self` is deliberately NOT guard-let'd first: NetworkExtension
             // waits on `completionHandler` indefinitely, so any path that
@@ -497,6 +505,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // The new peer starts its own liveness clock and its own heartbeat.
             self.stopHeartbeat()
             self.tunnelStartedAt = Date()
+            self.chargeLatch.reset()
             self.breakerNodeId = breakerNode
             self.heartbeatMultiHop = multiHop
             self.heartbeatKeyIdInUse = keyId
@@ -720,6 +729,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// the breaker on every user-initiated connect, and the trip lapses after
     /// `TunnelCircuitBreaker.tripCooldown` on its own.
     private func handleDataPlaneFailure(_ kind: TunnelFailureKind, error: Error) {
+        // MR-2342: the first charge of this session decided (a cancel, or a
+        // hold with the heartbeat stopped). A later one is the same dead tunnel
+        // reported again, e.g. a held tunnel whose resume then ran out of
+        // retries, and must not spend a re-dial that never happened.
+        guard chargeLatch.claim() else {
+            os_log("Data-plane failure (%{public}@) after this session was charged; not charged again",
+                   log: log, type: .info, kind.rawValue)
+            return
+        }
         let store = TunnelBreakerStore.shared
         let record = store.recordFailure(kind, nodeId: breakerNodeId)
         let tripped = TunnelCircuitBreaker.isTripped(record, now: Date())
