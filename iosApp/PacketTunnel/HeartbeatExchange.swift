@@ -13,7 +13,11 @@ import Foundation
 
 /// Why a beat did not come back. `TunnelHeartbeatTransport.TransportError`
 /// is this type under its old name.
-enum HeartbeatTransportError: Error, Equatable {
+///
+/// Payload-free, and `CaseIterable` keeps it so: the provider logs a failed
+/// beat by its case's name, `%{public}` (vpn-88 LOW-1), so a case may never
+/// carry a host, a URL or anything else.
+enum HeartbeatTransportError: Error, Equatable, CaseIterable {
     /// No way into the tunnel right now. The beat was not sent anywhere.
     case tunnelUnavailable
     case invalidRequest

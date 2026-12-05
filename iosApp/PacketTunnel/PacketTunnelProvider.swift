@@ -705,7 +705,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         } catch {
             // Transient transport failure — NEVER tear down over a missed beat.
-            os_log("Heartbeat transport failure (ignored)", log: log, type: .info)
+            // vpn-88 LOW-1: say why, by the case's name only. The enum is
+            // payload-free (CaseIterable keeps it so), and anything else is
+            // "unclassified", never its own description.
+            let cause = (error as? TunnelHeartbeatTransport.TransportError).map { String(describing: $0) } ?? "unclassified"
+            os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)
             return
         }
         guard let http = response as? HTTPURLResponse else { return }
