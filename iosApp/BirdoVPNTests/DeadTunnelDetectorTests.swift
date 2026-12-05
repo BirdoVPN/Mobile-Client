@@ -212,4 +212,91 @@ final class DeadTunnelDetectorTests: XCTestCase {
         XCTAssertNil(P.reason(for: .unknown))
         XCTAssertLessThanOrEqual(P.timeout, 5)
     }
+
+    // MARK: - Review HIGH-1: an idle tunnel is read every 30 s
+
+    /// An idle, healthy wg-go peer as it really behaves. A 32-byte keepalive
+    /// goes out 25 s after the last send, and the peer never answers it. The
+    /// send that finds the keypair 120 s old is a handshake initiation (148 B)
+    /// instead, answered by a response (92 B, rx) and confirmed by a keepalive
+    /// (32 B). `phase` is where the first keepalive period starts.
+    private struct IdlePeer {
+        struct Event {
+            let at: TimeInterval
+            let rx: Int64
+            let tx: Int64
+            let handshake: Bool
+        }
+
+        private(set) var events: [Event] = []
+
+        init(phase: TimeInterval, until horizon: TimeInterval) {
+            var lastSend = phase
+            var keypairAt = phase
+            while true {
+                let t = lastSend + TimeInterval(D.keepaliveSeconds)
+                if t >= horizon { break }
+                if t - keypairAt >= 120 {
+                    events.append(Event(at: t, rx: 0, tx: 148, handshake: false))
+                    events.append(Event(at: t + 0.1, rx: 92, tx: 32, handshake: true))
+                    keypairAt = t + 0.1
+                    lastSend = t + 0.1
+                } else {
+                    events.append(Event(at: t, rx: 0, tx: D.keepaliveWireBytes, handshake: false))
+                    lastSend = t
+                }
+            }
+        }
+    }
+
+    /// Two hours of `IdlePeer` at each of 50 keepalive phases (0 to 24.5 s),
+    /// read on the 10 s ticks `reads` picks. Returns every dead verdict.
+    private func deadVerdictsOfAnIdlePeer(reads: (Int, D.Liveness) -> Bool) -> [String] {
+        let horizon: TimeInterval = 2 * 60 * 60
+        var found: [String] = []
+        for p in 0..<50 {
+            let phase = TimeInterval(p) * 0.5
+            let events = IdlePeer(phase: phase, until: horizon).events
+            var next = 0
+            var rx: Int64 = 0
+            var tx: Int64 = 0
+            var handshakeAt = phase
+            var state = D.Liveness()
+            var tick = 0
+            while true {
+                tick += 1
+                let t = TimeInterval(tick) * D.checkInterval
+                if t >= horizon { break }
+                while next < events.count, events[next].at <= t {
+                    rx += events[next].rx
+                    tx += events[next].tx
+                    if events[next].handshake { handshakeAt = events[next].at }
+                    next += 1
+                }
+                guard reads(tick, state) else { continue }
+                let (n, verdict) = D.assess(prev: state,
+                                            sample: D.Sample(rx: rx, tx: tx, handshakeAge: t - handshakeAt),
+                                            now: 1000 + t, wall: 1_700_000_000 + t)
+                state = n
+                if verdict.isDead { found.append("phase \(phase) s, t \(Int(t)) s: \(verdict)") }
+            }
+        }
+        return found
+    }
+
+    /// Read every 30 s, as the provider reads an idle tunnel: rx stays flat,
+    /// tx grows by 32 or 64 bytes (two keepalives fit in one window in five).
+    /// A healthy peer is never judged dead.
+    func testAnIdleHealthyTunnelReadEveryThirtySecondsIsNeverDead() {
+        let dead = deadVerdictsOfAnIdlePeer { tick, _ in tick % 3 == 0 }
+        XCTAssertTrue(dead.isEmpty, "\(dead.count) false dead verdicts in 2 h x 50 phases, first: \(dead.prefix(3))")
+    }
+
+    /// The same peer at the provider's own cadence (`startHeartbeat`): a 10 s
+    /// tick, and an idle tunnel read only on every third tick once it has a
+    /// baseline. A reading that looks busy brings the next one 10 s closer.
+    func testAnIdleHealthyTunnelAtTheProvidersCadenceIsNeverDead() {
+        let dead = deadVerdictsOfAnIdlePeer { tick, state in state.busy || tick % 3 == 0 || state.rx < 0 }
+        XCTAssertTrue(dead.isEmpty, "\(dead.count) false dead verdicts in 2 h x 50 phases, first: \(dead.prefix(3))")
+    }
 }
