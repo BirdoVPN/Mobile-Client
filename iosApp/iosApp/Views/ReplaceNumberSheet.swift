@@ -130,15 +130,46 @@ final class ReplaceNumberModel: ObservableObject {
         isBusy = true
         defer { isBusy = false }
         flow.confirmSent()
+        // MR-2581: the session this confirm is sent from. Read again on the
+        // main actor right where the pair would be stored, with no await in
+        // between, so a sign-out cannot slip between the check and the write.
+        let session = authVM.sessionEpoch
         do {
             let tokens = try await api.rotateNumberConfirm(newNumber: typed)
-            let stored = AnonNumberRotationCommit.commit(newNumber: typed,
-                                                         accessToken: tokens.accessToken,
-                                                         refreshToken: tokens.refreshToken,
-                                                         to: keychain)
+            let outcome = AnonNumberRotationCommit.commit(newNumber: typed,
+                                                          accessToken: tokens.accessToken,
+                                                          refreshToken: tokens.refreshToken,
+                                                          to: keychain,
+                                                          sentFrom: session, current: authVM.sessionEpoch)
+            let stored = outcome == .stored
+            if outcome == .sessionChanged {
+                // Signed out while the confirm was on the wire: nothing was
+                // stored, and the new session must not outlive the sign-out on
+                // the server either. The number is shown again, as for a
+                // refused write: it is the way back in. MR-2532: revoked with
+                // the new pair's OWN refresh token, never a refresh (`signOut`),
+                // and bearer-free (#666 review I1, MR-2683): the refresh token
+                // ends that session, its sign-in's successor and the device's
+                // older sign-ins, never a later sign-in (web #960); the bearer
+                // would end the account's whole lineage on the device.
+                let api = self.api
+                Task.detached { await api.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken)) }
+            }
+            // MR-2539: the stored pair is a new session, as a sign-in's is
+            // (`completeAuthentication`), so the refresh wait, backoff step and
+            // retry the old token earned go now, before the new pair's first
+            // request: Android's `storeSignInTokens` and Desktop's
+            // `begin_session` do the same. A pair the keychain refused started
+            // no session here, and the user is told to sign in again.
+            if stored { await api.beginSession() }
             flow.confirmed(storedLocally: stored)
             retyped = ""
-            if stored { await authVM.refreshProfile() }
+            if stored {
+                await authVM.refreshProfile()
+                // MR-179: a rotation cancels every deletion on hold, from any
+                // origin; the list says so.
+                authVM.refreshPendingDeletion()
+            }
         } catch {
             flow.confirmFailed(Self.failure(of: error))
         }
@@ -189,6 +220,10 @@ struct ReplaceNumberSheet: View {
             .padding(20)
         }
         .background(BirdoTheme.background.ignoresSafeArea())
+        // MR-2581: not swiped away while a step is on the wire. A confirm keeps
+        // running after the sheet is gone, so a sign-out from Profile could
+        // land before its answer.
+        .interactiveDismissDisabled(model.isBusy)
         .onDisappear { model.clear() }
     }
 
@@ -262,8 +297,11 @@ struct ReplaceNumberSheet: View {
                           isEnabled: model.canConfirm) {
                 Task { await model.confirm(authVM: authVM) }
             }
-            PrimaryButton("Show the number again", variant: .secondary) { model.backToShowNew() }
-            PrimaryButton("Cancel", variant: .ghost) { dismiss() }
+            PrimaryButton("Show the number again", variant: .secondary, isEnabled: !model.isBusy) {
+                model.backToShowNew()
+            }
+            // MR-2581: as the swipe, not while the confirm is on the wire.
+            PrimaryButton("Cancel", variant: .ghost, isEnabled: !model.isBusy) { dismiss() }
         }
     }
 
@@ -280,8 +318,8 @@ struct ReplaceNumberSheet: View {
             PrimaryButton("Close", variant: .ghost) { dismiss() }
             PrimaryButton("Sign in again") {
                 Task {
-                    await vpnVM.disconnectForSignOut()
-                    authVM.logout()
+                    let release = await vpnVM.disconnectForSignOut()
+                    authVM.logout(releasing: release)
                     model.clear()
                     dismiss()
                 }
