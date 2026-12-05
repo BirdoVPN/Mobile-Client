@@ -720,21 +720,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return request
     }
 
-    /// Whether `probeDeadKey` rides the tunnel (#605 review NOTE). It does not:
-    /// `heartbeatSession` is a plain URLSession in this process, and
-    /// NetworkExtension routes a packet tunnel provider's own connections
-    /// outside its tunnel (that is how wg-go's UDP socket here reaches the relay
-    /// at all; #621 F1). So the probe's answer proves the key, never the data
-    /// plane. #621 removes `heartbeatSession` and sends the beat THROUGH the
-    /// tunnel (`heartbeatTransport`). Whichever of #605/#621 lands second
-    /// switches `probeDeadKey` to `heartbeatTransport.send` and sets this to
-    /// true (DeadTunnelWiringTests checks the two agree).
-    private static let probeRidesTunnel = false
-
     /// MR-1623: ask the server about the key the tunnel rides, the moment it is
     /// judged dead. Best-effort, bounded by `DeadTunnelProbe.timeout`,
     /// fail-open: nil when there is no usable reply. Read exactly as the beat
     /// reads its own (review MEDIUM-2): the host's `HeartbeatResult` and decoder.
+    ///
+    /// It goes OUTSIDE the tunnel (#605 review NOTE): `heartbeatSession` is a
+    /// plain URLSession in this process, and NetworkExtension routes a packet
+    /// tunnel provider's own connections outside its tunnel (that is how
+    /// wg-go's UDP socket here reaches the relay at all; #621 F1). So it is
+    /// answered on a dead tunnel too, and its answer proves the key, never the
+    /// data plane (`DeadTunnelProbe.decision`).
     private func probeDeadKey(keyId: String, token: String, clientVersion: String) async -> HeartbeatResult? {
         guard let request = makeHeartbeatRequest(keyId: keyId, token: token,
                                                  clientVersion: clientVersion,
@@ -900,8 +896,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // goes through the beat's own path (review MEDIUM-2): an ending stops
         // the session there, through the breaker, and says which ending; a
         // reaped key or a drained server is handed to the host to rebuild or
-        // move. Fail-open on no answer. The probe goes outside the tunnel
-        // (`probeRidesTunnel`), so a live key does not prove the data plane.
+        // move. Fail-open on no answer. The probe goes outside the tunnel, so
+        // it is answered on a dead tunnel, and a live key does not prove the
+        // data plane.
         let reply = await probeDeadKey(keyId: keyId, token: token, clientVersion: clientVersion)
         if Task.isCancelled { return }
         var handling: DeadTunnelProbe.Handling?
@@ -910,8 +907,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             actOnHeartbeat(reply, keyId: keyId) { handling = $0 }
         }
         let answer = DeadTunnelProbe.answer(reply: reply, handling: handling)
-        let decision = DeadTunnelProbe.decision(verdict: verdict, answer: answer,
-                                                answeredThroughTunnel: Self.probeRidesTunnel)
+        let decision = DeadTunnelProbe.decision(verdict: verdict, answer: answer)
         os_log("Data plane dead: %{public}@, answer %{public}@, then %{public}@",
                log: log, type: .error,
                String(describing: verdict), String(describing: answer), String(describing: decision))

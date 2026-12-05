@@ -99,28 +99,26 @@ final class DeadTunnelWiringTests: XCTestCase {
         try assertTheProbeGoesThroughTheBeatsPath()
     }
 
-    // MARK: - Review NOTE: does the probe ride the tunnel?
+    // MARK: - Review NOTE: the probe goes outside the tunnel
 
-    /// The probe's session decides what a live key's answer proves. Outside the
-    /// tunnel (`heartbeatSession`: NetworkExtension routes the provider's own
-    /// connections outside its own tunnel) it proves the key, not the data
-    /// plane. Through it (#621's `heartbeatTransport`) it proves both. The flag
-    /// the decision reads must say which session the probe really uses, so the
-    /// #621 swap cannot change one without the other.
-    func testTheProbeSaysWhetherItRidesTheTunnel() throws {
+    /// `DeadTunnelProbe.decision` is built on the probe going OUTSIDE the
+    /// tunnel (`heartbeatSession`: NetworkExtension routes a packet tunnel
+    /// provider's own connections outside its tunnel). There it is answered on
+    /// a dead tunnel (a revoked or reaped key is found), and a live key proves
+    /// nothing about the data plane, so the verdict stands. A probe moved
+    /// through the tunnel is always unanswered on a dead tunnel, and a live
+    /// key there proves the data plane works: the decision must change with it
+    /// (MR-2339 F1 recut, gate 2), so this fails until it is looked at.
+    func testTheProbeGoesOutsideTheTunnel() throws {
         let provider = try source("PacketTunnel/PacketTunnelProvider.swift")
         let probe = slice(provider, from: "private func probeDeadKey(", to: "\n    }\n")
-        if probe.contains("heartbeatSession.data(for: request)") {
-            XCTAssertTrue(provider.contains("private static let probeRidesTunnel = false"),
-                          "the probe goes outside the tunnel but the decision thinks it rides it")
-        } else {
-            XCTAssertTrue(probe.contains("heartbeatTransport.send(request)"),
-                          "the probe sends on neither the outside session nor #621's transport")
-            XCTAssertTrue(provider.contains("private static let probeRidesTunnel = true"),
-                          "the probe rides the tunnel but the decision thinks it does not")
+        XCTAssertTrue(probe.contains("try await heartbeatSession.data(for: request)"),
+                      "the probe no longer goes outside the tunnel: revisit DeadTunnelProbe.decision")
+        XCTAssertFalse(probe.contains("heartbeatTransport"), "the probe rides the tunnel")
+        let session = slice(provider, from: "private lazy var heartbeatSession: URLSession = {", to: "\n    }()\n")
+        for through in ["virtualInterface", "requiredInterface", "ThroughTunnel"] {
+            XCTAssertFalse(session.contains(through), "heartbeatSession is bound to the tunnel: \(through)")
         }
-        let live = slice(provider, from: "private func checkDataPlaneLiveness(", to: "\n    }\n")
-        XCTAssertTrue(live.contains("answeredThroughTunnel: Self.probeRidesTunnel"))
     }
 
     // MARK: - Review LOW-3: a lapsed trip under the host's own rebuild

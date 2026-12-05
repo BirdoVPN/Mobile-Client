@@ -225,13 +225,13 @@ enum DeadTunnelDetector {
 /// Best-effort and FAIL-OPEN: no usable reply within `timeout` changes nothing
 /// (the bounded re-dial runs as before).
 ///
-/// Review NOTE, where the probe goes: the extension's own URLSession does NOT
-/// ride the tunnel. NetworkExtension routes a packet tunnel provider's own
-/// connections outside its tunnel (that is how wg-go's UDP socket, in the same
-/// process, reaches the relay at all; #621 F1). So an answer proves the KEY,
-/// never the data plane: a live key does not stop a re-dial. #621 sends the
-/// beat through the tunnel, where an answer proves the data plane works too;
-/// the provider's `probeRidesTunnel` says which one the probe uses.
+/// Where the probe goes (review NOTE): OUTSIDE the tunnel. It is sent on the
+/// extension's own URLSession, and NetworkExtension routes a packet tunnel
+/// provider's own connections outside its tunnel (that is how wg-go's UDP
+/// socket, in the same process, reaches the relay at all; #621 F1). So it is
+/// answered on a dead tunnel too, which is what lets it find a revoked or
+/// reaped key there. And an answer proves the KEY, never the data plane: a
+/// live key does not stop a re-dial.
 enum DeadTunnelProbe {
     /// The longest the extension waits for the answer before re-dialling anyway.
     static let timeout: TimeInterval = 5
@@ -290,9 +290,8 @@ enum DeadTunnelProbe {
         /// `neverEstablished` window then charges.
         case redialOnly
         /// Leave the tunnel as it is and start the FAST rule's clock again:
-        /// the host rebuilds or moves the session in place (MR-2525), or the
-        /// answer came back through the tunnel. The 180 s backstop still
-        /// bounds it.
+        /// the host rebuilds or moves the session in place (MR-2525). The 180 s
+        /// backstop still bounds it.
         case keepWatching
         /// Nothing more here: the beat's path has ended the session, or the
         /// reply was about a key the tunnel no longer rides.
@@ -303,12 +302,10 @@ enum DeadTunnelProbe {
     /// handshake that went 180 s stale, a tunnel that never handshook. An
     /// ending is charged by the beat's path, never here. The FAST 20 s rule and
     /// a node reported offline are transient shapes (handover, captive portal,
-    /// status flap), so they re-dial without spending the budget.
-    ///
-    /// - Parameter answeredThroughTunnel: the probe rode the tunnel, so any
-    ///   answer at all proves the data plane carries traffic.
-    static func decision(verdict: DeadTunnelDetector.Verdict, answer: Answer,
-                         answeredThroughTunnel: Bool) -> Decision {
+    /// status flap), so they re-dial without spending the budget. A live key
+    /// is answered outside the tunnel, so it says nothing about the data plane:
+    /// the verdict stands.
+    static func decision(verdict: DeadTunnelDetector.Verdict, answer: Answer) -> Decision {
         switch answer {
         case .ended, .stale:
             return .done
@@ -317,10 +314,8 @@ enum DeadTunnelProbe {
             // the kill switch off it stops the VPN before the host can rebuild
             // or move it. The FAST rule waits for the host; the backstop still
             // charges, as it did before MR-1622.
-            if answeredThroughTunnel || verdict == .unanswered { return .keepWatching }
-            return withoutAnswer(verdict)
+            return verdict == .unanswered ? .keepWatching : withoutAnswer(verdict)
         case .keyLive(let nodeOffline):
-            if answeredThroughTunnel { return .keepWatching }
             return nodeOffline ? .redialOnly : withoutAnswer(verdict)
         case .noReply:
             return withoutAnswer(verdict)
