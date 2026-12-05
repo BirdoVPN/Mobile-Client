@@ -59,6 +59,15 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         text.components(separatedBy: needle).count - 1
     }
 
+    /// One `case` of a switch: from `label` to the next `case .`, or to the
+    /// end of `text`.
+    private func branch(_ label: String, in text: String,
+                        file: StaticString = #filePath, line: UInt = #line) throws -> String {
+        let rest = try after(label, in: text, file: file, line: line)
+        guard let next = rest.range(of: "case .") else { return rest }
+        return String(rest[..<next.lowerBound])
+    }
+
     // MARK: F1
 
     /// The extension's 30 s heartbeat goes through `heartbeatTransport`; it is
@@ -67,9 +76,13 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         XCTAssertTrue(provider.contains("TunnelHeartbeatTransport(provider: self)"))
         let beat = try member("private func sendHeartbeat(", in: provider)
-        XCTAssertTrue(beat.contains("try await heartbeatTransport.send(request)"))
-        XCTAssertTrue(beat.contains("catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {"),
+        XCTAssertTrue(beat.contains("result = .success(try await heartbeatTransport.send(request))"))
+        // MR-2832: no way into the tunnel is HeartbeatBeatOutcome's `.skipped`
+        // (HeartbeatBeatTests), and the skip only says so.
+        let skipped = try branch("case .skipped:", in: beat)
+        XCTAssertTrue(skipped.contains("os_log(\"Heartbeat skipped: no route into the tunnel\", log: log, type: .info)"),
                       "no way into the tunnel must skip the beat, never send it around the tunnel")
+        XCTAssertFalse(skipped.contains("send("), "a skipped beat is sent some other way")
         XCTAssertFalse(beat.contains(".data(for:"), "a URLSession request in the beat leaves outside the tunnel")
         XCTAssertFalse(beat.contains("deadKeyProbeSession"), "the beat uses the probe's outside session")
         XCTAssertFalse(provider.contains("heartbeatSession"), "the beat's old URLSession is back")
@@ -233,17 +246,18 @@ final class TunnelRouteContractGuardTests: XCTestCase {
     func testATransportFailureIsLoggedByItsCaseOnly() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         let beat = try member("private func sendHeartbeat(", in: provider)
-        let failed = try after("catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {", in: beat)
-        let other = try after("} catch {", in: failed)
-        XCTAssertTrue(other.contains("let cause = (error as? TunnelHeartbeatTransport.TransportError)"
-                                     + ".map { String(describing: $0) } ?? \"unclassified\""),
-                      "the failure's cause is not read from its case")
-        XCTAssertTrue(other.contains(
+        let failed = try branch("case .transportFailed(let cause):", in: beat)
+        XCTAssertTrue(failed.contains(
             "os_log(\"Heartbeat transport failure (ignored): %{public}@\", log: log, type: .info, cause)"),
             "a failed beat is logged without its cause")
         for leak in ["String(describing: error)", "error.localizedDescription", "\\(error)", ".info, error)"] {
             XCTAssertFalse(beat.contains(leak), "the beat logs the error itself: \(leak)")
         }
+        // MR-2832: the cause is HeartbeatBeatOutcome's, which HeartbeatBeatTests
+        // runs for every case and for errors that are not the transport's.
+        let outcome = try code("PacketTunnel/HeartbeatBeat.swift")
+        XCTAssertTrue(outcome.contains("(error as? HeartbeatTransportError).map { String(describing: $0) } ?? \"unclassified\""),
+                      "the failure's cause is not read from its case")
         let exchange = try code("PacketTunnel/HeartbeatExchange.swift")
         XCTAssertTrue(exchange.contains("enum HeartbeatTransportError: Error, Equatable, CaseIterable {"),
                       "the transport's errors could carry a payload, which the beat's log would make public")
@@ -276,5 +290,24 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertTrue(launch.contains("await self?.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)"))
         // The definition and the launch: no other place sends a beat.
         XCTAssertEqual(count("sendHeartbeat(keyId:", in: provider), 2, "a beat is sent from somewhere other than the launch")
+    }
+
+    // MARK: MR-2832 (vpn-88 LOW-4)
+
+    /// What a beat's result means is `HeartbeatBeatOutcome.of` (Foundation-only,
+    /// run per class by HeartbeatBeatTests); the provider only carries it out.
+    /// Only `.judge`, a 2xx HeartbeatResult, reaches `actOnHeartbeat`.
+    func testOnlyAJudgedReplyReachesActOnHeartbeat() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let beat = try member("private func sendHeartbeat(", in: provider)
+        XCTAssertTrue(beat.contains("switch HeartbeatBeatOutcome.of(result) {"), "the beat classifies its result inline again")
+        XCTAssertEqual(count("actOnHeartbeat(", in: beat), 1)
+        XCTAssertTrue(try branch("case .judge(let reply):", in: beat).contains("actOnHeartbeat(reply, keyId: keyId)"))
+        for ignored in ["case .skipped:", "case .transportFailed(let cause):", "case .ignoredStatus(let status):", "case .unreadable:"] {
+            XCTAssertFalse(try branch(ignored, in: beat).contains("actOnHeartbeat("), "\(ignored) acts on a reply")
+        }
+        for inline in ["JSONDecoder()", "(200...299)", "as? HTTPURLResponse"] {
+            XCTAssertFalse(beat.contains(inline), "the classification is inline in the provider again: \(inline)")
+        }
     }
 }

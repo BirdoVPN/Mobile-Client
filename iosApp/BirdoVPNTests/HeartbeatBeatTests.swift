@@ -139,4 +139,79 @@ final class HeartbeatBeatTests: XCTestCase {
         let ended = await eventually { record.count("cancelled") == 1 }
         XCTAssertTrue(ended)
     }
+
+    // MARK: - MR-2832: what one beat's result means
+
+    // vpn-88 LOW-4: only a 2xx whose body decodes as the host's
+    // HeartbeatResult reaches `actOnHeartbeat`; every transport failure,
+    // non-2xx and decode failure is ignored, so a missed beat never ends a
+    // live tunnel. That rule lived inline in the provider, which this bundle
+    // cannot compile, and was checked by grep only. `HeartbeatBeatOutcome`
+    // holds it now, and these run it once per class.
+
+    private static let url = URL(string: "https://api.birdo.app/vpn/heartbeat/key-123")!
+
+    private func answer(_ status: Int, _ body: String) -> Result<(Data, URLResponse), Error> {
+        .success((Data(body.utf8), HTTPURLResponse(url: Self.url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!))
+    }
+
+    private func reply(_ outcome: HeartbeatBeatOutcome) -> HeartbeatResult? {
+        if case .judge(let reply) = outcome { return reply }
+        return nil
+    }
+
+    func testA2xxHeartbeatResultIsJudged() throws {
+        let revoked = try XCTUnwrap(reply(.of(answer(200, #"{"valid":false,"serverOnline":true,"reason":"revoked"}"#))))
+        XCTAssertFalse(revoked.valid)
+        XCTAssertEqual(revoked.reason, .revoked)
+        let live = try XCTUnwrap(reply(.of(answer(201, #"{"valid":true,"serverOnline":false}"#))))
+        XCTAssertTrue(live.valid)
+        XCTAssertEqual(live.serverOnline, false)
+        // The host's decoder: an absent `valid` is valid, never an ending.
+        XCTAssertEqual(try XCTUnwrap(reply(.of(answer(200, "{}")))).valid, true)
+    }
+
+    /// No way into the tunnel: skipped, not a failure, and never sent around it.
+    func testNoRouteIntoTheTunnelIsASkippedBeat() {
+        XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(HeartbeatTransportError.tunnelUnavailable)), .skipped)
+    }
+
+    /// Every other transport error is ignored and logged by its case's name
+    /// (vpn-88 LOW-1), the closed vocabulary `HeartbeatTransportError` is.
+    func testEveryTransportErrorIsIgnoredAndNamedByItsCase() {
+        for error in HeartbeatTransportError.allCases where error != .tunnelUnavailable {
+            XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(error)), .transportFailed(cause: String(describing: error)), "\(error)")
+        }
+        XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(HeartbeatTransportError.untrusted)), .transportFailed(cause: "untrusted"))
+        XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(HeartbeatTransportError.timedOut)), .transportFailed(cause: "timedOut"))
+    }
+
+    /// An error that is not one of the transport's cases is "unclassified",
+    /// never its own description, which could carry a host or a URL.
+    func testAnyOtherErrorIsUnclassifiedNeverItsDescription() {
+        let leaky = NSError(domain: "https://api.birdo.app/vpn/heartbeat/key-123", code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Bearer abc.def"])
+        for error in [leaky, URLError(.notConnectedToInternet), CancellationError()] as [Error] {
+            XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(error)), .transportFailed(cause: "unclassified"), "\(type(of: error))")
+        }
+    }
+
+    /// A stale-token 401, a 5xx, anything not 2xx: ignored, logged by status.
+    func testANon2xxAnswerIsIgnoredWhateverItsBody() {
+        for status in [401, 403, 404, 429, 500, 502, 503, 301, 304] {
+            XCTAssertEqual(HeartbeatBeatOutcome.of(answer(status, #"{"valid":false,"reason":"revoked"}"#)),
+                           .ignoredStatus(status), "\(status): a non-2xx body must never be judged")
+        }
+    }
+
+    /// A 2xx that is not a HeartbeatResult fails OPEN: ignored, never judged.
+    func testA2xxThatIsNotAHeartbeatResultIsIgnored() {
+        for body in ["", #"{"valid":"#, "<html>502 Bad Gateway</html>", #"{"valid":"no"}"#, "[]", "null"] {
+            XCTAssertEqual(HeartbeatBeatOutcome.of(answer(200, body)), .unreadable, body)
+        }
+        XCTAssertEqual(HeartbeatBeatOutcome.of(answer(204, "")), .unreadable)
+        // An answer that is not HTTP at all (the transport always makes one, but the rule must not trust that).
+        let notHTTP = URLResponse(url: Self.url, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
+        XCTAssertEqual(HeartbeatBeatOutcome.of(.success((Data(#"{"valid":false}"#.utf8), notHTTP))), .unreadable)
+    }
 }
