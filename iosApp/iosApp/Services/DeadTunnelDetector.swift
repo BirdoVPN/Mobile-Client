@@ -6,7 +6,9 @@ import Foundation
 /// extension (which runs the checks, because it is the only process alive while
 /// the host app is suspended) and the BirdoVPNTests bundle (so the thresholds and
 /// the verdict table are pinned by tests, not by a device that has to lose its
-/// peer on cue).
+/// peer on cue). The probe reads the heartbeat's own Foundation-only types
+/// (`HeartbeatResult` in HeartbeatWire.swift, `TunnelHeartbeatAction` in
+/// TunnelHeartbeatPolicy.swift), which both targets compile too.
 ///
 /// ## MR-1622: what Android does, and what iOS now mirrors
 ///
@@ -87,11 +89,26 @@ enum DeadTunnelDetector {
         var isDead: Bool { self == .unanswered || self == .stalled }
     }
 
-    /// The most our own keepalives can add to tx between two checks. Anything
-    /// above it is data or a handshake initiation, both of which a live peer
-    /// answers.
+    /// The most our own keepalives can add to tx between two checks `elapsed`
+    /// seconds apart: one keepalive per `keepaliveSeconds`, plus one for a
+    /// window that straddles a send. Anything above it is data or a handshake
+    /// initiation, both of which a live peer answers.
+    ///
+    /// Review HIGH-1: sized from the time that really passed, not the nominal
+    /// tick. The provider reads an idle tunnel every third tick (30 s), and a
+    /// late wake or the probe's wait stretches a tick too. A 30 s window holds
+    /// two unanswered keepalives (64 B) one time in five, so a 32 B allowance
+    /// started the FAST clock on a healthy idle tunnel, and the next idle read
+    /// judged it dead (about once every 12-13 min).
+    static func keepaliveAllowance(over elapsed: TimeInterval) -> Int64 {
+        // Bounded so a nonsense interval cannot trap the conversion.
+        let seconds = min(max(0, elapsed), 365 * 24 * 60 * 60)
+        return keepaliveWireBytes * (1 + Int64(seconds / TimeInterval(keepaliveSeconds)))
+    }
+
+    /// The allowance for checks one nominal tick apart.
     static var keepaliveAllowance: Int64 {
-        keepaliveWireBytes * (1 + Int64(checkInterval) / Int64(keepaliveSeconds))
+        keepaliveAllowance(over: checkInterval)
     }
 
     /// Time spent asleep between two checks: wall-clock elapsed minus awake
@@ -133,10 +150,13 @@ enum DeadTunnelDetector {
         let first = prev.rx < 0
         let rxAdvanced = !first && sample.rx > prev.rx
         let txGrowth = first ? 0 : sample.tx - prev.tx
+        // Review HIGH-1: our own keepalives over the awake time since the last
+        // check, however far apart the two checks were.
+        let allowance = keepaliveAllowance(over: prev.lastUptime.map { now - $0 } ?? checkInterval)
         let unansweredSince: TimeInterval?
         if first || rxAdvanced {
             unansweredSince = nil
-        } else if txGrowth > keepaliveAllowance {
+        } else if txGrowth > allowance {
             unansweredSince = prev.unansweredSince ?? now
         } else {
             unansweredSince = prev.unansweredSince
@@ -147,7 +167,7 @@ enum DeadTunnelDetector {
         // dead peer.
         let pathStable = pathStableFor >= pathStableRequired
         let unanswered = pathStable ? unansweredSince : nil
-        let busy = rxAdvanced || txGrowth > keepaliveAllowance
+        let busy = rxAdvanced || txGrowth > allowance
 
         var next = stamped
         next.busy = busy
@@ -185,41 +205,80 @@ enum DeadTunnelDetector {
     }
 }
 
-/// MR-1623 -- ask the server why the tunnel died, BEFORE re-dialling it.
+/// MR-1623 -- ask the server about the key, BEFORE re-dialling a dead tunnel.
 ///
-/// A re-dial of a peer the server has already deleted (revoked, evicted by the
-/// device cap, replaced by another device) can never work and only burns the
-/// breaker's budget while the user stares at a dead tunnel. Android and Desktop
-/// ask `POST /vpn/heartbeat/{keyId}` about the key they were using -- the answer
-/// is `{ valid, serverOnline, message? }` -- and this is the same call, made
-/// about the OLD key the moment the detector declares the tunnel dead.
+/// A re-dial of a peer the server has already removed can never work and only
+/// burns the breaker's budget while the user stares at a dead tunnel. So the
+/// moment the detector declares the tunnel dead, the extension makes the 30 s
+/// beat's own call (`POST /vpn/heartbeat/{keyId}`) about the key the tunnel
+/// rides.
 ///
-/// The probe is best-effort and FAIL-OPEN: the extension's session rides the
-/// tunnel, so on a genuinely dead path it simply fails, and the outcome is
-/// `.unknown`, which changes nothing (the existing bounded re-dial runs).
+/// Review MEDIUM-2: the reply IS the beat's reply. It is decoded as the host's
+/// `HeartbeatResult` and acted on by the beat's own path
+/// (`PacketTunnelProvider.actOnHeartbeat`: `HeartbeatPolicy` through
+/// `TunnelHeartbeatState`, MR-2524). An ENDING (revoked, evicted, the Free
+/// allowance, ...) stops the session there, through the breaker's `revoked`
+/// budget, and tells the host which ending it was. A reaped key or a drained
+/// server is handed to the host to rebuild or move. This type only says what
+/// the dead tunnel does next; it never charges `revoked` itself.
+///
+/// Best-effort and FAIL-OPEN: no usable reply within `timeout` changes nothing
+/// (the bounded re-dial runs as before).
+///
+/// Review NOTE, where the probe goes: the extension's own URLSession does NOT
+/// ride the tunnel. NetworkExtension routes a packet tunnel provider's own
+/// connections outside its tunnel (that is how wg-go's UDP socket, in the same
+/// process, reaches the relay at all; #621 F1). So an answer proves the KEY,
+/// never the data plane: a live key does not stop a re-dial. #621 sends the
+/// beat through the tunnel, where an answer proves the data plane works too;
+/// the provider's `probeRidesTunnel` says which one the probe uses.
 enum DeadTunnelProbe {
     /// The longest the extension waits for the answer before re-dialling anyway.
     static let timeout: TimeInterval = 5
 
-    enum Outcome: Equatable, Sendable {
-        /// `valid:false` -- the key is gone server-side.
-        case keyRevoked
-        /// `valid:true, serverOnline:false` -- the node is down.
-        case serverOffline
-        /// The key is fine and the node is up: the path or the peer process died.
-        case keyValid
-        /// No usable answer (transport failure, non-2xx, garbled body).
-        case unknown
+    /// What `PacketTunnelProvider.actOnHeartbeat` did with one reply.
+    enum Handling: Equatable, Sendable {
+        /// Dropped under the heartbeat lock: the loop was cancelled, or the
+        /// tunnel rides another key now (MR-2524 review F5).
+        case dropped
+        /// An earlier reply already settled the key (handed to the host, or
+        /// ended): nothing new to do.
+        case settled
+        /// The beat's policy decided this, and it was carried out.
+        case acted(TunnelHeartbeatAction)
     }
 
-    static func classify(statusCode: Int?, json: [String: Any]?) -> Outcome {
-        guard let statusCode, (200...299).contains(statusCode), let json else { return .unknown }
-        let valid = json["valid"] as? Bool
-        let online = json["serverOnline"] as? Bool
-        if valid == false { return .keyRevoked }
-        if online == false { return .serverOffline }
-        if valid == true { return .keyValid }
-        return .unknown
+    /// What the probe learned, for the dead tunnel.
+    enum Answer: Equatable, Sendable {
+        /// No usable reply: a transport failure, the timeout, a non-2xx, a body
+        /// that is not a `HeartbeatResult`.
+        case noReply
+        /// About a key the tunnel no longer rides, or after the loop stopped.
+        case stale
+        /// The key is live. `nodeOffline`: its node reports it is not ONLINE.
+        case keyLive(nodeOffline: Bool)
+        /// A rebuild or a move: the host's to carry out (handed over now or
+        /// by an earlier reply).
+        case leftToHost
+        /// The server ended the session, and the beat's path has stopped it.
+        case ended
+    }
+
+    /// `reply` (nil: none usable) and what the beat's path did with it.
+    static func answer(reply: HeartbeatResult?, handling: Handling?) -> Answer {
+        guard let reply, let handling else { return .noReply }
+        switch handling {
+        case .dropped:
+            return .stale
+        case .settled:
+            return .leftToHost
+        case .acted(.keep):
+            return .keyLive(nodeOffline: reply.serverOnline == false)
+        case .acted(.leaveToHost):
+            return .leftToHost
+        case .acted(.stop):
+            return .ended
+        }
     }
 
     /// What the extension does about a dead tunnel.
@@ -230,16 +289,46 @@ enum DeadTunnelProbe {
         /// is still bounded: the fresh session never handshakes, and the
         /// `neverEstablished` window then charges.
         case redialOnly
+        /// Leave the tunnel as it is and start the FAST rule's clock again:
+        /// the host rebuilds or moves the session in place (MR-2525), or the
+        /// answer came back through the tunnel. The 180 s backstop still
+        /// bounds it.
+        case keepWatching
+        /// Nothing more here: the beat's path has ended the session, or the
+        /// reply was about a key the tunnel no longer rides.
+        case done
     }
 
-    /// Only evidence that re-dialling cannot help charges the breaker: a key
-    /// the server revoked, a handshake that went 180 s stale, a tunnel that
-    /// never handshook. The FAST 20 s rule and a node reported offline are
-    /// transient shapes (handover, captive portal, status flap), so they
-    /// re-dial without spending the budget.
-    static func decision(verdict: DeadTunnelDetector.Verdict, outcome: Outcome) -> Decision {
-        if outcome == .keyRevoked { return .charge(.revoked) }
-        if outcome == .serverOffline { return .redialOnly }
+    /// Only evidence that re-dialling cannot help charges the breaker here: a
+    /// handshake that went 180 s stale, a tunnel that never handshook. An
+    /// ending is charged by the beat's path, never here. The FAST 20 s rule and
+    /// a node reported offline are transient shapes (handover, captive portal,
+    /// status flap), so they re-dial without spending the budget.
+    ///
+    /// - Parameter answeredThroughTunnel: the probe rode the tunnel, so any
+    ///   answer at all proves the data plane carries traffic.
+    static func decision(verdict: DeadTunnelDetector.Verdict, answer: Answer,
+                         answeredThroughTunnel: Bool) -> Decision {
+        switch answer {
+        case .ended, .stale:
+            return .done
+        case .leftToHost:
+            // Cancelling would re-dial the key the server released, and with
+            // the kill switch off it stops the VPN before the host can rebuild
+            // or move it. The FAST rule waits for the host; the backstop still
+            // charges, as it did before MR-1622.
+            if answeredThroughTunnel || verdict == .unanswered { return .keepWatching }
+            return withoutAnswer(verdict)
+        case .keyLive(let nodeOffline):
+            if answeredThroughTunnel { return .keepWatching }
+            return nodeOffline ? .redialOnly : withoutAnswer(verdict)
+        case .noReply:
+            return withoutAnswer(verdict)
+        }
+    }
+
+    /// The verdict's own outcome, as when no answer came.
+    private static func withoutAnswer(_ verdict: DeadTunnelDetector.Verdict) -> Decision {
         switch verdict {
         case .stalled:        return .charge(.diedAfterHandshake)
         case .neverHandshook: return .charge(.neverEstablished)
@@ -249,11 +338,9 @@ enum DeadTunnelProbe {
 
     /// What the host shows after the drop (`Tunnel failed: <reason>`), or nil to
     /// keep the generic "stopped responding" text. Short labels, not paragraphs.
-    static func reason(for outcome: Outcome) -> String? {
-        switch outcome {
-        case .keyRevoked:    return "connection revoked"
-        case .serverOffline: return "server offline"
-        case .keyValid, .unknown: return nil
-        }
+    /// An ending says its own sentence through the hand-off instead.
+    static func reason(for answer: Answer) -> String? {
+        if case .keyLive(nodeOffline: true) = answer { return "server offline" }
+        return nil
     }
 }

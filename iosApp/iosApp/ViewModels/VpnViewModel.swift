@@ -1414,6 +1414,12 @@ final class VpnViewModel: ObservableObject {
                 // Protected -- so finish the fail-open first. Not clearing on a
                 // failed attempt keeps it retried next tick.
                 if isConnected, failOpenAppliedFor != record {
+                    // #605 review LOW-3: while the host's own rebuild, switch or
+                    // disconnect owns the session (the hand-off gate's `.wait`,
+                    // same `busy`), failing open would stop it mid-swap and
+                    // DELETE the key it is replacing. Retried next tick, like a
+                    // fail-open that could not run.
+                    guard !(isRebuildingLive || isTearingDownForRedial) else { return }
                     guard vpnManager.failOpenAndStop() else { return }
                     releaseServerSlot()
                     resetSessionState()

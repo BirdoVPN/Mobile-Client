@@ -537,7 +537,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// (the shared record, review F2), and an inferred ending never replaces a
     /// rebuild or a move already handed over for the same key.
     /// Logs name the verdict only: no key, no server, no account.
-    private func actOnHeartbeat(_ reply: HeartbeatResult, keyId: String) {
+    ///
+    /// MR-1623 (#605 review MEDIUM-2): the dead-tunnel probe's reply comes
+    /// through here too, so it is judged and carried out exactly as the beat's.
+    /// `handled` reports what was done, for the probe: nothing reported means
+    /// the reply was dropped.
+    private func actOnHeartbeat(_ reply: HeartbeatResult, keyId: String,
+                                handled: (DeadTunnelProbe.Handling) -> Void = { _ in }) {
         // Keychain reads outside the lock.
         let store = TunnelBreakerStore.shared
         let sharedLastOk = store.heartbeatLastOk(for: keyId)
@@ -556,15 +562,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         heartbeatLock.unlock()
         if let okToShare { store.setHeartbeatLastOk(okToShare, keyId: keyId) }
         // nil: the server already settled this key, and it was acted on then.
-        guard let action else { return }
+        guard let action else {
+            handled(.settled)
+            return
+        }
         switch action {
         case .keep:
+            handled(.acted(action))
             return
         case .leaveToHost(let verdict):
             TunnelBreakerStore.shared.setHeartbeatHandOff(
                 HeartbeatHandOff(keyId: keyId, verdict: verdict, decidedAt: now.timeIntervalSince1970))
             os_log("Heartbeat: %{public}@ left to the app, the tunnel stays up",
                    log: log, type: .info, verdict.rawValue)
+            handled(.acted(action))
         case .stop(let verdict):
             TunnelBreakerStore.shared.setHeartbeatHandOff(
                 HeartbeatHandOff(keyId: keyId, verdict: verdict, decidedAt: now.timeIntervalSince1970))
@@ -579,6 +590,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // put a new peer on this tunnel, and that one is not ended.
             guard heartbeatStillBeats(keyId) else { return }
             handleDataPlaneFailure(.revoked, error: TunnelError.connectionRevoked)
+            handled(.acted(action))
         }
     }
 
@@ -708,21 +720,35 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return request
     }
 
-    /// MR-1623: ask the server why the tunnel died, about the key we were just
-    /// using. Best-effort, bounded by `DeadTunnelProbe.timeout`, fail-open.
-    private func probeDeadKey(keyId: String, token: String, clientVersion: String) async -> DeadTunnelProbe.Outcome {
+    /// Whether `probeDeadKey` rides the tunnel (#605 review NOTE). It does not:
+    /// `heartbeatSession` is a plain URLSession in this process, and
+    /// NetworkExtension routes a packet tunnel provider's own connections
+    /// outside its tunnel (that is how wg-go's UDP socket here reaches the relay
+    /// at all; #621 F1). So the probe's answer proves the key, never the data
+    /// plane. #621 removes `heartbeatSession` and sends the beat THROUGH the
+    /// tunnel (`heartbeatTransport`). Whichever of #605/#621 lands second
+    /// switches `probeDeadKey` to `heartbeatTransport.send` and sets this to
+    /// true (DeadTunnelWiringTests checks the two agree).
+    private static let probeRidesTunnel = false
+
+    /// MR-1623: ask the server about the key the tunnel rides, the moment it is
+    /// judged dead. Best-effort, bounded by `DeadTunnelProbe.timeout`,
+    /// fail-open: nil when there is no usable reply. Read exactly as the beat
+    /// reads its own (review MEDIUM-2): the host's `HeartbeatResult` and decoder.
+    private func probeDeadKey(keyId: String, token: String, clientVersion: String) async -> HeartbeatResult? {
         guard let request = makeHeartbeatRequest(keyId: keyId, token: token,
                                                  clientVersion: clientVersion,
                                                  timeout: DeadTunnelProbe.timeout) else {
-            return .unknown
+            return nil
         }
         do {
             let (data, response) = try await heartbeatSession.data(for: request)
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            return DeadTunnelProbe.classify(statusCode: (response as? HTTPURLResponse)?.statusCode,
-                                            json: json)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            return try? JSONDecoder().decode(HeartbeatResult.self, from: data)
         } catch {
-            return .unknown
+            return nil
         }
     }
 
@@ -870,18 +896,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             break
         }
 
-        // MR-1623: before re-dialling, ask the server why. A key it no longer
-        // knows can never be re-dialled; a node it reports offline will not
-        // come back by dialling the same node. Fail-open on no answer (the
-        // probe's session rides the tunnel, so on a dead path it is .unknown).
-        let outcome = await probeDeadKey(keyId: keyId, token: token, clientVersion: clientVersion)
+        // MR-1623: before re-dialling, ask the server about the key. Its reply
+        // goes through the beat's own path (review MEDIUM-2): an ending stops
+        // the session there, through the breaker, and says which ending; a
+        // reaped key or a drained server is handed to the host to rebuild or
+        // move. Fail-open on no answer. The probe goes outside the tunnel
+        // (`probeRidesTunnel`), so a live key does not prove the data plane.
+        let reply = await probeDeadKey(keyId: keyId, token: token, clientVersion: clientVersion)
         if Task.isCancelled { return }
-        let decision = DeadTunnelProbe.decision(verdict: verdict, outcome: outcome)
-        os_log("Data plane dead: %{public}@, server says %{public}@",
+        var handling: DeadTunnelProbe.Handling?
+        if let reply {
+            handling = .dropped
+            actOnHeartbeat(reply, keyId: keyId) { handling = $0 }
+        }
+        let answer = DeadTunnelProbe.answer(reply: reply, handling: handling)
+        let decision = DeadTunnelProbe.decision(verdict: verdict, answer: answer,
+                                                answeredThroughTunnel: Self.probeRidesTunnel)
+        os_log("Data plane dead: %{public}@, answer %{public}@, then %{public}@",
                log: log, type: .error,
-               String(describing: verdict), String(describing: outcome))
+               String(describing: verdict), String(describing: answer), String(describing: decision))
         // Tell the app: the host shows this as "Tunnel failed: <reason>".
-        if let reason = DeadTunnelProbe.reason(for: outcome) { recordFailure(reason) }
+        if let reason = DeadTunnelProbe.reason(for: answer) { recordFailure(reason) }
         let stopped = NSError(
             domain: "app.birdo.vpn.tunnel",
             code: -1001,
@@ -889,12 +924,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         )
         switch decision {
         case .charge(let kind):
-            handleDataPlaneFailure(kind, error: kind == .revoked ? TunnelError.connectionRevoked : stopped)
+            handleDataPlaneFailure(kind, error: stopped)
         case .redialOnly:
             // Cancel WITHOUT recording: the on-demand rule (or the user) re-dials,
             // and this can never trip the breaker.
             stopHeartbeat()
             cancelTunnelWithError(stopped)
+        case .keepWatching:
+            // The tunnel stays; the FAST rule needs another 20 s of unanswered
+            // sends before it asks again.
+            liveness.unansweredSince = nil
+        case .done:
+            return
         }
     }
 

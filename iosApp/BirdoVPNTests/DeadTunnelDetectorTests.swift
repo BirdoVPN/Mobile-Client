@@ -64,6 +64,33 @@ final class DeadTunnelDetectorTests: XCTestCase {
         XCTAssertGreaterThan(D.keepaliveAllowance, 0)
     }
 
+    /// Review HIGH-1: one keepalive per 25 s of the time that really passed,
+    /// plus one for a window that straddles a send.
+    func testKeepaliveAllowanceFollowsTheTimeBetweenChecks() {
+        XCTAssertEqual(D.keepaliveAllowance(over: 10), 32)
+        XCTAssertEqual(D.keepaliveAllowance(over: 24.9), 32)
+        XCTAssertEqual(D.keepaliveAllowance(over: 25), 64)
+        XCTAssertEqual(D.keepaliveAllowance(over: 30), 64)
+        XCTAssertEqual(D.keepaliveAllowance(over: 50), 96)
+        XCTAssertEqual(D.keepaliveAllowance(over: -5), 32)
+        XCTAssertEqual(D.keepaliveAllowance(over: .infinity), D.keepaliveAllowance(over: 365 * 24 * 60 * 60))
+    }
+
+    /// The FAST rule still fires on a real dead path read 30 s apart: wg-go
+    /// re-sends a 148-byte initiation every 5 s, far above two keepalives.
+    func testUnansweredHandshakesStillFireTheFastRuleAtThirtySeconds() {
+        var state = D.Liveness()
+        var verdicts: [D.Verdict] = []
+        for i in 0..<3 {
+            let t = TimeInterval(i) * 30
+            let (n, v) = D.assess(prev: state, sample: D.Sample(rx: 100, tx: Int64(100 + i * 6 * 148), handshakeAge: 30),
+                                  now: 1000 + t, wall: 1_700_000_000 + t)
+            state = n
+            verdicts.append(v)
+        }
+        XCTAssertEqual(verdicts, [.alive, .alive, .unanswered])
+    }
+
     func testStaleHandshakeBackstop() {
         let v = run([(100, 100, 170), (100, 110, 181)])
         XCTAssertEqual(v, [.alive, .stalled])
@@ -118,33 +145,112 @@ final class DeadTunnelDetectorTests: XCTestCase {
 
     // MARK: - MR-1623 probe
 
-    func testProbeClassifiesTheHeartbeatBody() {
-        typealias P = DeadTunnelProbe
-        XCTAssertEqual(P.classify(statusCode: 200, json: ["valid": false, "serverOnline": false]), .keyRevoked)
-        XCTAssertEqual(P.classify(statusCode: 200, json: ["valid": true, "serverOnline": false]), .serverOffline)
-        XCTAssertEqual(P.classify(statusCode: 200, json: ["valid": true, "serverOnline": true]), .keyValid)
+    private typealias P = DeadTunnelProbe
+
+    private func reply(_ json: String) throws -> HeartbeatResult {
+        try JSONDecoder().decode(HeartbeatResult.self, from: Data(json.utf8))
     }
 
+    /// The probe's reply as the provider carries it (review MEDIUM-2): the
+    /// beat's state decides it (`actOnHeartbeat` reports `.acted(action)`, or
+    /// `.settled` for nil), then the dead tunnel's answer.
+    private func probeAnswer(_ json: String, state: inout TunnelHeartbeatState) throws -> P.Answer {
+        let r = try reply(json)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let action = state.decide(r, keyId: "k1", multiHop: false, startedAt: start,
+                                  now: start.addingTimeInterval(40), sharedLastOk: start.addingTimeInterval(30))
+        let handling: P.Handling = action.map { P.Handling.acted($0) } ?? P.Handling.settled
+        return P.answer(reply: r, handling: handling)
+    }
+
+    private let deadVerdicts: [D.Verdict] = [.unanswered, .stalled, .neverHandshook]
+    private let allAnswers: [P.Answer] = [.noReply, .stale, .keyLive(nodeOffline: false), .keyLive(nodeOffline: true),
+                                          .leftToHost, .ended]
+
+    func testTheProbeAnswerIsWhatTheBeatsPathDid() throws {
+        var state = TunnelHeartbeatState()
+        XCTAssertEqual(try probeAnswer(#"{"valid":true,"serverOnline":true,"reason":"ok"}"#, state: &state),
+                       .keyLive(nodeOffline: false))
+        state = TunnelHeartbeatState()
+        XCTAssertEqual(try probeAnswer(#"{"valid":true,"serverOnline":false,"reason":"server_offline"}"#, state: &state),
+                       .keyLive(nodeOffline: true))
+        state = TunnelHeartbeatState()
+        XCTAssertEqual(try probeAnswer(#"{"valid":false,"reason":"reaped"}"#, state: &state), .leftToHost)
+        // The key is settled now: a second reply about it is the host's already.
+        XCTAssertEqual(try probeAnswer(#"{"valid":false,"reason":"reaped"}"#, state: &state), .leftToHost)
+        state = TunnelHeartbeatState()
+        XCTAssertEqual(try probeAnswer(#"{"valid":false,"reason":"evicted"}"#, state: &state), .ended)
+        // A reply dropped under the lock (cancelled, or another key) is stale.
+        XCTAssertEqual(P.answer(reply: try reply(#"{"valid":false,"reason":"revoked"}"#), handling: .dropped), .stale)
+    }
+
+    /// No usable reply changes nothing: the verdict's own outcome, as before.
     func testProbeFailsOpenOnAnythingUnclear() {
-        typealias P = DeadTunnelProbe
-        XCTAssertEqual(P.classify(statusCode: nil, json: nil), .unknown)
-        XCTAssertEqual(P.classify(statusCode: 401, json: ["valid": false]), .unknown)
-        XCTAssertEqual(P.classify(statusCode: 503, json: nil), .unknown)
-        XCTAssertEqual(P.classify(statusCode: 200, json: nil), .unknown)
-        XCTAssertEqual(P.classify(statusCode: 200, json: [:]), .unknown)
+        XCTAssertEqual(P.answer(reply: nil, handling: nil), P.Answer.noReply)
+        XCTAssertEqual(P.answer(reply: nil, handling: .settled), P.Answer.noReply)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .noReply, answeredThroughTunnel: false), .redialOnly)
+        XCTAssertEqual(P.decision(verdict: .stalled, answer: .noReply, answeredThroughTunnel: false),
+                       .charge(.diedAfterHandshake))
+        XCTAssertEqual(P.decision(verdict: .neverHandshook, answer: .noReply, answeredThroughTunnel: false),
+                       .charge(.neverEstablished))
     }
 
     func testOnlyHardEvidenceChargesTheBreaker() {
-        typealias P = DeadTunnelProbe
-        XCTAssertEqual(P.decision(verdict: .unanswered, outcome: .keyRevoked), .charge(.revoked))
-        XCTAssertEqual(P.decision(verdict: .stalled, outcome: .keyValid), .charge(.diedAfterHandshake))
-        XCTAssertEqual(P.decision(verdict: .stalled, outcome: .unknown), .charge(.diedAfterHandshake))
-        XCTAssertEqual(P.decision(verdict: .neverHandshook, outcome: .unknown), .charge(.neverEstablished))
+        XCTAssertEqual(P.decision(verdict: .stalled, answer: .keyLive(nodeOffline: false), answeredThroughTunnel: false),
+                       .charge(.diedAfterHandshake))
+        XCTAssertEqual(P.decision(verdict: .neverHandshook, answer: .keyLive(nodeOffline: false),
+                                  answeredThroughTunnel: false), .charge(.neverEstablished))
         // The FAST rule re-dials but never spends the budget (handover, portal).
-        XCTAssertEqual(P.decision(verdict: .unanswered, outcome: .unknown), .redialOnly)
-        XCTAssertEqual(P.decision(verdict: .unanswered, outcome: .keyValid), .redialOnly)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .keyLive(nodeOffline: false),
+                                  answeredThroughTunnel: false), .redialOnly)
         // A node-status flap cannot trip it either.
-        XCTAssertEqual(P.decision(verdict: .stalled, outcome: .serverOffline), .redialOnly)
+        XCTAssertEqual(P.decision(verdict: .stalled, answer: .keyLive(nodeOffline: true), answeredThroughTunnel: false),
+                       .redialOnly)
+    }
+
+    /// Review MEDIUM-2: an ending is charged by the beat's path (its one
+    /// `revoked` charge), never by the dead-tunnel decision, whatever it hears.
+    func testTheDeadTunnelDecisionNeverChargesRevoked() {
+        for verdict in deadVerdicts {
+            for answer in allAnswers {
+                for through in [false, true] {
+                    XCTAssertNotEqual(P.decision(verdict: verdict, answer: answer, answeredThroughTunnel: through),
+                                      .charge(.revoked), "\(verdict), \(answer), through the tunnel: \(through)")
+                }
+            }
+            XCTAssertEqual(P.decision(verdict: verdict, answer: .ended, answeredThroughTunnel: false), .done)
+            XCTAssertEqual(P.decision(verdict: verdict, answer: .stale, answeredThroughTunnel: false), .done)
+        }
+    }
+
+    /// Review MEDIUM-2: a reaped key (or a drained server) is the host's to
+    /// rebuild (or move) in place. The FAST rule leaves the tunnel to it; the
+    /// 180 s backstop still charges as it did before MR-1622.
+    func testAReapedKeyLeavesTheTunnelToTheHostsRebuild() throws {
+        var state = TunnelHeartbeatState()
+        let answer = try probeAnswer(#"{"valid":false,"serverOnline":true,"reason":"reaped"}"#, state: &state)
+        XCTAssertEqual(answer, .leftToHost)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: answer, answeredThroughTunnel: false), .keepWatching)
+        XCTAssertEqual(P.decision(verdict: .stalled, answer: answer, answeredThroughTunnel: false),
+                       .charge(.diedAfterHandshake))
+        XCTAssertEqual(P.decision(verdict: .neverHandshook, answer: answer, answeredThroughTunnel: false),
+                       .charge(.neverEstablished))
+        state = TunnelHeartbeatState()
+        XCTAssertEqual(try probeAnswer(#"{"valid":false,"serverOnline":false,"reason":"server_offline"}"#, state: &state),
+                       .leftToHost)
+    }
+
+    /// Review NOTE: outside the tunnel (this head) a live key proves the key,
+    /// not the data plane, so the FAST rule still re-dials. Through the tunnel
+    /// (#621's transport) any answer proves the data plane carries traffic.
+    func testALiveKeyStopsARedialOnlyWhenTheAnswerRodeTheTunnel() {
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .keyLive(nodeOffline: false), answeredThroughTunnel: false),
+                       .redialOnly)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .keyLive(nodeOffline: false), answeredThroughTunnel: true),
+                       .keepWatching)
+        XCTAssertEqual(P.decision(verdict: .stalled, answer: .keyLive(nodeOffline: true), answeredThroughTunnel: true),
+                       .keepWatching)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .noReply, answeredThroughTunnel: true), .redialOnly)
     }
 
     // MARK: - Path changes and deep sleep
@@ -205,11 +311,11 @@ final class DeadTunnelDetectorTests: XCTestCase {
     }
 
     func testProbeReasonsAreShortLabels() {
-        typealias P = DeadTunnelProbe
-        XCTAssertEqual(P.reason(for: .keyRevoked), "connection revoked")
-        XCTAssertEqual(P.reason(for: .serverOffline), "server offline")
-        XCTAssertNil(P.reason(for: .keyValid))
-        XCTAssertNil(P.reason(for: .unknown))
+        XCTAssertEqual(P.reason(for: .keyLive(nodeOffline: true)), "server offline")
+        // An ending says its own sentence through the hand-off.
+        for answer in allAnswers where answer != .keyLive(nodeOffline: true) {
+            XCTAssertNil(P.reason(for: answer), "\(answer)")
+        }
         XCTAssertLessThanOrEqual(P.timeout, 5)
     }
 
