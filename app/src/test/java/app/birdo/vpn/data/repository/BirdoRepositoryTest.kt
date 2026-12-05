@@ -1714,6 +1714,37 @@ class BirdoRepositoryTest {
         }
     }
 
+    /**
+     * Refresh of #622 onto main: the sign-out's call sits in logout()'s
+     * NonCancellable finally (MR-2761), with the token clear. A sign-out whose
+     * caller is cancelled during the server half still forgets the answers,
+     * as it still clears the tokens. (The erasure's call runs in
+     * clearAfterErasure(), synchronously after a confirmed deletion; the test
+     * above pins it.)
+     */
+    @Test
+    fun `a sign-out cancelled during its server half still forgets the API answers kept for Stealth`() = runTest {
+        val live = liveDohAnswers()
+        live["api.birdo.app"] = keptAnswer
+        try {
+            val onTheWire = CompletableDeferred<Unit>()
+            coEvery { api.logout() } coAnswers {
+                onTheWire.complete(Unit)
+                awaitCancellation()
+            }
+
+            val signOut = launch { repository.logout() }
+            onTheWire.await()
+            signOut.cancel()
+            signOut.join()
+
+            verify(exactly = 1) { tokenManager.clearAll() }
+            assertTrue("a cancelled sign-out kept an API answer: ${live.keys}", live.isEmpty())
+        } finally {
+            live.clear()
+        }
+    }
+
     @Test
     fun `a dead session keeps the API answers kept for Stealth`() = runTest {
         val live = liveDohAnswers()
