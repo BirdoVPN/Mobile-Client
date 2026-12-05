@@ -21,9 +21,10 @@ import os.log
 /// `Task`, whose closure is `@Sendable` and therefore requires a Sendable
 /// `self`. The cross-context mutable state is `heartbeatTask` and
 /// `tunnelStartedAt` (via its locked accessor), both guarded by
-/// `heartbeatLock`; the lazily-initialised `adapter`/`heartbeatSession` are set
-/// once and treated as effectively immutable thereafter (the existing stats /
-/// wake callbacks already read them off-thread). Mirrors the codebase's
+/// `heartbeatLock`; the lazily-initialised `adapter`, `heartbeatTransport` and
+/// `deadKeyProbeSession` are set once and treated as effectively immutable
+/// thereafter (the existing stats / wake callbacks already read them
+/// off-thread). Mirrors the codebase's
 /// `VPNManager: @unchecked Sendable` posture on the host side.
 final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let log = OSLog(subsystem: "app.birdo.vpn.tunnel", category: "tunnel")
@@ -44,9 +45,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// in the host app: iOS suspends the host seconds after the device locks,
     /// so a host-app timer stops and the backend reaps the peer after 5 min —
     /// with the kill switch ON (includeAllNetworks) that blackholes ALL device
-    /// traffic. The extension lives exactly as long as the tunnel and its
-    /// URLSession rides the live tunnel, so it can keep the peer alive as long
-    /// as the tunnel is up.
+    /// traffic. The extension lives exactly as long as the tunnel, so it can
+    /// keep the peer alive as long as the tunnel is up. Its request goes
+    /// THROUGH the tunnel (`heartbeatTransport`, MR-953 F1): a URLSession here
+    /// does not, because NetworkExtension routes the provider's own
+    /// connections outside its own tunnel.
     private static let heartbeatInterval: TimeInterval = 30
     /// Base URL of the API — same host the host app's APIClient targets.
     private static let apiBaseURL = URL(string: "https://api.birdo.app")!
@@ -100,13 +103,27 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _breakerNodeId = newValue }
     }
 
-    /// Dedicated URLSession for the heartbeat. Ephemeral + no cache so no auth
-    /// header or body is ever written to disk, matching the host APIClient —
-    /// and SPKI-PINNED like the host APIClient. This session carries the
-    /// account's bearer token every 30 s for the tunnel's whole life, a
-    /// strictly higher-volume exposure than the host app's occasional calls,
-    /// so an unpinned session here was a hole in the app's pinning guarantee.
-    private lazy var heartbeatSession: URLSession = {
+    /// The heartbeat's connection, THROUGH this tunnel or not at all (MR-953
+    /// F1, TunnelHeartbeatTransport). It was a URLSession, which
+    /// NetworkExtension routes outside the provider's own tunnel: the bearer
+    /// token, the key id and a lookup of api.birdo.app left from the user's
+    /// real IP every 30 s. Still no cookie, cache or disk (a raw TLS
+    /// connection keeps nothing), and still SPKI-PINNED like the host
+    /// APIClient (`HeartbeatPins`): this connection carries the account's
+    /// bearer token every 30 s for the tunnel's whole life.
+    private lazy var heartbeatTransport = TunnelHeartbeatTransport(provider: self)
+
+    /// The ONE request this extension sends OUTSIDE its tunnel: the MR-1623
+    /// dead-key probe (`probeDeadKey`), by the owner's decision of 2026-12-05
+    /// (MR-2339, option (a)). It is asked only right after the tunnel was
+    /// judged dead, and it must be answered then, which only a connection
+    /// outside the tunnel can be: that is how a revoked or reaped key is found
+    /// on a dead tunnel, instead of minutes later. NetworkExtension routes a
+    /// URLSession here outside the tunnel. Ephemeral, no cookie or cache, and
+    /// SPKI-PINNED with the beat's own pin set and decision
+    /// (`DeadKeyProbePinningDelegate`, `HeartbeatPins`). Nothing else may use
+    /// it (TunnelRouteContractGuardTests).
+    private lazy var deadKeyProbeSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
@@ -114,7 +131,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config,
-                          delegate: HeartbeatPinningDelegate(),
+                          delegate: DeadKeyProbePinningDelegate(),
                           delegateQueue: nil)
     }()
 
@@ -613,6 +630,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// so a dead peer stops blackholing traffic even while the host app is
     /// suspended. Transport failures and a stale-token 401 are IGNORED — a
     /// missed heartbeat or an expired token must never kill a live tunnel.
+    ///
+    /// MR-953 F1 limit: the beat goes THROUGH the tunnel, so `{valid:false}`
+    /// arrives only while the node still carries this peer (a revoked key on a
+    /// live node). A node that has already dropped the peer carries nothing.
+    /// That is found by the dead-tunnel check below (MR-1622) and its dead-key
+    /// probe (MR-1623), the one request sent outside the tunnel (owner
+    /// decision, MR-2339 option (a); `deadKeyProbeSession`).
     private func startHeartbeat(keyId: String, token: String, clientVersion: String) {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
@@ -633,8 +657,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 ticks += 1
                 // Data-plane liveness FIRST, and independently of the network
                 // heartbeat below. The heartbeat cannot detect a dead tunnel: its
-                // URLSession rides the live tunnel, so the one condition worth
-                // detecting is exactly the condition that disables the detector.
+                // request goes through the tunnel (MR-953 F1), so the one condition
+                // worth detecting is exactly the condition that disables the detector.
                 // Battery: while the tunnel is idle one read every third tick
                 // (30 s) is enough; traffic flowing keeps the 10 s cadence.
                 if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
@@ -673,10 +697,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await heartbeatSession.data(for: request)
+            (data, response) = try await heartbeatTransport.send(request)
+        } catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {
+            // MR-953 F1: no way into the tunnel, so the beat is skipped. It is
+            // never sent around the tunnel instead.
+            os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
+            return
         } catch {
             // Transient transport failure — NEVER tear down over a missed beat.
-            os_log("Heartbeat transport failure (ignored)", log: log, type: .info)
+            // vpn-88 LOW-1: say why, by the case's name only. The enum is
+            // payload-free (CaseIterable keeps it so), and anything else is
+            // "unclassified", never its own description.
+            let cause = (error as? TunnelHeartbeatTransport.TransportError).map { String(describing: $0) } ?? "unclassified"
+            os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)
             return
         }
         guard let http = response as? HTTPURLResponse else { return }
@@ -725,12 +758,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// fail-open: nil when there is no usable reply. Read exactly as the beat
     /// reads its own (review MEDIUM-2): the host's `HeartbeatResult` and decoder.
     ///
-    /// It goes OUTSIDE the tunnel (#605 review NOTE): `heartbeatSession` is a
-    /// plain URLSession in this process, and NetworkExtension routes a packet
-    /// tunnel provider's own connections outside its tunnel (that is how
-    /// wg-go's UDP socket here reaches the relay at all; #621 F1). So it is
+    /// It goes OUTSIDE the tunnel, on purpose: the owner's decision of
+    /// 2026-12-05 (MR-2339, option (a)) keeps it on `deadKeyProbeSession`, the
+    /// one request this extension sends outside its tunnel, while the 30 s beat
+    /// goes through it (`heartbeatTransport`, MR-953 F1). NetworkExtension
+    /// routes a packet tunnel provider's own connections outside its tunnel
+    /// (that is how wg-go's UDP socket here reaches the relay at all). So it is
     /// answered on a dead tunnel too, and its answer proves the key, never the
     /// data plane (`DeadTunnelProbe.decision`).
+    ///
+    /// The send below is the probe's ONE switch point. Moving the probe into
+    /// the tunnel (option (b)) is that line, `heartbeatTransport.send(request)`,
+    /// and DeadTunnelWiringTests then asks for `DeadTunnelProbe.decision` to be
+    /// revisited: through the tunnel, a dead tunnel never answers.
     private func probeDeadKey(keyId: String, token: String, clientVersion: String) async -> HeartbeatResult? {
         guard let request = makeHeartbeatRequest(keyId: keyId, token: token,
                                                  clientVersion: clientVersion,
@@ -738,7 +778,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return nil
         }
         do {
-            let (data, response) = try await heartbeatSession.data(for: request)
+            let (data, response) = try await deadKeyProbeSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -1152,7 +1192,10 @@ enum TunnelError: Error, LocalizedError {
 
 // MARK: - Certificate Pinning (extension copy)
 
-/// SPKI-pinning URLSession delegate for the heartbeat session.
+/// SPKI pinning for the heartbeat's TLS connection (TunnelHeartbeatTransport)
+/// and for the dead-key probe's session (`DeadKeyProbePinningDelegate`). It
+/// was the heartbeat URLSession's delegate until the heartbeat moved into the
+/// tunnel (MR-953 F1); the pin set and the check are unchanged.
 ///
 /// The appex and the host app do not share source files, so — exactly like
 /// `sharedAccessGroup` above — this is a deliberate per-target copy of the
@@ -1160,10 +1203,11 @@ enum TunnelError: Error, LocalizedError {
 /// lockstep with it (and with Android's `NetworkModule.kt` /
 /// `network_security_config.xml`). Pin-set expiration: 2027-06-01.
 ///
-/// Fails CLOSED on every uncertain path: standard CA validation first, then at
-/// least one certificate in the chain must match a pinned SPKI hash; an
-/// unreadable chain or key cancels the challenge rather than falling through.
-private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
+/// Fails CLOSED on every uncertain path: standard CA validation for the host
+/// first, then at least one certificate in the chain must match a pinned SPKI
+/// hash; an unreadable chain or key refuses rather than falling through
+/// (`PinnedTrust`, HeartbeatTrust.swift).
+enum HeartbeatPins {
     /// Base64-encoded SHA-256 hashes of the SubjectPublicKeyInfo (SPKI) of
     /// every certificate we accept, anywhere in the chain.
     ///
@@ -1202,6 +1246,21 @@ private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
         "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
     ]
 
+    /// True only when `trust` passes standard validation as `host` AND at least
+    /// one certificate in its chain matches a pinned SPKI. The decision itself
+    /// is `PinnedTrust.isTrusted` (HeartbeatTrust.swift), which the unit tests
+    /// run against certificate fixtures; this supplies the pin set.
+    static func isTrusted(_ trust: SecTrust, host: String) -> Bool {
+        PinnedTrust.isTrusted(trust, host: host, pins: pins)
+    }
+}
+
+/// The dead-key probe's URLSession delegate (`deadKeyProbeSession`, owner
+/// decision MR-2339 option (a)). The one request outside the tunnel is pinned
+/// exactly as the beat is: the same pin set and the same decision
+/// (`HeartbeatPins.isTrusted`, `PinnedTrust`). Fails CLOSED: a server-trust
+/// challenge that does not pass is cancelled.
+private final class DeadKeyProbePinningDelegate: NSObject, URLSessionDelegate {
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
@@ -1212,79 +1271,10 @@ private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-
-        var trustError: CFError?
-        guard SecTrustEvaluateWithError(trust, &trustError) else {
+        if HeartbeatPins.isTrusted(trust, host: challenge.protectionSpace.host) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
-            return
         }
-
-        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        for cert in chain {
-            guard let pubKey = SecCertificateCopyKey(cert),
-                  let pubKeyData = SecKeyCopyExternalRepresentation(pubKey, nil) as Data? else {
-                continue
-            }
-            let spkiHeader = Self.spkiHeader(for: pubKey)
-            var hashable = spkiHeader
-            hashable.append(pubKeyData)
-            let hash = Self.sha256(hashable).base64EncodedString()
-            if Self.pins.contains(hash) {
-                completionHandler(.useCredential, URLCredential(trust: trust))
-                return
-            }
-        }
-        completionHandler(.cancelAuthenticationChallenge, nil)
-    }
-
-    /// ASN.1 SubjectPublicKeyInfo header bytes that prefix the raw key data
-    /// produced by `SecKeyCopyExternalRepresentation`. RSA 2048/4096 +
-    /// EC P-256 / P-384 cover every CA in the pin set.
-    private static func spkiHeader(for key: SecKey) -> Data {
-        let attrs = SecKeyCopyAttributes(key) as? [CFString: Any] ?? [:]
-        let type = (attrs[kSecAttrKeyType] as? String) ?? ""
-        let size = (attrs[kSecAttrKeySizeInBits] as? Int) ?? 0
-        let rsaType = kSecAttrKeyTypeRSA as String
-        let ecType = kSecAttrKeyTypeECSECPrimeRandom as String
-        switch (type, size) {
-        case (rsaType, 2048):
-            return Data([
-                0x30, 0x82, 0x01, 0x22, 0x30, 0x0d, 0x06, 0x09,
-                0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-                0x01, 0x05, 0x00, 0x03, 0x82, 0x01, 0x0f, 0x00,
-            ])
-        case (rsaType, 4096):
-            return Data([
-                0x30, 0x82, 0x02, 0x22, 0x30, 0x0d, 0x06, 0x09,
-                0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-                0x01, 0x05, 0x00, 0x03, 0x82, 0x02, 0x0f, 0x00,
-            ])
-        case (ecType, 256):
-            return Data([
-                0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
-                0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-                0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
-                0x42, 0x00,
-            ])
-        case (ecType, 384):
-            return Data([
-                0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86,
-                0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
-                0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
-            ])
-        default:
-            return Data() // Unknown key type — hash will not match any pin.
-        }
-    }
-
-    private static func sha256(_ data: Data) -> Data {
-        var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        data.withUnsafeBytes {
-            _ = CC_SHA256($0.baseAddress, CC_LONG(data.count), &hash)
-        }
-        return Data(hash)
     }
 }

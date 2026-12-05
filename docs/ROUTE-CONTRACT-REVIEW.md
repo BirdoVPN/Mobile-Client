@@ -77,3 +77,33 @@ into `includedRoutes` unmasked. One residual path is recorded above. The floors
 that already existed (full tunnel, IPv6 blackhole, no split tunnel) now have
 tests; before this PR they were inside `VPNManager`, which the unit-test bundle
 cannot compile.
+
+### Extension heartbeat (MR-953 F1, MR-2339)
+
+The extension's 30 s heartbeat used a URLSession, which NetworkExtension routes
+outside the provider's own tunnel: the bearer token, the key id and a lookup of
+api.birdo.app left from the user's real IP every 30 s. It now goes THROUGH the
+tunnel (`TunnelHeartbeatTransport`): Network.framework on `virtualInterface`
+(iOS 18 / macOS 15), `createTCPConnectionThroughTunnel` before that, TLS 1.2 or
+newer, SPKI-pinned (`HeartbeatPins`, `PinnedTrust`). With no way into the
+tunnel the beat is skipped; it is never sent around the tunnel. Tests:
+`HeartbeatHTTPTests`, `HeartbeatExchangeTests`, `HeartbeatTrustTests`,
+`TunnelRouteContractGuardTests`.
+
+One request stays outside, by the owner's decision of 2026-12-05 (option (a)):
+the MR-1623 dead-key probe (`deadKeyProbeSession`, pinned with the same pins
+and decision). It is sent only right after the tunnel was judged dead, when
+only an answer from outside the tunnel can arrive; that is how a revoked or
+reaped key is found on a dead tunnel. The probe's send is its one switch point,
+and `TunnelRouteContractGuardTests` fails if any other URLSession request
+appears in the provider.
+
+The cost of the beat going through the tunnel: its `{valid:false}` answer
+arrives only while the node still carries the peer. A node that has already
+dropped the peer carries nothing; the dead-tunnel check (MR-1622) and the
+dead-key probe find that instead.
+
+Device checks (the owner's, and they gate the merge): during a healthy session
+a capture on the physical interface shows no TLS to api.birdo.app from the
+extension (the probe fires only after a dead-tunnel verdict), and the server's
+lastSeen keeps moving with the app in the background.

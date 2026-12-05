@@ -286,6 +286,20 @@ targets:
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.
       - path: iosApp/Services/HeartbeatRecords.swift
+      # MR-953 F1 (MR-2339): the heartbeat's HTTP/1.1 bytes, which the extension
+      # sends THROUGH the tunnel (TunnelHeartbeatTransport). Foundation-only,
+      # pinned by HeartbeatHTTPTests; the transport itself needs NetworkExtension.
+      - path: PacketTunnel/HeartbeatHTTP.swift
+      # ...the exchange around those bytes: its deadline (the request's own
+      # timeout, capped), its exactly-once completion and its errors.
+      # Foundation-only, run by HeartbeatExchangeTests.
+      - path: PacketTunnel/HeartbeatExchange.swift
+      # ...and the trust decision of that connection (standard validation, then
+      # an SPKI pin) with the iOS 17 path's write gate. Foundation + Security +
+      # CommonCrypto, all system frameworks, so HeartbeatTrustTests runs the
+      # real decision against certificate fixtures. The pin SET stays in
+      # PacketTunnelProvider.swift, which this bundle cannot compile.
+      - path: PacketTunnel/HeartbeatTrust.swift
       # D18 BirdoShield, response side. Foundation-only by design: the
       # predicates that decide which resolver the wg-quick config carries —
       # and in particular that the node's own 10.13.13.1 filtering resolver
