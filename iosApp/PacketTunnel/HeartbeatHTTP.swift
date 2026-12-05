@@ -39,7 +39,8 @@ enum HeartbeatHTTP {
     private static let lineTerminator = Data("\r\n".utf8)
 
     /// The request as HTTP/1.1 bytes, or nil when it cannot be written safely:
-    /// not https, no host, or a header name/value carrying CR or LF.
+    /// not https, no host, a method that is not a token, or a header
+    /// name/value carrying CR or LF.
     static func encode(_ request: URLRequest) -> Data? {
         guard let url = request.url?.absoluteURL,
               url.scheme?.lowercased() == "https",
@@ -48,6 +49,10 @@ enum HeartbeatHTTP {
         var target = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
         if let query = components.percentEncodedQuery { target += "?\(query)" }
         let method = request.httpMethod ?? "GET"
+        // MR-2833 (vpn-88's #710 NIT): the method is the request line's first
+        // word, an RFC 9110 token; a space or a line break in it would write
+        // another request line or a header of its own.
+        guard isToken(Substring(method)) else { return nil }
         let body = request.httpBody ?? Data()
         var hostHeader = host
         if let port = url.port, port != 443 { hostHeader += ":\(port)" }
@@ -93,7 +98,10 @@ enum HeartbeatHTTP {
     /// It remembers where the search for the end of the head stopped and,
     /// once the head is complete, the parsed head itself. So an answer that
     /// arrives a few bytes per read is searched once overall, not once per
-    /// read (`headBytesSearched`, pinned by HeartbeatHTTPTests).
+    /// read (`headBytesSearched`, pinned by HeartbeatHTTPTests). A chunked
+    /// body is decoded the same way, each chunk once as it completes
+    /// (`chunkBytesWalked`, MR-2833): it used to be decoded from its first
+    /// chunk again on every read.
     ///
     /// The head is read strictly (RFC 9112), because the answer decides
     /// whether a tunnel is torn down:
@@ -110,10 +118,20 @@ enum HeartbeatHTTP {
         /// Bytes compared while looking for the end of a head, over the
         /// reader's whole life.
         private(set) var headBytesSearched = 0
+        /// Bytes of a chunked body searched or copied, over the reader's
+        /// whole life (MR-2833).
+        private(set) var chunkBytesWalked = 0
         private var headStart = 0
         private var searchFrom = 0
         private var interim = 0
         private var head: Head?
+        /// The chunked body so far: the chunks decoded, where the size line
+        /// being read starts and where its search resumes, and a chunk whose
+        /// size is known but whose bytes have not all arrived.
+        private var decoded = Data()
+        private var sizeLineStart: Int?
+        private var sizeLineSearchFrom = 0
+        private var pendingChunk: (start: Int, size: Int)?
 
         init() {}
 
@@ -150,7 +168,7 @@ enum HeartbeatHTTP {
             let rest = received[head.bodyStart...]
             switch head.framing {
             case .chunked:
-                guard let body = try dechunk(rest, atEOF: atEOF) else { return nil }
+                guard let body = try dechunk(from: head.bodyStart, atEOF: atEOF) else { return nil }
                 return Response(statusCode: head.status, body: body)
             case .length(let length):
                 // `length` was bounded by `boundedLength`, and `rest.count` by
@@ -165,6 +183,60 @@ enum HeartbeatHTTP {
             case .untilClose:
                 return atEOF ? Response(statusCode: head.status, body: Data(rest)) : nil
             }
+        }
+
+        /// The decoded body, or nil while the last chunk has not arrived.
+        /// Picks up where the previous read stopped: a chunk is copied once,
+        /// when all of it is here, and a size line is searched once, resuming
+        /// just short of the end like the head's search.
+        private mutating func dechunk(from bodyStart: Int, atEOF: Bool) throws -> Data? {
+            if sizeLineStart == nil {
+                sizeLineStart = bodyStart
+                sizeLineSearchFrom = bodyStart
+            }
+            while let lineStart = sizeLineStart {
+                if let chunk = pendingChunk {
+                    // `chunk.size` is at most `maxResponseBytes`, and so is
+                    // `received.count`: no sum here can overflow.
+                    guard received.count - chunk.start >= chunk.size + 2 else {
+                        if atEOF { throw ParseError.truncated }
+                        return nil
+                    }
+                    let chunkEnd = chunk.start + chunk.size
+                    guard received[chunkEnd..<chunkEnd + 2] == lineTerminator else { throw ParseError.malformed }
+                    decoded.append(received[chunk.start..<chunkEnd])
+                    chunkBytesWalked += chunk.size + 2
+                    pendingChunk = nil
+                    sizeLineStart = chunkEnd + 2
+                    sizeLineSearchFrom = chunkEnd + 2
+                    continue
+                }
+                let from = sizeLineSearchFrom
+                guard let lineEnd = received.range(of: lineTerminator, in: from..<received.count) else {
+                    chunkBytesWalked += received.count - from
+                    sizeLineSearchFrom = max(lineStart, received.count - (lineTerminator.count - 1))
+                    if atEOF { throw ParseError.truncated }
+                    return nil
+                }
+                chunkBytesWalked += lineEnd.upperBound - from
+                guard let sizeLine = String(data: received[lineStart..<lineEnd.lowerBound], encoding: .ascii) else {
+                    throw ParseError.malformed
+                }
+                let sizeText = sizeLine.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+                    .first.map(String.init) ?? ""
+                // `size` is at most `maxResponseBytes` from here on.
+                let size = try HeartbeatHTTP.boundedLength(sizeText.trimmingCharacters(in: .whitespaces), radix: 16)
+                if size == 0 {
+                    // Trailers are not used; the body is complete at the last chunk.
+                    return decoded
+                }
+                // SUBTRACT, never add: `body.count + size` trapped on a chunk
+                // size of 7fffffffffffffff (Int.max) and killed the extension.
+                // `decoded` never exceeds the cap, so this cannot underflow.
+                if size > maxResponseBytes - decoded.count { throw ParseError.tooLarge }
+                pendingChunk = (start: lineEnd.upperBound, size: size)
+            }
+            return nil
         }
     }
 
@@ -278,44 +350,6 @@ enum HeartbeatHTTP {
         case 0x30...0x39: return true                                   // 0-9
         case 0x41...0x46, 0x61...0x66: return radix == 16               // A-F, a-f
         default: return false
-        }
-    }
-
-    /// The decoded body, or nil while the last chunk has not arrived.
-    private static func dechunk(_ data: Data, atEOF: Bool) throws -> Data? {
-        var body = Data()
-        var cursor = data.startIndex
-        while true {
-            guard let lineEnd = data.range(of: lineTerminator, in: cursor..<data.endIndex) else {
-                if atEOF { throw ParseError.truncated }
-                return nil
-            }
-            guard let sizeLine = String(data: data[cursor..<lineEnd.lowerBound], encoding: .ascii) else {
-                throw ParseError.malformed
-            }
-            let sizeText = sizeLine.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
-                .first.map(String.init) ?? ""
-            // `size` is at most `maxResponseBytes` from here on.
-            let size = try boundedLength(sizeText.trimmingCharacters(in: .whitespaces), radix: 16)
-            let chunkStart = lineEnd.upperBound
-            if size == 0 {
-                // Trailers are not used; the body is complete at the last chunk.
-                return body
-            }
-            // SUBTRACT, never add: `body.count + size` trapped on a chunk size
-            // of 7fffffffffffffff (Int.max) and killed the extension. `body`
-            // never exceeds the cap, so the right-hand side cannot underflow.
-            if size > maxResponseBytes - body.count { throw ParseError.tooLarge }
-            guard data.distance(from: chunkStart, to: data.endIndex) >= size + 2 else {
-                if atEOF { throw ParseError.truncated }
-                return nil
-            }
-            let chunkEnd = data.index(chunkStart, offsetBy: size)
-            guard data[chunkEnd..<data.index(chunkEnd, offsetBy: 2)] == lineTerminator else {
-                throw ParseError.malformed
-            }
-            body.append(data[chunkStart..<chunkEnd])
-            cursor = data.index(chunkEnd, offsetBy: 2)
         }
     }
 

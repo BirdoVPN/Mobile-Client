@@ -258,10 +258,49 @@ enum HeartbeatExchangeOutcome {
     /// right after a complete answer is the normal end, and the state change
     /// can be reported before the read that saw the end: what has arrived is
     /// read as at EOF, and only an incomplete or unreadable answer fails.
-    static func atClose(_ received: Data) -> Result<HeartbeatHTTP.Response, Error> {
-        if let response = try? HeartbeatHTTP.parse(received, atEOF: true) {
+    ///
+    /// - Parameter failed: the connection ended on an error (MR-2833). That is
+    ///   no end of the stream: only an answer complete by its own framing
+    ///   counts, never a body that only the close could end.
+    static func atClose(_ received: Data, failed: Bool = false) -> Result<HeartbeatHTTP.Response, Error> {
+        if let response = try? HeartbeatHTTP.parse(received, atEOF: !failed) {
             return .success(response)
         }
         return .failure(HeartbeatTransportError.connectionFailed)
+    }
+}
+
+/// What one read did to an exchange (MR-2833, vpn-88's #710 NIT). Both
+/// exchanges read with `ResponseReader.step` and do what it says.
+enum HeartbeatReadStep: Equatable {
+    /// The answer: stop reading.
+    case answered(HeartbeatHTTP.Response)
+    /// Read again.
+    case readMore
+    /// The exchange failed this way.
+    case failed(HeartbeatTransportError)
+}
+
+extension HeartbeatHTTP.ResponseReader {
+    /// Feeds one read: its bytes, if any; whether the server ended the stream
+    /// cleanly (NWConnection's `isComplete`, an empty NWTCPConnection read);
+    /// whether the read reported an error.
+    ///
+    /// Only a clean close is the end of the stream. The reads used to take an
+    /// error as the end too, so a body that only the close could end (no
+    /// Content-Length, not chunked) that an error cut short was read as
+    /// complete. Now an error fails the exchange as `.connectionFailed`
+    /// unless the answer is already complete by its own framing; an answer
+    /// that cannot be read is `.badResponse`, as before.
+    mutating func step(_ data: Data?, closed: Bool, failed: Bool) -> HeartbeatReadStep {
+        if let data { append(data) }
+        do {
+            if let response = try response(atEOF: closed && !failed) { return .answered(response) }
+        } catch {
+            return .failed(.badResponse)
+        }
+        if failed { return .failed(.connectionFailed) }
+        if closed { return .failed(.badResponse) }
+        return .readMore
     }
 }

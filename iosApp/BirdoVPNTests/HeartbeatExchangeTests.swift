@@ -486,4 +486,69 @@ final class HeartbeatExchangeTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - Only a clean close ends the stream (MR-2833, vpn-88's #710 NIT)
+
+    /// A body with no length, not chunked: only the server's close ends it.
+    private let untilClose = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"valid\":tr".utf8)
+    private let byLength = Data("HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"valid\":true}".utf8)
+
+    /// Both exchanges read with `step`. An error ended the stream early: a
+    /// body only the close could end is cut, not complete, and the beat fails
+    /// as `.connectionFailed`. The old reads took an error as the end of the
+    /// stream and answered with whatever had arrived.
+    func testAReadErrorDoesNotEndABodyThatOnlyTheCloseEnds() {
+        var cut = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(cut.step(untilClose, closed: false, failed: true), .failed(.connectionFailed))
+        // NWConnection can report a close and an error together: the error wins.
+        var both = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(both.step(untilClose, closed: true, failed: true), .failed(.connectionFailed))
+        var clean = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(clean.step(untilClose, closed: true, failed: false),
+                       .answered(HeartbeatHTTP.Response(statusCode: 200, body: Data("{\"valid\":tr".utf8))))
+    }
+
+    /// An answer complete by its own framing is the answer, however the
+    /// stream then ended; one short of it never is.
+    func testAnAnswerCompleteByItsLengthIsTheAnswerWhateverEndsTheStream() {
+        let answer = HeartbeatHTTP.Response(statusCode: 200, body: Data(#"{"valid":true}"#.utf8))
+        for (closed, failed) in [(false, false), (true, false), (false, true), (true, true)] {
+            var reader = HeartbeatHTTP.ResponseReader()
+            XCTAssertEqual(reader.step(byLength, closed: closed, failed: failed), .answered(answer), "closed \(closed) failed \(failed)")
+        }
+        let short = byLength.prefix(byLength.count - 3)
+        var open = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(open.step(short, closed: false, failed: false), .readMore)
+        XCTAssertEqual(open.step(byLength.suffix(3), closed: false, failed: false), .answered(answer))
+        var cut = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(cut.step(short, closed: false, failed: true), .failed(.connectionFailed))
+        var closedShort = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(closedShort.step(short, closed: true, failed: false), .failed(.badResponse))
+    }
+
+    func testAReadWithNoBytesAsksForMoreAndGarbageIsABadResponse() {
+        var idle = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(idle.step(nil, closed: false, failed: false), .readMore)
+        XCTAssertEqual(idle.step(Data(), closed: false, failed: false), .readMore)
+        var garbage = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(garbage.step(Data("nonsense\r\n\r\n".utf8), closed: false, failed: false), .failed(.badResponse))
+        var nothing = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(nothing.step(nil, closed: true, failed: false), .failed(.badResponse))
+        var reset = HeartbeatHTTP.ResponseReader()
+        XCTAssertEqual(reset.step(nil, closed: false, failed: true), .failed(.connectionFailed))
+    }
+
+    /// The iOS 17 path's `.disconnected` with the connection's error set is
+    /// the same rule: only an answer complete by its framing counts.
+    func testAtCloseAfterAnErrorTakesOnlyAnAnswerCompleteByItsFraming() throws {
+        XCTAssertEqual(try HeartbeatExchangeOutcome.atClose(untilClose, failed: false).get().statusCode, 200)
+        switch HeartbeatExchangeOutcome.atClose(untilClose, failed: true) {
+        case .success(let response):
+            XCTFail("a body the error cut short was read as complete: \(response)")
+        case .failure(let error):
+            XCTAssertEqual(error as? HeartbeatTransportError, .connectionFailed)
+        }
+        XCTAssertEqual(try HeartbeatExchangeOutcome.atClose(byLength, failed: true).get(),
+                       HeartbeatHTTP.Response(statusCode: 200, body: Data(#"{"valid":true}"#.utf8)))
+    }
 }

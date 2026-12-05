@@ -26,16 +26,13 @@ final class TunnelRouteContractGuardTests: XCTestCase {
             .replacingOccurrences(of: "\r\n", with: "\n")
     }
 
-    /// Code only: line comments dropped, so prose about the old behaviour
-    /// cannot satisfy or trip a check.
+    /// Code only: comments blanked, so prose about the old behaviour cannot
+    /// satisfy or trip a check. MR-2833 (vpn-88's #710 NIT): SwiftSourceScan
+    /// reads comments as the compiler does. The line-based cut it replaced
+    /// dropped the rest of a line at a `//` inside a string, a URL's, and kept
+    /// block comments.
     private func code(_ relative: String) throws -> String {
-        try source(relative)
-            .components(separatedBy: .newlines)
-            .map { line -> String in
-                guard let range = line.range(of: "//") else { return line }
-                return String(line[..<range.lowerBound])
-            }
-            .joined(separator: "\n")
+        SwiftSourceScan.code(try source(relative))
     }
 
     /// From `start` to the end of that member (`\n    }`), failing when absent.
@@ -150,6 +147,32 @@ final class TunnelRouteContractGuardTests: XCTestCase {
                        "every NWConnection must be the one built on the tunnel's interface")
     }
 
+    /// MR-2833 (vpn-88's #710 NIT): the checks above read two files by name.
+    /// This one reads every Swift file the PacketTunnel target compiles
+    /// (`SwiftSourceScan.packetTunnelSources`, from project.yml), so a file
+    /// added to the target cannot open a connection outside the tunnel unseen:
+    /// the transport's NWConnection and the dead-key probe's URLSession stay
+    /// the only ones, each in its own file.
+    func testNoOtherFileInTheExtensionOpensAConnection() throws {
+        let files = try SwiftSourceScan.packetTunnelSources(iosRoot: iosRoot)
+        XCTAssertTrue(files.contains("PacketTunnel/PacketTunnelProvider.swift"))
+        XCTAssertTrue(files.contains("PacketTunnel/TunnelHeartbeatTransport.swift"))
+        var sources: [String: String] = [:]
+        for file in files { sources[file] = try code(file) }
+        func holders(_ needle: String) -> [String] { sources.filter { $0.value.contains(needle) }.map(\.key).sorted() }
+        func total(_ needle: String) -> Int { sources.values.reduce(0) { $0 + count(needle, in: $1) } }
+
+        XCTAssertEqual(holders("NWConnection("), ["PacketTunnel/TunnelHeartbeatTransport.swift"])
+        XCTAssertEqual(total("NWConnection("), 1, "every NWConnection must be the one built on the tunnel's interface")
+        XCTAssertEqual(holders("URLSession("), ["PacketTunnel/PacketTunnelProvider.swift"])
+        XCTAssertEqual(total("URLSession("), 1, "the dead-key probe's session is the extension's only URLSession")
+        XCTAssertEqual(total(".data(for:"), 1, "the probe's send is the extension's one URLSession request")
+        for outside in ["createTCPConnection(to:", "createUDPSession(to:", "URLSession.shared", ".dataTask(with:",
+                        ".upload(for:", ".download(for:", ".bytes(for:", "nw_connection_create(", "CFStreamCreatePairWith"] {
+            XCTAssertEqual(holders(outside), [], "\(outside) in the extension")
+        }
+    }
+
     /// The pin check runs on both ways in, before a byte is written.
     func testTheTransportIsPinned() throws {
         let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
@@ -229,10 +252,33 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         let cancelled = try XCTUnwrap(legacy.components(separatedBy: "case .cancelled:").last)
         XCTAssertTrue(cancelled.prefix(200).contains("ended()"), "the delegate is let go only at .cancelled")
         XCTAssertFalse(legacy.contains("__NWTCPConnection?"), "a connection outside the slot is back")
+        // The window counts comments: SwiftSourceScan blanks them in place
+        // (MR-2833), it no longer drops them, so the comment above the call
+        // stays inside it.
         let disconnected = try XCTUnwrap(legacy.components(separatedBy: "case .disconnected:").last)
-        XCTAssertTrue(disconnected.prefix(400).contains("HeartbeatExchangeOutcome.atClose("))
+        XCTAssertTrue(disconnected.prefix(600).contains("HeartbeatExchangeOutcome.atClose("))
         let modern = try XCTUnwrap(transport.components(separatedBy: "private final class InterfaceExchange").last)
         XCTAssertTrue(modern.contains("guard !stopped else { return }"))
+    }
+
+    /// MR-2833 (vpn-88's #710 NIT): both exchanges read with
+    /// `ResponseReader.step` (HeartbeatExchangeTests runs it), so only a clean
+    /// close ends the stream; a read error never completes a body that only
+    /// the close could end. The iOS 17 path's `.disconnected` passes the
+    /// connection's error to `atClose` for the same rule.
+    func testOnlyACleanCloseEndsTheStreamOnBothPaths() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        let modernStart = try XCTUnwrap(transport.range(of: "private final class InterfaceExchange"))
+        let legacyStart = try XCTUnwrap(transport.range(of: "private final class LegacyTunnelExchange"))
+        XCTAssertLessThan(modernStart.lowerBound, legacyStart.lowerBound)
+        let modern = String(transport[modernStart.upperBound..<legacyStart.lowerBound])
+        let legacy = String(transport[legacyStart.upperBound...])
+        XCTAssertTrue(modern.contains("switch self.reader.step(data, closed: isComplete, failed: error != nil) {"))
+        XCTAssertTrue(legacy.contains("switch self.reader.step(data, closed: error == nil && (data?.isEmpty ?? true), failed: error != nil) {"))
+        XCTAssertFalse(transport.contains("reader.response(atEOF:"), "an exchange reads around `step` again")
+        XCTAssertFalse(transport.contains("let atEOF ="), "an exchange decides the end of the stream itself again")
+        let disconnected = try XCTUnwrap(legacy.components(separatedBy: "case .disconnected:").last)
+        XCTAssertTrue(disconnected.prefix(600).contains("HeartbeatExchangeOutcome.atClose(reader.received, failed: slot.current?.error != nil)"))
     }
 
     // MARK: vpn-88 review LOW-1

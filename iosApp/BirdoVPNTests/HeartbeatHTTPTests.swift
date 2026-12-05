@@ -89,6 +89,24 @@ final class HeartbeatHTTPTests: XCTestCase {
         }
     }
 
+    /// MR-2833 (vpn-88's #710 NIT): the method is the request line's first
+    /// word, so it must be an RFC 9110 token. A space or a line break in it
+    /// would write a different request line, or a header of its own.
+    func testAMethodThatIsNotATokenIsRefused() {
+        for method in ["PO ST", "POST\r\nX-Injected: 1", "GET\n", "P\u{D6}ST", "GET\t", "GET/"] {
+            var request = heartbeatRequest()
+            request.httpMethod = method
+            XCTAssertEqual(request.httpMethod, method, "URLRequest changed the method; this case tests nothing")
+            XCTAssertNil(HeartbeatHTTP.encode(request), "a method that is not a token was written: \(method.debugDescription)")
+        }
+        for method in ["POST", "GET", "PATCH", "M-SEARCH"] {
+            var request = heartbeatRequest()
+            request.httpMethod = method
+            let bytes = HeartbeatHTTP.encode(request)
+            XCTAssertTrue(text(bytes).hasPrefix("\(method) /vpn/heartbeat/key-123 HTTP/1.1\r\n"), method)
+        }
+    }
+
     // MARK: - Response
 
     func testAContentLengthAnswerIsCompleteAtItsLength() throws {
@@ -328,6 +346,41 @@ final class HeartbeatHTTPTests: XCTestCase {
             XCTAssertEqual(answer, HeartbeatHTTP.Response(statusCode: 200, body: Data(#"{"valid":true}"#.utf8)),
                            "pieces of \(pieceSize)")
         }
+    }
+
+    /// MR-2833 (vpn-88's #710 NIT): a chunked answer that arrives in small
+    /// reads is decoded once overall. The old reader decoded the whole body
+    /// again on every read, quadratic in the body: near the 64 KiB cap in
+    /// 64-byte reads, about 30 million bytes walked and copied.
+    func testAReaderFedAChunkedAnswerInSmallReadsDecodesItOnce() throws {
+        let chunk = String(repeating: "a", count: 1_000)
+        let chunks = 60
+        var raw = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        let head = raw.count
+        for _ in 0..<chunks { raw.append(Data("3e8;x=1\r\n\(chunk)\r\n".utf8)) }
+        raw.append(Data("0\r\n\r\n".utf8))
+        // The body as the dechunker walks it: everything up to the last chunk's
+        // size line, not the empty line after it (trailers are not read).
+        let walkable = raw.count - head - 2
+        for pieceSize in [64, 7] {
+            var reader = HeartbeatHTTP.ResponseReader()
+            var answer: HeartbeatHTTP.Response?
+            var offset = 0
+            while offset < raw.count, answer == nil {
+                let end = min(offset + pieceSize, raw.count)
+                reader.append(raw.subdata(in: offset..<end))
+                offset = end
+                answer = try reader.response(atEOF: false)
+            }
+            XCTAssertGreaterThanOrEqual(offset, raw.count - 2, "complete only at its last chunk, pieces of \(pieceSize)")
+            XCTAssertEqual(answer?.body, Data(String(repeating: chunk, count: chunks).utf8), "pieces of \(pieceSize)")
+            XCTAssertLessThanOrEqual(reader.chunkBytesWalked, 2 * walkable, "pieces of \(pieceSize)")
+        }
+        // Fed at once: each byte of the body walked once, and none of the head.
+        var whole = HeartbeatHTTP.ResponseReader()
+        whole.append(raw)
+        XCTAssertEqual(try whole.response(atEOF: false)?.body.count, chunks * chunk.utf8.count)
+        XCTAssertEqual(whole.chunkBytesWalked, walkable)
     }
 
     // MARK: - Real-shaped answers (re-review LOW-5)
