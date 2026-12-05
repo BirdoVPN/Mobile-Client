@@ -18,6 +18,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -1580,6 +1581,68 @@ class BirdoRepositoryTest {
             currentTime - startedAt,
         )
         verify(exactly = 1) { tokenManager.clearAll() }
+    }
+
+    /**
+     * SIGNOUT-NONCANCELLABLE-MUST-STAY (review of #702): the caller of
+     * logout() can be cancelled during the server half, which waits up to
+     * [BirdoRepository.LOGOUT_SERVER_CALL_TIMEOUT_MS]. AuthViewModel.logout()
+     * runs it in its viewModelScope, cleared when the activity finishes. The
+     * local sign-out must still run: logout() latched the repository first
+     * (MR-2613), and only a sign-in clears that latch. A sign-out that stopped
+     * here left the tokens stored and every refresh answering "temporarily
+     * unavailable" until the next sign-in. Until this row the local sign-out
+     * ran only because the catch around the server half also swallowed the
+     * CancellationException; narrow that catch and it was gone.
+     */
+    @Test
+    fun `a sign-out cancelled during its server half still signs out locally`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.clearAll() } answers { access = null; refresh = null }
+        val onTheWire = CompletableDeferred<Unit>()
+        coEvery { api.logout() } coAnswers {
+            onTheWire.complete(Unit)
+            awaitCancellation()
+        }
+
+        val signOut = launch { repository.logout() }
+        onTheWire.await()
+        signOut.cancel()
+        signOut.join()
+
+        assertEquals("the caller's cancel, not the time box", 0L, currentTime)
+        verify(exactly = 1) { tokenManager.clearAll() }
+        verify(exactly = 1) { deviceInfoProvider.forgetPostQuantumKeypair() }
+        assertNull(refresh)
+    }
+
+    /**
+     * ...and the caller's cancellation still reaches it. The local sign-out
+     * no longer depends on the catch around the server half swallowing the
+     * CancellationException, which also broke structured concurrency: the
+     * caller's next step ran in a coroutine that was already cancelled.
+     */
+    @Test
+    fun `a sign-out cancelled during its server half passes the cancellation on`() = runTest {
+        val onTheWire = CompletableDeferred<Unit>()
+        coEvery { api.logout() } coAnswers {
+            onTheWire.complete(Unit)
+            awaitCancellation()
+        }
+        var nextStepRan = false
+
+        val signOut = launch {
+            repository.logout()
+            nextStepRan = true
+        }
+        onTheWire.await()
+        signOut.cancel()
+        signOut.join()
+
+        assertFalse("the caller's cancellation is not swallowed", nextStepRan)
     }
 
     // ── Delete Account ──────────────────────────────────────────

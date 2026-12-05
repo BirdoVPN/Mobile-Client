@@ -23,12 +23,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import retrofit2.Response
@@ -869,22 +872,45 @@ class BirdoRepository @Inject constructor(
         // out with what it landed, never with the consumed token.
         try {
             withTimeout(LOGOUT_SERVER_CALL_TIMEOUT_MS) { endServerSession() }
-        } catch (_: Exception) { /* best effort — local sign-out proceeds regardless */ }
-        // Bump and clear as ONE step under [sessionLock] (finding #6, round 7): a
-        // refresh committing its rotated pair right now — logout's own, past the
-        // timeout above, or anyone's — either lands wholly before (and is wiped
-        // here) or sees the new generation and the cleared token, and drops it.
-        synchronized(sessionLock) {
-            sessionGeneration.incrementAndGet()
-            tokenManager.clearAll()
-            forgetRefreshState()
+        } catch (_: TimeoutCancellationException) {
+            // The time box ran out: the local sign-out proceeds.
+        } catch (e: CancellationException) {
+            // The caller was cancelled (AuthViewModel's scope, cleared with
+            // the activity): it stops waiting at once, and the finally below
+            // still signs out locally before this reaches it.
+            throw e
+        } catch (_: Exception) {
+            // Best effort: the local sign-out proceeds regardless.
+        } finally {
+            // MUST-STAY (MR-2761, review of #702): NonCancellable, in a
+            // finally. logout() latched the repository above, and only a sign-in
+            // clears that latch, so a sign-out that stopped before this point
+            // would leave the tokens stored and every refresh answering
+            // "temporarily unavailable" until the next sign-in. This used to
+            // run only because the catch above swallowed the caller's
+            // CancellationException. Keep it local and quick: nothing in here
+            // waits on the network (round 6: NonCancellable around a round trip
+            // stretched every caller's time limit).
+            withContext(NonCancellable) {
+                // Bump and clear as ONE step under [sessionLock] (finding #6,
+                // round 7): a refresh committing its rotated pair right now —
+                // logout's own, past the timeout above, or anyone's — either
+                // lands wholly before (and is wiped here) or sees the new
+                // generation and the cleared token, and drops it.
+                synchronized(sessionLock) {
+                    sessionGeneration.incrementAndGet()
+                    tokenManager.clearAll()
+                    forgetRefreshState()
+                }
+                invalidateServerCache()
+                invalidateSubscriptionCache()
+                // PRIVACY: the per-install ML-KEM public key would otherwise be
+                // sent unchanged by the NEXT account signed in on this handset,
+                // linking the two (audit D-15). Best effort — sign-out must
+                // complete regardless.
+                forgetPostQuantumKeypair()
+            }
         }
-        invalidateServerCache()
-        invalidateSubscriptionCache()
-        // PRIVACY: the per-install ML-KEM public key would otherwise be sent
-        // unchanged by the NEXT account signed in on this handset, linking the
-        // two (audit D-15). Best effort — sign-out must complete regardless.
-        forgetPostQuantumKeypair()
     }
 
     /**
