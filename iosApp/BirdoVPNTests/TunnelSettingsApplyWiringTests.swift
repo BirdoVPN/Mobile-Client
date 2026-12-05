@@ -106,17 +106,28 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
                                   "a second charge of one dead tunnel is not dropped")
         let charge = try XCTUnwrap(entry.range(of: ".recordFailure(kind"))
         XCTAssertLessThan(claim.lowerBound, charge.lowerBound, "the claim must come before the charge")
-        // Every session start opens a new one: the start, and a reconfigure to a
-        // new peer. Both stamp tunnelStartedAt, and the reset follows at once.
-        let starts = provider.components(separatedBy: "tunnelStartedAt = Date()")
-        XCTAssertEqual(starts.count - 1, 2, "a new session start: decide whether it resets the latch")
-        for next in starts.dropFirst() {
-            let line = next.components(separatedBy: .newlines)
-                .map { $0.trimmingCharacters(in: .whitespaces) }
-                .first { !$0.isEmpty }
-            XCTAssertEqual(line, "self.chargeLatch.reset()", "a session start keeps the last session's charge")
-        }
+        // Every session opens a new one, and nothing else does: the start,
+        // before the adapter starts (no detector runs before that), and a
+        // reconfigure to a new peer, as it stamps the new peer's tunnelStartedAt.
         XCTAssertEqual(provider.components(separatedBy: "chargeLatch.reset()").count - 1, 2,
                        "the latch is reset outside a session start")
+        let start = try XCTUnwrap(
+            provider.components(separatedBy: "override func startTunnel(").dropFirst().first?
+                .components(separatedBy: "override func stopTunnel(").first,
+            "startTunnel is gone")
+        let reset = try XCTUnwrap(start.range(of: "chargeLatch.reset()"),
+                                  "a new tunnel keeps the last session's charge")
+        let adapterStart = try XCTUnwrap(start.range(of: "adapter.start(tunnelConfiguration:"))
+        XCTAssertLessThan(reset.lowerBound, adapterStart.lowerBound,
+                          "the reset must come before anything can charge the new session")
+        let update = try XCTUnwrap(
+            provider.components(separatedBy: "adapter.update(tunnelConfiguration:").dropFirst().first,
+            "the reconfigure is gone")
+        let stamped = try XCTUnwrap(update.components(separatedBy: "self.tunnelStartedAt = Date()").dropFirst().first,
+                                    "the reconfigure no longer starts a new liveness clock")
+        let next = stamped.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty }
+        XCTAssertEqual(next, "self.chargeLatch.reset()", "a new peer keeps the last peer's charge")
     }
 }
