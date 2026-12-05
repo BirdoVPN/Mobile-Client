@@ -235,6 +235,26 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertTrue(modern.contains("guard !stopped else { return }"))
     }
 
+    /// MR-2833 (vpn-88's #710 NIT): both exchanges read with
+    /// `ResponseReader.step` (HeartbeatExchangeTests runs it), so only a clean
+    /// close ends the stream; a read error never completes a body that only
+    /// the close could end. The iOS 17 path's `.disconnected` passes the
+    /// connection's error to `atClose` for the same rule.
+    func testOnlyACleanCloseEndsTheStreamOnBothPaths() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        let modernStart = try XCTUnwrap(transport.range(of: "private final class InterfaceExchange"))
+        let legacyStart = try XCTUnwrap(transport.range(of: "private final class LegacyTunnelExchange"))
+        XCTAssertLessThan(modernStart.lowerBound, legacyStart.lowerBound)
+        let modern = String(transport[modernStart.upperBound..<legacyStart.lowerBound])
+        let legacy = String(transport[legacyStart.upperBound...])
+        XCTAssertTrue(modern.contains("switch self.reader.step(data, closed: isComplete, failed: error != nil) {"))
+        XCTAssertTrue(legacy.contains("switch self.reader.step(data, closed: error == nil && (data?.isEmpty ?? true), failed: error != nil) {"))
+        XCTAssertFalse(transport.contains("reader.response(atEOF:"), "an exchange reads around `step` again")
+        XCTAssertFalse(transport.contains("let atEOF ="), "an exchange decides the end of the stream itself again")
+        let disconnected = try XCTUnwrap(legacy.components(separatedBy: "case .disconnected:").last)
+        XCTAssertTrue(disconnected.prefix(600).contains("HeartbeatExchangeOutcome.atClose(reader.received, failed: slot.current?.error != nil)"))
+    }
+
     // MARK: vpn-88 review LOW-1
 
     /// A beat the transport failed is logged with its cause: the
