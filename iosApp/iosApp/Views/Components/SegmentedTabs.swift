@@ -19,6 +19,9 @@ struct SegmentedTabs: View {
     let items: [String]
     @Binding var selection: Int
     var style: Style
+    /// MR-1796: the segments stack at the accessibility sizes, where a third
+    /// (or half) of the row is too narrow for a word such as "Anonymous".
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(items: [String], selection: Binding<Int>, style: Style = .neutral) {
         self.items = items
@@ -27,10 +30,10 @@ struct SegmentedTabs: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(items.indices, id: \.self) { index in
-                segment(index)
-            }
+        // MR-2383: side by side, every segment as tall as the tallest
+        // (`SegmentRow`, pinned by SegmentRowTests).
+        SegmentRow(count: items.count, stacked: dynamicTypeSize.isAccessibilitySize) { index in
+            segment(index)
         }
         .padding(4)
         .background(
@@ -48,21 +51,12 @@ struct SegmentedTabs: View {
             Haptics.selectionChanged()
             selection = index
         } label: {
-            Text(items[index])
-                .font(.system(size: 13, weight: selected && style == .accent ? .semibold : .medium))
-                .foregroundStyle(segmentText(selected))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 40)
-                .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(selected ? selectedFill : Color.clear)
-                )
-                .overlay {
-                    if selected && style == .accent {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(BirdoTheme.accentA(0.55), lineWidth: 1)
-                    }
-                }
+            SegmentLabel(text: items[index],
+                         weight: selected && style == .accent ? .semibold : .medium,
+                         textColor: segmentText(selected),
+                         fill: selected ? selectedFill : Color.clear,
+                         border: selected && style == .accent ? BirdoTheme.accentA(0.55) : nil,
+                         fillsRowHeight: !dynamicTypeSize.isAccessibilitySize)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
