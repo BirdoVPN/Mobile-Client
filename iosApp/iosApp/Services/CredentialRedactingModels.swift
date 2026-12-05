@@ -124,6 +124,21 @@ extension RefreshBody: CredentialRedacting {
     }
 }
 
+/// MR-2532: the tokens a sign-out ends on the server (RefreshAnswer.swift).
+extension SignOutTokens: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("accessToken", Redaction.optional(accessToken)), ("refreshToken", Redaction.optional(refreshToken))]
+    }
+}
+
+/// MR-2613 (D-3): the sign-out's peer release (RefreshAnswer.swift). The key
+/// id prints as in `VPNConnectionConfig`; the bearer never does.
+extension SignOutRelease: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("keyId", Redaction.plain(keyId)), ("bearer", Redaction.optional(bearer))]
+    }
+}
+
 // MARK: - Sign-in responses
 
 extension TokenPairDTO: CredentialRedacting {
@@ -180,6 +195,52 @@ extension DeletionAppleProof: CredentialRedacting {
     }
 }
 
+extension DeletionAppleNonce: CredentialRedacting {
+    /// MR-2627 (birdo-web #987): the single-use nonce the server issued for a
+    /// deletion. Never printed; its lifetime is not a secret.
+    var redactedFields: [(label: String, value: String)] {
+        [
+            ("nonce", Redaction.marker),
+            ("expiresInSeconds", Redaction.plain(expiresInSeconds)),
+        ]
+    }
+}
+
+extension DeletionAppleCredential: CredentialRedacting {
+    /// MR-2627: what Apple's sheet answered for a deletion. Never printed.
+    var redactedFields: [(label: String, value: String)] {
+        [
+            ("authorizationCode", Redaction.marker),
+            ("identityToken", Redaction.optional(identityToken)),
+        ]
+    }
+}
+
+extension DeletionAppleFlow.Outcome: CredentialRedacting {
+    /// MR-2627: the Apple step's outcome; a proof prints redacted.
+    var redactedFields: [(label: String, value: String)] {
+        switch self {
+        case .proof(let proof): return [("proof", proof.description)]
+        case .cancelled: return [("cancelled", "true")]
+        case .appleFailed: return [("appleFailed", "true")]
+        }
+    }
+}
+
+extension DeletionAppleState: CredentialRedacting {
+    /// MR-2627: the deletion dialog's Apple step; a proof waiting to be sent
+    /// prints as a marker.
+    var redactedFields: [(label: String, value: String)] {
+        let required: (label: String, value: String) =
+            ("identityTokenRequired", Redaction.plain(identityTokenRequired))
+        switch step {
+        case .notRun: return [("step", "notRun"), required]
+        case .ready: return [("step", "ready(\(Redaction.marker))"), required]
+        case .declined: return [("step", "declined"), required]
+        }
+    }
+}
+
 // MARK: - App Store purchases
 
 extension ApplePurchaseTokenResponse: CredentialRedacting {
@@ -218,6 +279,8 @@ extension VPNConnectionConfig: CredentialRedacting {
             ("quantumEnabled", Redaction.plain(quantumEnabled)),
             ("rosenpassPublicKey", Redaction.optional(rosenpassPublicKey)),
             ("rosenpassEndpoint", Redaction.plain(rosenpassEndpoint)),
+            // MR-2597: public by design, still never printed.
+            ("pqKeyConfirmTag", pqKeyConfirmTag.description),
             ("clientUpdate", Redaction.plain(clientUpdate)),
             ("multiHop", Redaction.plain(multiHop)),
         ]
@@ -291,5 +354,22 @@ extension RotationFlow: CredentialRedacting {
             ("saved", "\(saved)"),
             ("notice", Redaction.plain(notice)),
         ]
+    }
+}
+
+// MARK: - Post-quantum (MR-2287)
+
+extension PQDecapsulationPlan: CredentialRedacting {
+    /// The server's per-connect nonce is the HKDF info of this session's PSK:
+    /// printed as present, never as bytes. The ciphertext prints as its length.
+    var redactedFields: [(label: String, value: String)] {
+        switch self {
+        case .classical:
+            return [("plan", "classical")]
+        case .derive(let ciphertext, _, let confirmTag):
+            // MR-2597: the key-confirmation tag, present or absent, never as bytes.
+            return [("plan", "derive"), ("ciphertext", "\(ciphertext.count) bytes"), ("nonce", Redaction.marker),
+                    ("confirmTag", confirmTag == nil ? "absent" : Redaction.marker)]
+        }
     }
 }

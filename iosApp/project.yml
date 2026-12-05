@@ -243,9 +243,14 @@ targets:
       # fields precisely so QuickSelectTests can pin it here. VpnViewModel.swift
       # (its only caller) cannot be compiled into this bundle.
       - path: iosApp/Services/QuickSelect.swift
-      # A-H15 / MR-2212: which relay the one automatic retry goes to.
-      # Foundation-only, pinned by RelayRetryTests.
+      # A-H15 / MR-2212: which relay the one automatic retry goes to (an
+      # automatic pick may change country, a user's never does), the retry
+      # budget, and the probe's verdict and message. Foundation-only, pinned
+      # by RelayRetryTests.
       - path: iosApp/Services/RelayRetry.swift
+      # MR-2212: the TCP probe itself (Network.framework, a system framework),
+      # run by RelayProbeTests against a loopback listener.
+      - path: iosApp/Services/RelayProbe.swift
       # BirdoShield (D18) fleet gate. Foundation-only by design: "may the
       # toggle claim to work" is a pure function over the persisted preference
       # and the server's `dnsFilteringAvailable`, precisely so the
@@ -268,6 +273,19 @@ targets:
       # ConnectContractTests decodes one body per HeartbeatReason with the REAL
       # HeartbeatResult. Foundation-only, moved out of APIClient.swift.
       - path: iosApp/Services/HeartbeatWire.swift
+      # MR-2524: what the PacketTunnel extension does with each outcome of that
+      # same policy, its memory of the key it beats for, and the hand-off to
+      # the host. Foundation-only, pinned by TunnelHeartbeatPolicyTests; the
+      # provider itself (NetworkExtension) cannot be compiled into this bundle.
+      - path: iosApp/Services/TunnelHeartbeatPolicy.swift
+      # MR-2524 review F1: the route a session was dialled on, kept for a host
+      # started cold, and when a rebuild or a move may use it. Foundation-only,
+      # pinned by HeartbeatRouteTests; VpnViewModel cannot be compiled here.
+      - path: iosApp/Services/HeartbeatRoute.swift
+      # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
+      # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
+      # (TunnelBreakerStore, Security) cannot be reached from this bundle.
+      - path: iosApp/Services/HeartbeatRecords.swift
       # D18 BirdoShield, response side. Foundation-only by design: the
       # predicates that decide which resolver the wg-quick config carries —
       # and in particular that the node's own 10.13.13.1 filtering resolver
@@ -307,6 +325,13 @@ targets:
       # BirdoPQManager.swift (its only caller) imports BirdoPQNative and cannot
       # be compiled into this bundle.
       - path: iosApp/Services/PQNonce.swift
+      # MR-2287: why a post-quantum connect failed closed (PQFailure) and the
+      # order of the checks (PQDecapsulationPlan), then the opt-in, counts-only
+      # failure diagnostics and their consent gate (FailureCounts). Both
+      # Foundation-only, pinned by PQFailureTests and FailureCountsTests;
+      # BirdoPQManager, VPNManager and VpnViewModel cannot be compiled here.
+      - path: iosApp/Services/PQFailure.swift
+      - path: iosApp/Services/FailureCounts.swift
       # Owner item 86: anonymous-or-not and the account number from /auth/me —
       # explicit fields first, the synthetic-email parse as the old-backend
       # fallback. Pinned by AccountIdentityTests; UserProfile, its caller, moved
@@ -317,6 +342,13 @@ targets:
       # tunnel it just revoked), and the two-factor refusal classification.
       # Pinned by AccountDeletionTests; AuthViewModel cannot be compiled here.
       - path: iosApp/Services/AccountDeletion.swift
+      # MR-2627 (birdo-web #987): the Apple step of a deletion against the
+      # server's single-use nonce: the reply, the flow (nonce first, then
+      # Apple's sheet with its SHA-256), the one-send state and the DELETE's
+      # wire over a transport seam. Foundation + CryptoKit only, run over stubs
+      # by DeletionAppleNonceTests; APIClient, AuthViewModel and
+      # AppleSignInService cannot be compiled into this bundle.
+      - path: iosApp/Services/DeletionAppleNonce.swift
       # A-M38: the scaled typography tokens and their modifier. SwiftUI-only
       # (no app types), pinned by DynamicTypeTests at .large and at the
       # accessibility sizes.
@@ -363,12 +395,20 @@ targets:
       # $defs.ConnectRefusal. APIClient.swift, VpnViewModel.swift and HomeView
       # (its callers) cannot be compiled into this bundle.
       - path: iosApp/Services/ConnectRefusal.swift
-      # MR-1771: what a /auth/refresh answer means for the stored session (a
-      # 429 keeps it and is not re-asked before Retry-After; only 401/403 sign
-      # out) and the hold itself. Foundation-only by design, pinned by
-      # RefreshAnswerTests; it clamps with ConnectRetryAfter (the file above).
-      # APIClient.swift (its caller) cannot be compiled into this bundle.
+      # MR-1771 / MR-2500: what a /auth/refresh answer means for the stored
+      # session (only a 401 signs out; a 429 keeps it and waits Retry-After,
+      # else details.retryAfter, else 60 s; a 403, a 5xx or no answer keeps it
+      # and backs off), the hold, and the single-flight RefreshCoordinator.
+      # Foundation-only by design, pinned by RefreshAnswerTests; it clamps a
+      # named wait its own way (RefreshRetry.serverWait, 1 s .. 60 s, one table
+      # with Desktop #467), and RefreshAnswerTests checks it against
+      # ConnectRetryAfter (the file above). APIClient.swift (its caller)
+      # cannot be compiled into this bundle.
       - path: iosApp/Services/RefreshAnswer.swift
+      # MR-2581: which session a 401 ended (DeadRefreshToken). Foundation-only,
+      # pinned by SessionEndFenceTests; APIClient and AuthViewModel (its
+      # callers) cannot be compiled into this bundle.
+      - path: iosApp/Services/SessionEndFence.swift
       # MR-1100: the Home globe's route — one leg for a single hop, you ->
       # entry -> exit for Multi-Hop — its camera framing and draw order.
       # Foundation-only by design (CountryCoords too), pinned by
@@ -434,6 +474,17 @@ targets:
       # pinned by HostOnlyKeychainTests with an in-memory keychain;
       # KeychainService (Security) is the live store.
       - path: iosApp/Services/HostOnlyKeychain.swift
+      # MR-2580: the session pair's write order and what a failure leaves
+      # (TokenPairWrite, Foundation-only), and the keychain queries behind
+      # every host-only item (KeychainItemQuery: Security, with its calls
+      # injected, so no keychain is needed). Pinned by TokenPairWriteTests.
+      - path: iosApp/Services/TokenPairWrite.swift
+      - path: iosApp/Services/KeychainItemQuery.swift
+      # ...and the session vault: the lock every pair write takes, a refresh
+      # rotation's pair kept in memory when the keychain refuses it, and the
+      # durable spent-refresh-token fence (#671 review). Foundation-only,
+      # pinned by SessionTokenVaultTests.
+      - path: iosApp/Services/SessionTokenVault.swift
       # ...and the four entitlements files, carried as RESOURCES so the same
       # test checks that only the app (never the PacketTunnel extension) lists
       # the host group.
@@ -518,6 +569,19 @@ targets:
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on
       # both. Foundation-only, so it adds nothing to the extension's footprint.
       - path: iosApp/Services/ClientIdentity.swift
+      # MR-2524: the extension's own heartbeat decides with the HOST's policy,
+      # the same file, not a copy (HeartbeatPolicy in HeartbeatWire.swift, and
+      # the Foundation-only files it reads: RelayRetry, QuickSelect,
+      # ConnectionPhase, TunnelProof), and TunnelHeartbeatPolicy says what the
+      # extension does with each outcome. All Foundation-only: no KMP runtime,
+      # no new dependency, only code pages against the NEProvider ceiling below.
+      - path: iosApp/Services/HeartbeatWire.swift
+      - path: iosApp/Services/TunnelHeartbeatPolicy.swift
+      - path: iosApp/Services/HeartbeatRecords.swift
+      - path: iosApp/Services/RelayRetry.swift
+      - path: iosApp/Services/QuickSelect.swift
+      - path: iosApp/Services/ConnectionPhase.swift
+      - path: iosApp/Services/TunnelProof.swift
       # LIVE-PORT53: a tunnel profile saved by a build up to 1.4.32 can carry
       # the retired "53" or a custom port in its Endpoint, and iOS starts that
       # profile without the host app. The extension pins such a profile to the

@@ -23,11 +23,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import retrofit2.Response
@@ -62,10 +66,13 @@ sealed class ApiResult<out T> {
 
 /**
  * Outcome of a token refresh. Distinguishing these is load-bearing (parity with
- * the iOS APIClient): only a DEFINITIVE 401/403 should force the user to
- * re-login; a transient failure (429, 5xx, timeout, network) must keep the
- * session, and an ABORTED refresh (a logout/delete landed while the refresh was
- * in flight) must neither resurrect the session nor trigger a second logout.
+ * the iOS APIClient): only a 401 forces the user to re-login (UNAUTHORIZED); a
+ * transient failure (403, 429, 5xx, timeout, network) must keep the session,
+ * and an ABORTED refresh (a logout/delete landed while the refresh was in
+ * flight) must neither resurrect the session nor trigger a second logout (both
+ * TRANSIENT). A refused refresh (403) is TRANSIENT on purpose (MR-1771): an
+ * auth failure must never read as a server refusing a relay, which is what
+ * makes Auto-Connect pick another server (VpnViewModel.fallsBackToQuickConnect).
  */
 internal enum class RefreshOutcome { SUCCESS, UNAUTHORIZED, TRANSIENT }
 
@@ -111,8 +118,11 @@ class BirdoRepository @Inject constructor(
      * (birdo-web backend/contract/README.md, "Token refresh"); its Retry-After
      * says when to ask again. Before, the next 401 — the heartbeat's, 30 s
      * later, or any of the cold-start calls — asked again at once and earned
-     * another 429. Clamped by [RetryAfter] to ten minutes at most, well inside
-     * an access token's hour, so a sign-in never needs it cleared.
+     * another 429. Clamped to 1 s .. 60 s ([RefreshRetry.serverWaitMs]).
+     * MR-2500: a refresh that got no verdict holds the next one too, for its
+     * backoff ([backOffRefresh], 30 s at most unless the server named longer).
+     * The hold is the session's: a sign-out or a sign-in forgets it
+     * ([forgetRefreshState], L1 of the #653 review).
      */
     @Volatile private var refreshHold: Pair<Long, Long>? = null
 
@@ -125,6 +135,84 @@ class BirdoRepository @Inject constructor(
         val (since, wait) = refreshHold ?: return null
         val elapsed = clock() - since
         return if (elapsed in 0L until wait) wait - elapsed else null
+    }
+
+    /**
+     * MR-2500: refreshes in a row that got no verdict (a 5xx, a 403, an
+     * unexpected status, no answer at all): the exponent of their backoff
+     * ([RefreshRetry.backoffMs]). A 2xx or a 401 starts it over, and so does
+     * a sign-out or a sign-in ([forgetRefreshState]). Written under
+     * [refreshMutex] or [sessionLock] (the sign-in or sign-out side), hence
+     * volatile.
+     */
+    @Volatile private var refreshFailures = 0
+
+    /** The jitter for [RefreshRetry.backoffMs], in [0, 1]. Replaced by tests. */
+    internal var jitter: () -> Double = { RefreshRetry.jitter() }
+
+    /**
+     * MR-2500: after a refresh that got no verdict, hold the next one for the
+     * backoff, and never for less than a [serverWaitMs] the server named. The
+     * token stays exactly as it is: the next refresh presents it again. Run
+     * through [holdIfSameSession].
+     */
+    private fun backOffRefresh(serverWaitMs: Long?) {
+        refreshFailures += 1
+        refreshHold = clock() to maxOf(serverWaitMs ?: 0L, RefreshRetry.backoffMs(refreshFailures, jitter()))
+        refreshPending = true
+    }
+
+    /**
+     * Whether the last refresh got no verdict (a 403, a 429, a 5xx, no answer)
+     * and nothing has rotated or ended the session since: a retry is owed.
+     * [retryHeldRefresh] pays it when the app comes to the foreground.
+     */
+    @Volatile private var refreshPending = false
+
+    /**
+     * L1 (review of #653), as Desktop's `RetryGate::forget_session`: the hold,
+     * the backoff count and the retry owed belong to the session that earned
+     * them. A sign-out or a sign-in forgets them, so the next session's first
+     * refresh is sent, its first failure waits the first step, and its first
+     * foreground owes nothing. Before, a sign-out during a hold left the next
+     * sign-in's refreshes held, and its foreground spent a rotation of the new
+     * pair on the old session's debt. Called under [sessionLock], with the
+     * clear or the write it belongs to.
+     */
+    private fun forgetRefreshState() {
+        refreshHold = null
+        refreshFailures = 0
+        refreshPending = false
+    }
+
+    /**
+     * Records what a refresh that kept the session left behind ([hold]: a
+     * hold, a backoff, a retry owed) only while the session is still the one
+     * the refresh was sent for: the generation it started in ([genAtStart]),
+     * and the refresh token it [presented] still the stored one. A refresh
+     * outlives its caller, so a sign-out and a sign-in ([forgetRefreshState])
+     * can land while it is on the wire; its answer then says nothing about the
+     * new session, which must not inherit its hold (L1). Under [sessionLock],
+     * so a sign-out or a sign-in comes wholly before the check or wholly after
+     * the hold, which it then forgets.
+     */
+    private inline fun holdIfSameSession(genAtStart: Long, presented: String, hold: () -> Unit) {
+        synchronized(sessionLock) {
+            if (sessionGeneration.get() == genAtStart && tokenManager.getRefreshToken() == presented) hold()
+        }
+    }
+
+    /**
+     * MR-1771 / MR-2500: the app came to the foreground. A refresh that was
+     * held (429) or is backing off (403, 5xx, no answer) is retried now, with
+     * the same token and through the same single-flight path, once its wait
+     * is over: never sooner, and never on a timer, so an idle app sends
+     * nothing. Null when no retry is owed or its wait still runs. The caller
+     * signs the UI out on UNAUTHORIZED, as for any other refresh.
+     */
+    internal suspend fun retryHeldRefresh(): RefreshOutcome? {
+        if (!refreshPending || refreshHoldMs() != null) return null
+        return refreshToken(tokenManager.getAccessToken())
     }
 
     /**
@@ -157,10 +245,43 @@ class BirdoRepository @Inject constructor(
      * outside it could land between the check and the write, and a refresh of
      * the previous session then wrote its rotated pair over the one just
      * signed in (review of #463). BirdoRepositoryTest pins that each sign-in path holds
-     * the lock while it writes.
+     * the lock while it writes. A new session owes nothing to a hold the last
+     * one earned ([forgetRefreshState], L1), with or without a sign-out first.
      */
     private fun storeSignInTokens(accessToken: String, refreshToken: String) {
-        synchronized(sessionLock) { tokenManager.setTokens(accessToken, refreshToken) }
+        synchronized(sessionLock) {
+            tokenManager.setTokens(accessToken, refreshToken)
+            forgetRefreshState()
+            // MR-2613 (D-2): the next sign-in is what ends a sign-out's latch.
+            signingOut = false
+        }
+    }
+
+    /**
+     * MR-2613 (D-2, review of #475 / #666): set from the sign-out's first
+     * step ([beginSignOut]) until the next sign-in ([storeSignInTokens]).
+     * The sign-out window is up to the peer release's 10 s and the server
+     * half's 15 s, and a dial's /vpn/connect, a heartbeat or a superseded
+     * release still out in it got a 401 and refreshed: a session the user had
+     * just ended was renewed, or a token the server half was about to present
+     * was spent. While it is set, [refreshToken] sends nothing and answers
+     * TRANSIENT, so a 401 reaches its caller as "temporarily unavailable"
+     * (503), never as a sign-out of its own, which would clear the tokens
+     * before the server half read them. A refresh already on the wire still
+     * lands its pair: the server has consumed the token it presented, and
+     * [endServerSession] waits for it and signs out with what it landed
+     * (MR-2532).
+     */
+    @Volatile private var signingOut = false
+
+    /**
+     * MR-2613 (D-2): the sign-out has begun. Called by
+     * VpnManager.disconnectForSignOut, before the teardown and the peer
+     * release, and by [logout]. Nothing calls a sign-out off: only the next
+     * sign-in ends the latch.
+     */
+    fun beginSignOut() {
+        signingOut = true
     }
 
     // ── Server cache ─────────────────────────────────────────────
@@ -365,7 +486,17 @@ class BirdoRepository @Inject constructor(
     /**
      * FIX C-1: Persist rotated refresh token from refresh response.
      * Fences against a concurrent logout/delete (finding #6) and separates a
-     * definitive 401/403 from a transient failure (finding #7).
+     * definitive 401 from a transient failure (finding #7).
+     *
+     * THE REFRESH RULE (MR-1771, MR-2500; birdo-web backend/contract/README.md,
+     * "Token refresh"). Only a 401 ends the session and clears the tokens. A
+     * 429 holds the next refresh for the server's wait ([RefreshRetry]); a
+     * 5xx, a 403 or no answer holds it for a capped, jittered backoff. A held
+     * refresh sends nothing and answers TRANSIENT at once; once the hold is
+     * over, the next refresh (the next 401, or the app coming to the
+     * foreground: [retryHeldRefresh]) presents the SAME stored refresh token,
+     * which no answer but a 2xx or a 401 has touched. Nothing retries on a
+     * timer.
      *
      * SINGLE-FLIGHT (A2-007). [staleAccessToken] is the access token the failed
      * request carried. Every caller that got a 401 queues on [refreshMutex]; the
@@ -383,17 +514,25 @@ class BirdoRepository @Inject constructor(
         // not in it, so cancelling it stops the WAITING at once while a round
         // trip already on the wire still finishes and is saved (round 7).
         val caller = currentCoroutineContext()[Job]
+        // MR-2613 (D-2): during a sign-out nothing refreshes, and a 401 does
+        // not wait on the lock behind a refresh on the wire either.
+        if (signingOut) return RefreshOutcome.TRANSIENT
         return refreshScope.async { lockedRefresh(staleAccessToken, caller) }.await()
     }
 
     private suspend fun lockedRefresh(staleAccessToken: String?, caller: Job?): RefreshOutcome = refreshMutex.withLock {
+        // MR-2613 (D-2): read again under the lock, for a caller that asked
+        // before the sign-out began and queued here.
+        if (signingOut) return@withLock RefreshOutcome.TRANSIENT
         if (staleAccessToken != null) {
             val current = tokenManager.getAccessToken()
             if (current != null && current != staleAccessToken) return@withLock RefreshOutcome.SUCCESS
         }
         val presented = tokenManager.getRefreshToken() ?: return@withLock RefreshOutcome.UNAUTHORIZED
-        // MR-1771: the server said when to ask again; asking sooner only earns
-        // another 429. The session stays as it is.
+        // MR-1771 / MR-2500: the server said when to ask again, or the last
+        // refresh got no verdict and is backing off; asking sooner only earns
+        // another refusal. The session stays as it is. A queued caller lands
+        // here too, so one failed refresh is not re-sent by every 401 behind it.
         if (refreshHoldMs() != null) return@withLock RefreshOutcome.TRANSIENT
         // Captured BEFORE the network round-trip; compared after, so a sign-out
         // that lands mid-flight is detected.
@@ -409,6 +548,10 @@ class BirdoRepository @Inject constructor(
         try {
             val response = api.refreshToken(RefreshRequest(presented))
             if (response.isSuccessful && response.body() != null) {
+                // The server answered with a pair: whatever the fence below
+                // decides, the backoff starts over (MR-2500).
+                refreshFailures = 0
+                refreshPending = false
                 val body = response.body()!!
                 // Logout fence + CAS: if a logout/delete bumped the generation,
                 // or the stored refresh token no longer matches the one we
@@ -421,6 +564,11 @@ class BirdoRepository @Inject constructor(
                     if (sessionGeneration.get() != genAtStart ||
                         tokenManager.getRefreshToken() != presented
                     ) {
+                        // MR-2532: a sign-out landed while this refresh was on
+                        // the wire. The session it just renewed is not stored,
+                        // so it is revoked with the token it was handed: the
+                        // sign-out itself could only present the consumed one.
+                        if (sessionGeneration.get() != genAtStart) revokeLateRotation(body.refreshToken ?: presented)
                         RefreshOutcome.TRANSIENT
                     } else {
                         // DURABILITY: the server has CONSUMED the presented refresh
@@ -468,40 +616,72 @@ class BirdoRepository @Inject constructor(
                 // the one this refresh started in and the stored token is still
                 // the one presented; otherwise there is nothing of ours to clear,
                 // and TRANSIENT neither signs the new session out nor touches it.
+                //
+                // The ONLY answer that ends a session (MR-1771, MR-2500).
+                refreshFailures = 0
+                refreshPending = false
                 synchronized(sessionLock) {
                     if (sessionGeneration.get() == genAtStart &&
                         tokenManager.getRefreshToken() == presented
                     ) {
                         sessionGeneration.incrementAndGet()
                         tokenManager.clearAll()
+                        forgetRefreshState()
                         RefreshOutcome.UNAUTHORIZED
                     } else {
                         RefreshOutcome.TRANSIENT
                     }
                 }
             } else if (response.code() == 403) {
-                // Also non-retryable, but deliberately does NOT destroy the tokens.
-                // A 403 on this path is not always the token's fault: an
-                // infrastructure-level block returns it too — the Caddy client-ip
-                // regression put every user into one rate-limit bucket and the API
-                // answered 403 across the board. Wiping credentials on that would
-                // have irrecoverably signed out the entire userbase during an
-                // outage that had nothing to do with their tokens. Sign out, but
-                // leave the tokens alone so recovery is possible.
-                RefreshOutcome.UNAUTHORIZED
+                // Deliberately does NOT destroy the tokens, and (MR-1771) no
+                // longer signs out either. A 403 on this path is not always the
+                // token's fault: an infrastructure-level block returns it too —
+                // the Caddy client-ip regression put every user into one
+                // rate-limit bucket and the API answered 403 across the board.
+                // Wiping credentials on that would have irrecoverably signed out
+                // the entire userbase during an outage that had nothing to do
+                // with their tokens. The caller gets a transient failure: not a
+                // 401, so nothing signs the user out, and not a 403, so
+                // Auto-Connect does not read it as the server refusing the relay.
+                // The refresh backs off like a 5xx instead of being re-sent by
+                // every request's 401.
+                holdIfSameSession(genAtStart, presented) { backOffRefresh(null) }
+                RefreshOutcome.TRANSIENT
+            } else if (response.code() == 429) {
+                // MR-1771: every limiter on the route answers before the token
+                // is read, so the 429 is never a verdict on it: nothing is
+                // cleared, no refresh is sent before the wait is over (the
+                // Retry-After header, else `details.retryAfter`, else 60 s), and
+                // the next one presents the same token. A named wait is
+                // clamped to 1 s .. 60 s, and a 0 is 1 s (one table with
+                // Desktop #467).
+                val wait = RefreshRetry.rateLimitedWaitMs(
+                    runCatching { response.headers()["Retry-After"] }.getOrNull(),
+                    runCatching { response.errorBody()?.string() }.getOrNull(),
+                )
+                holdIfSameSession(genAtStart, presented) {
+                    refreshHold = clock() to wait
+                    refreshPending = true
+                }
+                RefreshOutcome.TRANSIENT
             } else {
-                // 429 / 5xx / unexpected status — the credentials may still be
-                // valid. A 429 is every limiter on the route answering before the
-                // token is read (MR-1771): never a verdict on it, so nothing is
-                // cleared, and no refresh is sent again before its Retry-After
-                // (the retryable default when it named none; see [refreshHold]).
-                val wait = RetryAfter.fromHeader(runCatching { response.headers()["Retry-After"] }.getOrNull())
-                    ?: RetryAfter.RETRYABLE_DEFAULT_MS.takeIf { response.code() == 429 }
-                if (wait != null) refreshHold = clock() to wait
+                // MR-2500: a 5xx, an unexpected status (a 426 included), or a
+                // 2xx without a pair in it. The credentials may still be valid,
+                // and a 503 says the token is intact (a session-store outage;
+                // once the server half of MR-2500 lands, also a failed rotation
+                // that restored the token): keep it, and back off, never sooner
+                // than a Retry-After the server sent (clamped to 1 s .. 60 s).
+                // The caller is told it is transient, and nothing retries until
+                // the next request or the foreground after the hold.
+                val serverWait = RefreshRetry.headerWaitMs(runCatching { response.headers()["Retry-After"] }.getOrNull())
+                holdIfSameSession(genAtStart, presented) { backOffRefresh(serverWait) }
                 RefreshOutcome.TRANSIENT
             }
-        } catch (_: Exception) {
-            // Network error / timeout — transient, keep the session.
+        } catch (e: Exception) {
+            // Network error / timeout / a pin failure / a body that would not
+            // parse — transient, keep the session, and back off before the
+            // same token is presented again (MR-2500).
+            if (e !is CancellationException) holdIfSameSession(genAtStart, presented) { backOffRefresh(null) }
             RefreshOutcome.TRANSIENT
         }
     }
@@ -656,56 +836,132 @@ class BirdoRepository @Inject constructor(
     /**
      * Sign out: kill the session SERVER-side, then clear local state.
      *
-     * The server call used to be a bare `api.logout()` — the only authenticated
-     * call in this repository that did NOT go through [withAutoRefresh]. Access
-     * tokens live one hour and refresh tokens thirty days, so the ordinary case
-     * (open the app, use it, come back later, tap "Log out") presented an
-     * EXPIRED access token: /auth/logout answered 401, nothing retried, and the
-     * server never ran `revokeDeviceSessionLineage`. Local tokens were wiped, so
-     * the user was shown a clean logout while the refresh lineage stayed alive
-     * on the server for up to another thirty days — anyone holding a copy of
-     * that refresh token (the exact thing "log out" is supposed to defeat) could
-     * still mint sessions. Routing through withAutoRefresh spends one refresh to
-     * obtain a live jti and retries, so the lineage actually dies.
+     * Access tokens live one hour and refresh tokens thirty days, so the
+     * ordinary case (open the app, use it, come back later, tap "Log out")
+     * holds an EXPIRED access token, and a bare /auth/logout answered 401: the
+     * user saw a clean sign-out while the refresh lineage stayed alive on the
+     * server for up to another thirty days. A refresh first (the old fix, via
+     * withAutoRefresh) could not run while a refresh was held (MR-1771 /
+     * MR-2500), and a refresh only to log out risks the reuse response.
+     *
+     * MR-2532 (owner decision 2026-11-20, option a): sign-out NEVER refreshes.
+     * [endServerSession] sends the REFRESH token itself to /auth/logout when the
+     * access token cannot be presented or a refresh is held or owed, and the
+     * server revokes exactly that session, issuing nothing.
      *
      * Everything after the call stays UNCONDITIONAL. Local sign-out must happen
      * even when the device is offline, the server is down, or the refresh token
      * is itself dead — "Log out" can never leave the user signed in on the
-     * handset. The server half is best-effort and time-boxed: it can now cost up
-     * to three round trips (401 → refresh → retry) and OkHttp allows 30 s each,
-     * which is far longer than anyone will watch a spinner for a button whose
-     * local work is already done. On timeout the local clear still runs.
+     * handset. The server half is best-effort and time-boxed: at most two
+     * round trips, and OkHttp allows 30 s each, far longer than anyone will
+     * watch a spinner for a button whose local work is already done. On
+     * timeout the local clear still runs.
      */
     suspend fun logout() {
+        // MR-2613 (D-2): latched first, before endServerSession waits for a
+        // refresh on the wire, so nothing queues a refresh behind it.
+        // VpnManager.disconnectForSignOut has normally set it already.
+        beginSignOut()
         // The session generation is bumped AFTER the server call, with the clear
         // (as deleteAccount does), never before it. A refresh still in flight
-        // when the user signs out — one the sign-out disconnect's 10 s bound gave
-        // up on, say — has already had its presented refresh token CONSUMED by
-        // the server. Bumped first, its fence dropped the rotated pair, the
-        // consumed token stayed on disk, and logout's own 401 → refresh replayed
-        // it: a soft 401 inside the server's 30 s rotation grace, an account-wide
-        // reuse revoke past it (review of #463). Bumped here, that refresh lands
-        // its pair, logout's refresh finds the access token already replaced
-        // (single-flight) and the logout retries on it.
+        // when the user signs out (one the sign-out disconnect's 10 s bound gave
+        // up on, say) has already had its presented refresh token CONSUMED by
+        // the server. Bumped first, its fence dropped the rotated pair and the
+        // consumed token stayed on disk (review of #463). Bumped here, that
+        // refresh lands its pair, and endServerSession waits for it and signs
+        // out with what it landed, never with the consumed token.
         try {
-            withTimeout(LOGOUT_SERVER_CALL_TIMEOUT_MS) {
-                withAutoRefreshNoBody(R.string.error_unexpected) { api.logout() }
+            withTimeout(LOGOUT_SERVER_CALL_TIMEOUT_MS) { endServerSession() }
+        } catch (_: TimeoutCancellationException) {
+            // The time box ran out: the local sign-out proceeds.
+        } catch (e: CancellationException) {
+            // The caller was cancelled (AuthViewModel's scope, cleared with
+            // the activity): it stops waiting at once, and the finally below
+            // still signs out locally before this reaches it.
+            throw e
+        } catch (_: Exception) {
+            // Best effort: the local sign-out proceeds regardless.
+        } finally {
+            // MUST-STAY (MR-2761, review of #702): NonCancellable, in a
+            // finally. logout() latched the repository above, and only a sign-in
+            // clears that latch, so a sign-out that stopped before this point
+            // would leave the tokens stored and every refresh answering
+            // "temporarily unavailable" until the next sign-in. This used to
+            // run only because the catch above swallowed the caller's
+            // CancellationException. Keep it local and quick: nothing in here
+            // waits on the network (round 6: NonCancellable around a round trip
+            // stretched every caller's time limit).
+            withContext(NonCancellable) {
+                // Bump and clear as ONE step under [sessionLock] (finding #6,
+                // round 7): a refresh committing its rotated pair right now —
+                // logout's own, past the timeout above, or anyone's — either
+                // lands wholly before (and is wiped here) or sees the new
+                // generation and the cleared token, and drops it.
+                synchronized(sessionLock) {
+                    sessionGeneration.incrementAndGet()
+                    tokenManager.clearAll()
+                    forgetRefreshState()
+                }
+                invalidateServerCache()
+                invalidateSubscriptionCache()
+                // PRIVACY: the per-install ML-KEM public key would otherwise be
+                // sent unchanged by the NEXT account signed in on this handset,
+                // linking the two (audit D-15). Best effort — sign-out must
+                // complete regardless.
+                forgetPostQuantumKeypair()
             }
-        } catch (_: Exception) { /* best effort — local sign-out proceeds regardless */ }
-        // Bump and clear as ONE step under [sessionLock] (finding #6, round 7): a
-        // refresh committing its rotated pair right now — logout's own, past the
-        // timeout above, or anyone's — either lands wholly before (and is wiped
-        // here) or sees the new generation and the cleared token, and drops it.
-        synchronized(sessionLock) {
-            sessionGeneration.incrementAndGet()
-            tokenManager.clearAll()
         }
-        invalidateServerCache()
-        invalidateSubscriptionCache()
-        // PRIVACY: the per-install ML-KEM public key would otherwise be sent
-        // unchanged by the NEXT account signed in on this handset, linking the
-        // two (audit D-15). Best effort — sign-out must complete regardless.
-        forgetPostQuantumKeypair()
+    }
+
+    /**
+     * MR-2532: a refresh that rotated the pair after a sign-out landed. Its
+     * pair is never stored (the fence in [lockedRefresh]), and the session it
+     * renewed is revoked with the refresh token it was handed, so a refresh on
+     * the wire at the moment of the sign-out cannot leave a session alive.
+     * Skipped while a session is stored (a sign-in since). Best effort, in the
+     * refresh's own scope; nothing waits for it.
+     */
+    private fun revokeLateRotation(refreshToken: String) {
+        refreshScope.launch {
+            // Review of #666 (M1, L3): never while a session is stored. The user
+            // may have signed in again meanwhile. The server ends that session,
+            // its sign-in's successor and the device's older sign-ins, never a
+            // later sign-in (web #960); nothing is revoked while a session is
+            // stored anyway. The request itself carries no bearer
+            // ([BirdoApi.logoutWithRefreshToken]).
+            if (tokenManager.getRefreshToken() != null) return@launch
+            try {
+                api.logoutWithRefreshToken(RefreshRequest(refreshToken))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort: the session then ends at its own expiry.
+            }
+        }
+    }
+
+    /**
+     * MR-2532: the server half of [logout]. It never refreshes.
+     *
+     * 1. A refresh already on the wire is waited for (it holds [refreshMutex]):
+     *    the token it presented is consumed, and the pair read next is the one
+     *    it lands. Presenting the consumed token again would read as a reuse.
+     * 2. With a usable access token and no refresh held or owed: /auth/logout
+     *    with the bearer, as before. Any answer but a 401 ends it.
+     * 3. Otherwise, or on that 401: /auth/logout with the REFRESH token in the
+     *    body ([BirdoApi.logoutWithRefreshToken]). The server revokes exactly
+     *    that session and issues nothing; it refuses a token it does not know
+     *    without any reuse response.
+     */
+    private suspend fun endServerSession() {
+        refreshMutex.withLock { /* a refresh on the wire lands its pair first */ }
+        val refresh = tokenManager.getRefreshToken()
+        val held = refreshHoldMs() != null || refreshPending
+        if (tokenManager.hasUsableAccessToken() && !held) {
+            val answer = api.logout()
+            if (answer.code() != 401 || refresh == null) return
+        }
+        if (refresh != null) api.logoutWithRefreshToken(RefreshRequest(refresh))
     }
 
     /**
@@ -837,6 +1093,7 @@ class BirdoRepository @Inject constructor(
         synchronized(sessionLock) {
             sessionGeneration.incrementAndGet()
             tokenManager.clearAll()
+            forgetRefreshState()
         }
         invalidateServerCache()
         invalidateSubscriptionCache()
@@ -1132,6 +1389,15 @@ class BirdoRepository @Inject constructor(
     }
 
     /**
+     * MR-2492 (owner decision 2026-11-19): server [id] as the last list this
+     * process fetched had it, whatever its age, or null. A server deleted
+     * from the fleet is gone from the next /vpn/servers; its country, which
+     * keeps a location the user picked inside that country, is only here.
+     * Memory only: read it BEFORE a refresh replaces the list.
+     */
+    fun lastKnownServer(id: String): VpnServer? = cachedServers?.firstOrNull { it.id == id }
+
+    /**
      * Fetch a single-use Play Integrity nonce from the backend. Returns null on
      * any failure (non-fatal — connect then proceeds without an attestation token
      * and the server policy decides what to do).
@@ -1251,8 +1517,12 @@ class BirdoRepository @Inject constructor(
             // Through withAutoRefresh, NOT a bare api.disconnect(): access tokens
             // live one hour, so the ordinary end-of-session disconnect presented
             // an expired token, got a silent 401, and left the WireGuard peer
-            // provisioned server-side — consuming a plan connection slot while
-            // the UI reported a clean disconnect. Same class as the logout() fix.
+            // provisioned server-side, consuming a plan connection slot while
+            // the UI reported a clean disconnect. That holds for a Disconnect
+            // inside a session. A SIGN-OUT no longer comes here: the owner chose
+            // "never refresh at sign-out" (2026-11-24, MR-2532), so it releases
+            // the peer with [releasePeerForSignOut], once and without a refresh,
+            // and the stale-connection sweep frees the slot when it cannot.
             serverResult = withAutoRefreshNoBody(R.string.error_unexpected) { api.disconnect(target) }
         }
         // Local teardown is authoritative, but only for THIS key: clear the
@@ -1266,6 +1536,35 @@ class BirdoRepository @Inject constructor(
             }
         }
         return serverResult
+    }
+
+    /**
+     * MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
+     * sign-out's peer release. ONE DELETE with the access token as it is, and
+     * no refresh on its 401. With an access token that is already unusable
+     * (expired, or none) nothing is sent: the server's stale-connection sweep
+     * frees the slot in about 5-10 minutes, which the owner accepted. A
+     * refresh here could replay a token a lost refresh already consumed, which
+     * the server reads as theft and answers by revoking every session and
+     * every WireGuard peer of the account. The stored key id goes as in
+     * [disconnectVpn].
+     */
+    suspend fun releasePeerForSignOut(keyId: String?) {
+        val target = keyId ?: tokenManager.getLastKeyId()
+        if (target != null && tokenManager.hasUsableAccessToken()) {
+            try {
+                api.disconnect(target)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Best effort: the sweep frees the slot.
+            }
+        }
+        synchronized(keyIdLock) {
+            if (target == null || tokenManager.getLastKeyId() == target) {
+                tokenManager.clearLastKeyId()
+            }
+        }
     }
 
     /**
