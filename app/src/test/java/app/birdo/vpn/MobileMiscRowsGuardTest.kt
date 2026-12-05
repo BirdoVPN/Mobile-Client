@@ -171,7 +171,8 @@ class MobileMiscRowsGuardTest {
         assertTrue("- path: Vendor/wireguard-apple/Sources/WireGuardKit/TunnelResumeWatchdog.swift" in unitTests)
 
         val review = source("docs/ROUTE-CONTRACT-REVIEW.md")
-        listOf("## Android", "## iOS and macOS", "### Residual risk").forEach { assertTrue("the review lost $it", it in review) }
+        listOf("## Android", "## iOS and macOS", "### The settings timeout (MR-953 F4), fixed")
+            .forEach { assertTrue("the review lost $it", it in review) }
     }
 
     // ── MR-1517: both apps follow the server's plan-gating table ─────────────
