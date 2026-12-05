@@ -589,7 +589,7 @@ composeCompiler {
 // a file: .../android-all-instrumented-<version>.jar"), nothing is fetched.
 //
 // The coordinate is Robolectric's, not ours: DefaultSdkProvider derives it
-// from its SDK table and PREINSTRUMENTED_VERSION (4.17, SDK 34:
+// from its SDK table and PREINSTRUMENTED_VERSION (4.18.1, SDK 34:
 // 14-robolectric-10818077-i7). A Robolectric bump can change it, and a test
 // pinned to another SDK level needs that level's jar; RobolectricSdkJarsTest
 // names the coordinate it wants either way. Declare it next to the robolectric
@@ -1155,7 +1155,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
     implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1")
     implementation("com.squareup.okhttp3:logging-interceptor:5.5.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
     implementation("com.jakewharton.retrofit:retrofit2-kotlinx-serialization-converter:1.0.0")
 
     // ── WireGuard Tunnel ─────────────────────────────────────────
@@ -1175,7 +1175,7 @@ dependencies {
     // and the redirect closes the tab, instead of leaving a stray browser tab.
     implementation("androidx.browser:browser:1.10.0")
     // Crash Reporting
-    implementation("io.sentry:sentry-android:8.63.0")
+    implementation("io.sentry:sentry-android:8.66.0")
 
     // ── Glance (Home Screen Widget) ──────────────────────────────
     implementation("androidx.glance:glance-appwidget:1.1.1")
@@ -1203,8 +1203,8 @@ dependencies {
     // the JVM so PR CI runs it (androidTest does not run there): a Compose
     // dialog opened under the cover must not exist while it is up. Test-only.
     // Its tests pin @Config(sdk = 34): newer SDK jars need Java 21, and CI runs 17.
-    testImplementation("org.robolectric:robolectric:4.17")
-    // MR-2490: the SDK 34 jar Robolectric 4.17 runs those tests on, resolved
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    // MR-2490: the SDK 34 jar Robolectric 4.18.1 runs those tests on, resolved
     // and verified by Gradle instead of downloaded by Robolectric (see
     // robolectricAndroidAll). It moves with a Robolectric bump.
     robolectricAndroidAll("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
