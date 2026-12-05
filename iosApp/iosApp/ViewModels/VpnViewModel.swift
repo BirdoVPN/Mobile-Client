@@ -1406,7 +1406,26 @@ final class VpnViewModel: ObservableObject {
             // next failure knows it is the third, not the first) or a trip whose
             // cooldown has lapsed, which is spent state: drop it so the next
             // failure starts a clean streak.
-            if record.trippedAt != nil { store.clear() }
+            if record.trippedAt != nil {
+                // The extension stopped its liveness loop when it tripped and
+                // holds the dead tunnel in place. If the cooldown lapses while
+                // that tunnel is still up and no fail-open ran, clearing the
+                // record alone leaves the device blocked while Home says
+                // Protected -- so finish the fail-open first. Not clearing on a
+                // failed attempt keeps it retried next tick.
+                if isConnected, failOpenAppliedFor != record {
+                    // #605 review LOW-3: while the host's own rebuild, switch or
+                    // disconnect owns the session (the hand-off gate's `.wait`,
+                    // same `busy`), failing open would stop it mid-swap and
+                    // DELETE the key it is replacing. Retried next tick, like a
+                    // fail-open that could not run.
+                    guard !(isRebuildingLive || isTearingDownForRedial) else { return }
+                    guard vpnManager.failOpenAndStop() else { return }
+                    releaseServerSlot()
+                    resetSessionState()
+                }
+                store.clear()
+            }
             breakerTrip = nil
             failOpenAppliedFor = nil
             return
