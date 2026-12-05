@@ -4,8 +4,9 @@
 The repository has no .gitattributes, so a file committed from a Windows
 checkout with core.autocrlf off keeps its CRLF line endings. When MR-2812
 counted on 2026-12-05, 54 tracked Swift/Kotlin files were fully CRLF (5 Swift,
-49 Kotlin), and every edit to one of them risked a whole-file diff. This check
-fails if any tracked *.swift or *.kt file contains a carriage return, unless the
+49 Kotlin; no Kotlin script), and every edit to one of them risked a
+whole-file diff. This check fails if any tracked *.swift, *.kt or *.kts (Kotlin
+script, such as build.gradle.kts) file contains a carriage return, unless the
 file is on the allow-list below. A CRLF line anywhere, a whole CRLF file and a
 lone carriage return all count.
 
@@ -39,7 +40,7 @@ import os
 import subprocess
 import sys
 
-EXTENSIONS = (".swift", ".kt")
+EXTENSIONS = (".swift", ".kt", ".kts")
 
 # Open pull requests touch these (2026-12-05). Normalise each one to LF and
 # delete its entry once the pull requests named here have landed or closed.
