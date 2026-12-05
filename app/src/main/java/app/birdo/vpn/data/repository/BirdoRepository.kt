@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
@@ -869,6 +870,12 @@ class BirdoRepository @Inject constructor(
         // out with what it landed, never with the consumed token.
         try {
             withTimeout(LOGOUT_SERVER_CALL_TIMEOUT_MS) { endServerSession() }
+        } catch (_: TimeoutCancellationException) {
+            // The time box ran out: the local sign-out proceeds.
+        } catch (e: CancellationException) {
+            // SIGNOUT-NONCANCELLABLE-MUST-STAY spec stub: rethrown, as the
+            // coroutine guidance says, with nothing protecting what follows.
+            throw e
         } catch (_: Exception) { /* best effort — local sign-out proceeds regardless */ }
         // Bump and clear as ONE step under [sessionLock] (finding #6, round 7): a
         // refresh committing its rotated pair right now — logout's own, past the
