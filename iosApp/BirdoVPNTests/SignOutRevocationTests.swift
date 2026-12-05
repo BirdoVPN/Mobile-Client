@@ -153,7 +153,8 @@ final class SignOutRevocationTests: XCTestCase {
     /// change: `.replaced` (a sign-in since) is never revoked, `.ended`
     /// (signed out) is revoked bearer-free, and `.signedOut` (nothing durable
     /// could fence the spent token) revokes the dropped pair with its own
-    /// tokens. The vault's decisions are SessionTokenVaultTests'.
+    /// refresh token, bearer-free too (#666 review I1, MR-2683). The vault's
+    /// decisions are SessionTokenVaultTests'.
     func testTheRefreshFenceRevokesALateRotation() throws {
         let api = try source("iosApp/Services/APIClient.swift")
         let refresh = slice(api, from: "private func refreshTokens() async throws {", to: "\n    }\n")
@@ -172,10 +173,12 @@ final class SignOutRevocationTests: XCTestCase {
         // P3: signed out: revoked with the rotation's own refresh token, bearer-free.
         XCTAssertTrue(ended.contains(
             "await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
-        // P4: the dropped pair's OWN tokens, never the stored ones.
-        XCTAssertTrue(signedOut.contains("let dropped = tokens.accessToken"))
+        // P4: the dropped pair's OWN refresh token, never the stored ones, and
+        // never its bearer (#666 review I1, MR-2683): the refresh token never
+        // ends a later sign-in (web #960).
         XCTAssertTrue(signedOut.contains(
-            "await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))"))
+            "await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))"))
+        XCTAssertFalse(signedOut.contains("tokens.accessToken"), "the dropped pair is revoked with its bearer")
         for (name, body) in [("ended", ended), ("signedOut", signedOut)] {
             for forbidden in ["keychain.", "refreshTokens(", "refreshActor", "performRequest("] {
                 XCTAssertFalse(body.contains(forbidden), "\(name) reaches \(forbidden)")
