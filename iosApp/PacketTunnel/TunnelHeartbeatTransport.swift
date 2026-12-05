@@ -73,6 +73,14 @@ final class TunnelHeartbeatTransport: @unchecked Sendable {
         let start: @Sendable () -> Void
         let stop: @Sendable () -> Void
         if #available(iOS 18.0, macOS 15.0, *) {
+            // MR-2833 (vpn-88's #710 NIT): `virtualInterface` is nil until the
+            // tunnel's network settings are applied, and again once it stops.
+            // The beat is then skipped, by design: the provider logs "Heartbeat
+            // skipped: no route into the tunnel" and the next beat 30 s later
+            // tries again. There is no fallback here to the iOS 17 path below:
+            // `createTCPConnectionThroughTunnel` is deprecated from iOS 18 /
+            // macOS 15, and with no interface up there is no tunnel to go
+            // through either.
             guard let interface = provider.virtualInterface else {
                 throw TransportError.tunnelUnavailable
             }
@@ -192,20 +200,14 @@ private final class InterfaceExchange: @unchecked Sendable {
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data { self.reader.append(data) }
-            let atEOF = isComplete || error != nil
-            do {
-                if let response = try self.reader.response(atEOF: atEOF) {
-                    self.completion.finish(.success(response))
-                    return
-                }
-            } catch {
-                self.completion.finish(.failure(TunnelHeartbeatTransport.TransportError.badResponse))
-                return
-            }
-            if atEOF {
-                self.completion.finish(.failure(TunnelHeartbeatTransport.TransportError.badResponse))
-            } else {
+            // MR-2833: only a clean close (`isComplete`) ends the stream; an
+            // error never completes a body that only the close could end.
+            switch self.reader.step(data, closed: isComplete, failed: error != nil) {
+            case .answered(let response):
+                self.completion.finish(.success(response))
+            case .failed(let failure):
+                self.completion.finish(.failure(failure))
+            case .readMore:
                 self.receive()
             }
         }
@@ -337,7 +339,9 @@ private final class LegacyTunnelExchange: NSObject, __NWTCPConnectionAuthenticat
             // Review of #621: `Connection: close` means the server closes right
             // after its answer, and this state can arrive before the read that
             // saw the end. A complete answer already received is the answer.
-            completion.finish(HeartbeatExchangeOutcome.atClose(reader.received))
+            // MR-2833: a disconnect on an error is no clean close, so then only
+            // an answer complete by its own framing counts.
+            completion.finish(HeartbeatExchangeOutcome.atClose(reader.received, failed: slot.current?.error != nil))
         case .cancelled:
             completion.finish(.failure(TunnelHeartbeatTransport.TransportError.cancelled))
             ended()
@@ -350,20 +354,15 @@ private final class LegacyTunnelExchange: NSObject, __NWTCPConnectionAuthenticat
         connection.readMinimumLength(1, maximumLength: 16 * 1024) { [weak self] data, error in
             guard let self else { return }
             self.queue.async {
-                if let data { self.reader.append(data) }
-                let atEOF = error != nil || (data?.isEmpty ?? true)
-                do {
-                    if let response = try self.reader.response(atEOF: atEOF) {
-                        self.completion.finish(.success(response))
-                        return
-                    }
-                } catch {
-                    self.completion.finish(.failure(TunnelHeartbeatTransport.TransportError.badResponse))
-                    return
-                }
-                if atEOF {
-                    self.completion.finish(.failure(TunnelHeartbeatTransport.TransportError.badResponse))
-                } else {
+                // MR-2833: an empty read with no error is the server's clean
+                // close; an error is not, and never completes a body that only
+                // the close could end.
+                switch self.reader.step(data, closed: error == nil && (data?.isEmpty ?? true), failed: error != nil) {
+                case .answered(let response):
+                    self.completion.finish(.success(response))
+                case .failed(let failure):
+                    self.completion.finish(.failure(failure))
+                case .readMore:
                     self.read(connection)
                 }
             }
