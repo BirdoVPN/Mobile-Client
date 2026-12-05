@@ -1,5 +1,6 @@
 package app.birdo.vpn.ui.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import app.birdo.vpn.data.auth.TokenManager
 import app.birdo.vpn.data.model.ClientConfigResponse
 import app.birdo.vpn.data.model.SubscriptionStatus
@@ -24,6 +25,7 @@ import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -752,6 +754,46 @@ class VpnViewModelTest {
 
         released.complete(Unit)
         assertTrue(signedOut)
+    }
+
+    /**
+     * MR-2613 (review of #702, LOW): the sign-out latches the repository at
+     * its first step (VpnManager.disconnectForSignOut), and only a sign-in
+     * clears the latch. If the activity finishes during the release (up to
+     * 10 s), this view model's scope is cancelled, and with it AuthViewModel's:
+     * both are the same activity's. The logout must still follow, or the
+     * tokens stay stored behind a latch that answers every refresh "temporarily
+     * unavailable" until the next sign-in. The callback cannot do it then (it
+     * launches in AuthViewModel's cleared scope), so the view model signs out
+     * itself, once.
+     */
+    @Test
+    fun `a sign-out cancelled during the release still signs out`() = runTest {
+        val released = CompletableDeferred<Unit>()
+        coEvery { vpnManager.disconnectForSignOut() } coAnswers { released.await() }
+        val vm = viewModel()
+        var callbackRan = false
+
+        vm.disconnectForSignOut { callbackRan = true }
+        coVerify(exactly = 0) { repository.logout() }
+
+        // The activity finishes mid-release: its view models are cleared.
+        vm.viewModelScope.cancel()
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.logout() }
+        assertFalse("the callback's own scope is gone with this one", callbackRan)
+    }
+
+    @Test
+    fun `a sign-out that finishes its release leaves the logout to the callback`() = runTest {
+        val vm = viewModel()
+        var callbacks = 0
+
+        vm.disconnectForSignOut { callbacks++ }
+
+        assertEquals(1, callbacks)
+        coVerify(exactly = 0) { repository.logout() }
     }
 
     // ── P2-2: a kill switch that could not be armed stays on Home ────────
