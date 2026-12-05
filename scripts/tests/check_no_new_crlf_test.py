@@ -126,10 +126,12 @@ class GuardTest(unittest.TestCase):
         for path, note in guard.ALLOWED_UNTIL_PRS_LAND.items():
             self.assertTrue(path.endswith((".swift", ".kt")), path)
             self.assertRegex(note, r"#\d+", f"{path}: name the open pull request(s) that touch it")
-        for path in guard.ALLOWED_PRE_EXISTING_KOTLIN:
-            self.assertTrue(path.endswith(".kt"), path)
-        both = set(guard.ALLOWED_UNTIL_PRS_LAND) & set(guard.ALLOWED_PRE_EXISTING_KOTLIN)
-        self.assertEqual(both, set())
+        # MOBILE-KT-CRLF normalised the 43 pre-existing CRLF Kotlin files, so the
+        # allow-list's section (b) is gone. Every entry left waits on an open
+        # pull request, which section (a)'s notes name.
+        self.assertFalse(hasattr(guard, "ALLOWED_PRE_EXISTING_KOTLIN"),
+                         "section (b) (pre-existing Kotlin CRLF) was emptied by MOBILE-KT-CRLF: delete it")
+        self.assertEqual(guard.allowed(), set(guard.ALLOWED_UNTIL_PRS_LAND))
         for path in NORMALISED:
             self.assertNotIn(path, guard.allowed(), f"{path} was normalised by MR-2812 and must stay LF")
 
