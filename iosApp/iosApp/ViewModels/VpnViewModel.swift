@@ -812,7 +812,12 @@ final class VpnViewModel: ObservableObject {
 
     /// Sign-out variant: tears the tunnel down synchronously (the keychain the
     /// extension reads must still exist at that point). Order stays
-    /// load-bearing: `await disconnectForSignOut()` BEFORE `authVM.logout()`.
+    /// load-bearing: `let release = await disconnectForSignOut()` BEFORE
+    /// `authVM.logout(releasing: release)`.
+    ///
+    /// MR-2613 (D-2, review of #475 / #666): the sign-out window opens here.
+    /// `api.beginSignOut()` runs first, so from now until the next sign-in a
+    /// dial or a heartbeat still out gets no refresh on its 401.
     ///
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
     /// server-side slot release is ONE DELETE with the access token read here,
@@ -820,16 +825,23 @@ final class VpnViewModel: ObservableObject {
     /// (`APIClient.releasePeerForSignOut`). With an access token already
     /// unusable nothing is sent; the server's stale-connection sweep frees the
     /// slot in about 5-10 minutes. It no longer holds the sign-out up either
-    /// (review of #666, M3): the request runs detached, bounded at 10 s, and
-    /// the local wipe that follows does not wait for it. It used to await
-    /// `api.disconnect(keyId:)`, whose 401 refreshed and retried, each step
-    /// bounded only by URLSession's 30 s / 60 s.
+    /// (review of #666, M3): the local wipe that follows does not wait for
+    /// it. It used to await `api.disconnect(keyId:)`, whose 401 refreshed and
+    /// retried, each step bounded only by URLSession's 30 s / 60 s.
+    ///
+    /// MR-2613 (D-3): the release is RETURNED, not sent from here.
+    /// `AuthViewModel.logout(releasing:)` sends it and then the server half
+    /// in one detached task, the release bounded at 10 s in all. Sent from
+    /// here in a task of its own, it raced the server half: a bearer sign-out
+    /// that won revoked the session the DELETE presented, which then got a
+    /// 401 and left the slot to the sweep. Nil with no session to release.
     ///
     /// Review of #632 (L1, MR-2389): the sign-out confirmation, which cannot
     /// be dismissed while signing out, no longer waits on the release at all,
     /// so the 5 s cap L1 put around the awaited (and refreshing)
     /// `api.disconnect(keyId:)` has nothing left to bound and is gone.
-    func disconnectForSignOut() async {
+    func disconnectForSignOut() async -> SignOutRelease? {
+        await api.beginSignOut()
         isReapplyingSettings = false
         // Review of #662 (F2): a retry, a probe or a heartbeat redial still
         // out stands down now, as for `disconnect()`, not only once
@@ -839,11 +851,9 @@ final class VpnViewModel: ObservableObject {
         setActiveKeyId(nil)
         vpnManager.disconnect()
         resetSessionState()
-        if let keyId {
-            let api = self.api
-            let bearer = api.storedAccessToken
-            Task.detached { await api.releasePeerForSignOut(keyId: keyId, bearer: bearer) }
-        }
+        guard let keyId else { return nil }
+        // The bearer is read now, before `logout` wipes the keychain.
+        return SignOutRelease(keyId: keyId, bearer: api.storedAccessToken)
     }
 
     /// Account-deletion variant (owner item 43): runs only once the server has

@@ -31,6 +31,7 @@ import app.birdo.vpn.utils.InputValidator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class VpnUiState(
@@ -1145,8 +1147,24 @@ class VpnViewModel @Inject constructor(
      */
     fun disconnectForSignOut(thenSignOut: () -> Unit) {
         viewModelScope.launch {
-            vpnManager.disconnectForSignOut()
-            thenSignOut()
+            try {
+                vpnManager.disconnectForSignOut()
+            } finally {
+                if (isActive) {
+                    thenSignOut()
+                } else {
+                    // MR-2613 (review of #702, LOW): the activity finished
+                    // during the release, so this scope was cancelled. The
+                    // release latched the repository, and only a sign-in
+                    // clears that latch: without a logout the tokens would
+                    // stay stored and every refresh would answer "temporarily
+                    // unavailable" until the next sign-in. [thenSignOut]
+                    // cannot finish it now: it launches in AuthViewModel's
+                    // scope, cleared with the same activity. So sign out here,
+                    // once, whatever cancels it next.
+                    withContext(NonCancellable) { repository.logout() }
+                }
+            }
         }
     }
 

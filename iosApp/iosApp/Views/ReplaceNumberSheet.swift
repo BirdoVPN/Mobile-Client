@@ -318,8 +318,8 @@ struct ReplaceNumberSheet: View {
             PrimaryButton("Close", variant: .ghost) { dismiss() }
             PrimaryButton("Sign in again") {
                 Task {
-                    await vpnVM.disconnectForSignOut()
-                    authVM.logout()
+                    let release = await vpnVM.disconnectForSignOut()
+                    authVM.logout(releasing: release)
                     model.clear()
                     dismiss()
                 }

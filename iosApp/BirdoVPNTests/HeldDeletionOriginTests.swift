@@ -748,12 +748,14 @@ final class HeldDeletionOriginTests: XCTestCase {
     /// does nothing while any cancel is out, as Android's signOut(). Since
     /// #666 (MR-2532, MR-2589) the slot release is not waited for at all and
     /// never refreshes, so L1's 5 s cap around the awaited, refreshing
-    /// `api.disconnect(keyId:)` is gone, and neither may come back.
+    /// `api.disconnect(keyId:)` is gone, and neither may come back. Since
+    /// MR-2613 (D-3) the release is handed back to `logout(releasing:)`,
+    /// which sends it, then the server half, in one detached task.
     func testTheSignOutIsBoundedAndWaitsForAnyCancel() throws {
         let vpn = try source("iosApp/ViewModels/VpnViewModel.swift")
-        let release = member("func disconnectForSignOut() async {", in: vpn)
+        let release = member("func disconnectForSignOut() async -> SignOutRelease? {", in: vpn)
         XCTAssertTrue(release.contains(
-            "Task.detached { await api.releasePeerForSignOut(keyId: keyId, bearer: bearer) }"), release)
+            "return SignOutRelease(keyId: keyId, bearer: api.storedAccessToken)"), release)
         XCTAssertFalse(release.contains("api.disconnect(keyId:"), "the release refreshes on a 401 again")
         XCTAssertFalse(release.contains("CappedCall"), "the sign-out waits on the release again")
         XCTAssertFalse(vpn.contains("signOutReleaseCap"))
@@ -1132,14 +1134,15 @@ final class HeldDeletionOriginTests: XCTestCase {
         }
 
         // Each confirmation, and Profile's one tap, then hand over to #666's
-        // sign-out: the release (reading the token first), then the wipe.
+        // sign-out: the teardown (reading the token for the release first),
+        // then the release and the wipe (MR-2613, D-3).
         let home = try source("iosApp/Views/HomeView.swift")
         let handovers = [("HomeView", slice(home, from: "SignOutConfirmation(", to: "onClose:")),
                          ("ProfileView", slice(profile, from: "SignOutConfirmation(", to: "onClose:")),
                          ("performSignOut", member("private func performSignOut() {", in: profile))]
         for (name, body) in handovers {
-            let release = try XCTUnwrap(body.range(of: "await vpnVM.disconnectForSignOut()"), name)
-            let wipe = try XCTUnwrap(body.range(of: "authVM.logout()"), name)
+            let release = try XCTUnwrap(body.range(of: "let release = await vpnVM.disconnectForSignOut()"), name)
+            let wipe = try XCTUnwrap(body.range(of: "authVM.logout(releasing: release)"), name)
             XCTAssertLessThan(release.lowerBound, wipe.lowerBound, name)
             XCTAssertFalse(body.contains("vpnVM.disconnect()"), "\(name) releases the refreshing way")
         }

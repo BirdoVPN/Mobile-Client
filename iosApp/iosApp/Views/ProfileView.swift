@@ -193,9 +193,10 @@ struct ProfileView: View {
                         signOut: {
                             // As performSignOut(): the slot release reads the
                             // access token before the wipe and goes once, never
-                            // through a refresh, not awaited (MR-2532).
-                            await vpnVM.disconnectForSignOut()
-                            authVM.logout()
+                            // through a refresh, not awaited (MR-2532), before
+                            // the server half (MR-2613).
+                            let release = await vpnVM.disconnectForSignOut()
+                            authVM.logout(releasing: release)
                         },
                         onClose: { showSignOutHoldConfirm = false }
                     )
@@ -911,8 +912,8 @@ struct ProfileView: View {
         // access token before the wipe and goes once, never through a refresh,
         // without holding the wipe up (MR-2532, owner 2026-11-24).
         Task {
-            await vpnVM.disconnectForSignOut()
-            authVM.logout()
+            let release = await vpnVM.disconnectForSignOut()
+            authVM.logout(releasing: release)
         }
     }
 

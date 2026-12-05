@@ -139,9 +139,10 @@ struct HomeView: View {
                             // Order is load-bearing: disconnectForSignOut() tears the
                             // tunnel down and reads the access token for the slot
                             // release BEFORE logout() wipes the keychain the extension
-                            // reads. The release itself is not awaited (MR-2532).
-                            await vpnVM.disconnectForSignOut()
-                            authVM.logout()
+                            // reads. logout() sends the release, then the server
+                            // half, without waiting for either (MR-2532, MR-2613).
+                            let release = await vpnVM.disconnectForSignOut()
+                            authVM.logout(releasing: release)
                         },
                         onClose: { showLogoutConfirm = false }
                     )

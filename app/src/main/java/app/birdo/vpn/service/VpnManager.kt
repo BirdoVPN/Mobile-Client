@@ -2771,6 +2771,11 @@ class VpnManager @Inject constructor(
      * regardless.
      */
     suspend fun disconnectForSignOut() {
+        // MR-2613 (D-2): the sign-out window opens here. From now until the
+        // next sign-in nothing refreshes: a dial's /vpn/connect, a heartbeat
+        // or a superseded release still out gets no refresh on its 401
+        // (BirdoRepository.beginSignOut).
+        repository.beginSignOut()
         // MR-2532 (owner, 2026-11-24): the release goes once, never through a
         // refresh (BirdoRepository.releasePeerForSignOut).
         withTimeoutOrNull(SIGN_OUT_RELEASE_TIMEOUT_MS) { disconnect(signingOut = true) }

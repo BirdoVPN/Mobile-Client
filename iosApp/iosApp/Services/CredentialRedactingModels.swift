@@ -131,6 +131,14 @@ extension SignOutTokens: CredentialRedacting {
     }
 }
 
+/// MR-2613 (D-3): the sign-out's peer release (RefreshAnswer.swift). The key
+/// id prints as in `VPNConnectionConfig`; the bearer never does.
+extension SignOutRelease: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("keyId", Redaction.plain(keyId)), ("bearer", Redaction.optional(bearer))]
+    }
+}
+
 // MARK: - Sign-in responses
 
 extension TokenPairDTO: CredentialRedacting {
