@@ -316,20 +316,20 @@ final class LiveRebuildTests: XCTestCase {
         // for: the rule has been armed the whole time and the key is the one the
         // user is still riding.
         let window = Duration.milliseconds(HandshakeArm.windowMs)
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: true,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: true, liveRebuildInFlight: false,
                                                        elapsed: window, window: window),
                        .keepSessionFailClosed)
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: true,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: true, liveRebuildInFlight: false,
                                                        elapsed: .seconds(600), window: window),
                        .keepSessionFailClosed,
                        "however long it waited, a restored peer is still not a fresh dial")
         // ...and the deliberate fail-open is untouched for the input it exists
         // for: a FRESH dial that spent its whole window in silence. Removing
         // that would trade this bug for the re-dial blackhole loop.
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: false,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: false, liveRebuildInFlight: false,
                                                        elapsed: window, window: window),
                        .tearDownFailOpen)
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: false,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: false, liveRebuildInFlight: false,
                                                        elapsed: .seconds(600), window: window),
                        .tearDownFailOpen)
     }
@@ -342,14 +342,14 @@ final class LiveRebuildTests: XCTestCase {
         // exit STOPS THE TUNNEL. Elapsed time is the only evidence that the peer
         // was actually given its window.
         let window = Duration.milliseconds(HandshakeArm.windowMs)
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: false,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: false, liveRebuildInFlight: false,
                                                        elapsed: .zero, window: window),
                        .inconclusive)
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: false,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: false, liveRebuildInFlight: false,
                                                        elapsed: .milliseconds(14_999), window: window),
                        .inconclusive,
                        "one millisecond short is still short — this exit disarms a live kill switch")
-        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(peerWasRestoredInPlace: true,
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: true, liveRebuildInFlight: false,
                                                        elapsed: .zero, window: window),
                        .inconclusive,
                        "no verdict beats a fail-closed message the probe did not earn")
@@ -373,7 +373,9 @@ final class LiveRebuildTests: XCTestCase {
         ])
         for event in restoring {
             XCTAssertEqual(HandshakeArm.noHandshakeOutcome(
-                peerWasRestoredInPlace: true,
+                ruleAlreadyArmed: HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true,
+                                                                onDemandRuleArmed: false),
+                liveRebuildInFlight: false,
                 elapsed: .milliseconds(HandshakeArm.windowMs),
                 window: .milliseconds(HandshakeArm.windowMs)), .keepSessionFailClosed,
                 "\(event) leaves the OLD peer on a live, armed session")
@@ -391,6 +393,187 @@ final class LiveRebuildTests: XCTestCase {
         XCTAssertTrue(HandshakeArm.restoresPeerInPlace(.revertToOld))
         XCTAssertTrue(HandshakeArm.restoresPeerInPlace(.stayFailedClosed(persistedProfileIsOld: true)))
         XCTAssertTrue(HandshakeArm.restoresPeerInPlace(.stayFailedClosed(persistedProfileIsOld: false)))
+    }
+
+    /// Review of #634 (MR-2371): a settings change is never dropped because
+    /// the tunnel is busy or being brought back; it waits, and is applied
+    /// once the session is up, proven and idle.
+    func testASettingsChangeWaitsForABusyTunnelInsteadOfBeingDropped() {
+        typealias G = SettingsReapplyGate
+        XCTAssertEqual(G.decide(isConnected: true, isReconnecting: false, dialGateOpen: true, isReapplying: false), .apply)
+        XCTAssertEqual(G.decide(isConnected: true, isReconnecting: true, dialGateOpen: false, isReapplying: false), .queue,
+                       "a reassert")
+        XCTAssertEqual(G.decide(isConnected: false, isReconnecting: true, dialGateOpen: true, isReapplying: false), .queue,
+                       "the system re-dialling a drop")
+        XCTAssertEqual(G.decide(isConnected: true, isReconnecting: false, dialGateOpen: false, isReapplying: false), .queue,
+                       "a dial, a rebuild or a teardown in flight")
+        XCTAssertEqual(G.decide(isConnected: true, isReconnecting: false, dialGateOpen: true, isReapplying: true), .queue,
+                       "a blip already running may have read the settings before this change")
+        XCTAssertEqual(G.decide(isConnected: false, isReconnecting: false, dialGateOpen: true, isReapplying: false), .ignore,
+                       "no session: the next dial reads the settings")
+
+        XCTAssertTrue(G.mayApplyQueued(queued: true, isProtected: true, isReconnecting: false,
+                                       dialGateOpen: true, isReapplying: false))
+        XCTAssertFalse(G.mayApplyQueued(queued: false, isProtected: true, isReconnecting: false,
+                                        dialGateOpen: true, isReapplying: false))
+        XCTAssertFalse(G.mayApplyQueued(queued: true, isProtected: false, isReconnecting: false,
+                                        dialGateOpen: true, isReapplying: false), "not yet proven")
+        XCTAssertFalse(G.mayApplyQueued(queued: true, isProtected: true, isReconnecting: true,
+                                        dialGateOpen: true, isReapplying: false))
+        XCTAssertFalse(G.mayApplyQueued(queued: true, isProtected: true, isReconnecting: false,
+                                        dialGateOpen: false, isReapplying: false))
+        XCTAssertFalse(G.mayApplyQueued(queued: true, isProtected: true, isReconnecting: false,
+                                        dialGateOpen: true, isReapplying: true))
+    }
+
+    /// Review of #634 (MR-2371): a session whose on-demand rule is ALREADY
+    /// armed at its `.connected` -- the end of any `.reasserting` of a session
+    /// that was up, the system's re-dial of a drop, a peer restored in place
+    /// -- never reaches the fresh-dial fail-open, however long it waited
+    /// without inbound bytes (a resumed backend's rx starts at 0). That
+    /// teardown persists on-demand OFF and deletes the key: traffic would
+    /// leave unprotected once a network is back. Only a FRESH dial, whose
+    /// profile `VPNManager.connect` saved with on-demand OFF, may fail open.
+    func testASessionWhoseRuleIsAlreadyArmedNeverFailsOpen() {
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: true),
+                      "a reassert's end or the system's re-dial: the rule is armed")
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true, onDemandRuleArmed: false))
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true, onDemandRuleArmed: true))
+        XCTAssertFalse(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: false),
+                       "a fresh dial")
+
+        let window = Duration.milliseconds(HandshakeArm.windowMs)
+        let armed = HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: true)
+        for elapsed: Duration in [.zero, .milliseconds(14_999), window, .seconds(60), .seconds(3_600)] {
+            let outcome = HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: false,
+                                                          elapsed: elapsed, window: window)
+            XCTAssertNotEqual(outcome, .tearDownFailOpen, "an armed session failed open after \(elapsed)")
+        }
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: false,
+                                                       elapsed: window, window: window),
+                       .keepSessionFailClosed)
+        // The fresh dial keeps its deliberate fail-open.
+        let fresh = HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: false)
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: fresh, liveRebuildInFlight: false,
+                                                       elapsed: window, window: window),
+                       .tearDownFailOpen)
+    }
+
+    /// Review of #689, I6 (MR-2680): a FRESH dial's arm checked
+    /// `isRebuildingLive` only at its start. A live switch tapped inside its
+    /// 15 s window, onto a peer that stays silent, reached the fail-open:
+    /// `retryOnAnotherRelay()` (a disconnect-first dial) in the middle of the
+    /// rebuild, which since #689 could also spend the shared retry budget
+    /// first. A rebuild still running when the window ends owns the verdict:
+    /// for a fresh dial and an armed session alike, the arm decides nothing.
+    func testALiveRebuildInFlightWhenTheWindowEndsOwnsTheVerdict() {
+        let window = Duration.milliseconds(HandshakeArm.windowMs)
+        for armed in [false, true] {
+            for elapsed: Duration in [window, .seconds(60)] {
+                let outcome = HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: true,
+                                                              elapsed: elapsed, window: window)
+                XCTAssertEqual(outcome, .liveRebuildInFlight,
+                               "armed=\(armed): the arm acted on a session a live rebuild owns")
+                XCTAssertNotEqual(outcome, .tearDownFailOpen)
+            }
+            // A window that was not spent still proves nothing first.
+            XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: true,
+                                                           elapsed: .milliseconds(14_999), window: window),
+                           .inconclusive)
+        }
+        // No rebuild: the fresh dial keeps its deliberate fail-open.
+        XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: false, liveRebuildInFlight: false,
+                                                       elapsed: window, window: window),
+                       .tearDownFailOpen)
+    }
+
+    /// MR-2680: standing down is not enough. A live rebuild never arms the
+    /// on-demand rule itself (`mayArmRule`), so an arm that stopped at its
+    /// window while a rebuild ran would leave a fresh dial's rule unarmed if
+    /// that rebuild then committed. Past its window the arm keeps sampling
+    /// while a rebuild runs, at the same cadence, bounded, so the rebuild's
+    /// proof still arms the rule.
+    func testTheArmKeepsSamplingWhileALiveRebuildOutlastsItsWindow() {
+        let polls = HandshakeArm.polls
+        for pass in 0..<polls {
+            XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: false))
+            XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: true))
+        }
+        XCTAssertFalse(HandshakeArm.keepsSampling(afterPass: polls, liveRebuildInFlight: false),
+                       "with no rebuild the window is still 15 s")
+        XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: polls, liveRebuildInFlight: true),
+                      "the arm stopped watching while a rebuild ran: nothing would arm the rule on its proof")
+        XCTAssertTrue(HandshakeArm.keepsSampling(afterPass: polls + HandshakeArm.rebuildOverrunPolls - 1,
+                                                 liveRebuildInFlight: true))
+        XCTAssertFalse(HandshakeArm.keepsSampling(afterPass: polls + HandshakeArm.rebuildOverrunPolls,
+                                                  liveRebuildInFlight: true), "the overrun is bounded")
+        // The bound outlasts one rebuild: its /connect request (APIClient's
+        // 30 s request timeout) and its probe window.
+        XCTAssertGreaterThanOrEqual(HandshakeArm.rebuildOverrunPolls * HandshakeArm.pollMs,
+                                    30_000 + LiveRebuildProbe.windowMs)
+    }
+
+    /// #696 review F1: a rebuild still running when the window ended that
+    /// then ended with nothing swapped (its /connect failed or was refused, or
+    /// the route was not confirmed: `.nothing`, `.releaseNewKey`) leaves the
+    /// fresh dial's silent peer as the session, and no `.connected` starts
+    /// another arm. Standing down there left it with no fail-open, no retry on
+    /// another relay and no message, for about three minutes. Only a rebuild
+    /// that changed the peer (its swap and its revert both reset the handshake
+    /// latch) or one still running owns the verdict.
+    func testARebuildThatChangedNothingLeavesTheVerdictToTheArm() {
+        XCTAssertFalse(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 7),
+                       "a rebuild that swapped nothing orphaned the silent fresh dial")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 8),
+                      "a swap or a revert is the rebuild's to decide")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: true, peerWhenWindowEnded: 7, peerNow: 7),
+                      "a rebuild still running at the bound is never torn down under")
+        XCTAssertTrue(HandshakeArm.liveRebuildOwnsVerdict(runningNow: true, peerWhenWindowEnded: nil, peerNow: 3))
+        XCTAssertFalse(HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: nil, peerNow: 3),
+                       "no rebuild past the window: the arm decides, as before")
+
+        // Through the verdict: the fresh dial fails open (and gets its retry),
+        // an armed session stays fail-closed under its rule.
+        let window = Duration.milliseconds(HandshakeArm.windowMs)
+        let overran = Duration.milliseconds(HandshakeArm.windowMs + 40_000)
+        for (armed, expected) in [(false, HandshakeArmOutcome.tearDownFailOpen), (true, .keepSessionFailClosed)] {
+            let owned = HandshakeArm.liveRebuildOwnsVerdict(runningNow: false, peerWhenWindowEnded: 7, peerNow: 7)
+            XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: owned,
+                                                           elapsed: overran, window: window),
+                           expected, "armed=\(armed): a silent session nobody else decides was left alone")
+        }
+    }
+
+    /// #696 review F2: the rebuild never armed the rule, so a committed switch
+    /// on a fresh dial was armed only by an arm still sampling. A commit that
+    /// landed past the arm's bound (a revert, then the switch's one retry) or
+    /// inside the arm's own stats call left a proven session with no rule, and
+    /// a later drop was not dialled again. The commit arms a rule that is not
+    /// armed yet, under the arm's own guard; an armed rule is left alone.
+    func testACommittedSwitchArmsARuleThatIsNotArmedYet() {
+        XCTAssertTrue(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: true, tearingDownForRedial: false),
+                      "a proven switch on a fresh dial keeps no rule")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: true, sessionUp: true, tearingDownForRedial: false),
+                       "an armed rule is saved again for nothing")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: true, tearingDownForRedial: true),
+                       "armed over a teardown the app has started (review of #634)")
+        XCTAssertFalse(HandshakeArm.commitArmsRule(ruleArmed: false, sessionUp: false, tearingDownForRedial: false))
+    }
+
+    /// Review of #634: the arm's stats sample is an `await`, and the app can
+    /// start stopping the session inside it. `VPNManager.disconnect()` deletes
+    /// the keys and saves on-demand OFF, and the tunnel reads `.connected`
+    /// until that save lands, so an arm that went ahead saved on-demand ON
+    /// over a keyless profile. A live rebuild is NOT such a stop: it keeps the
+    /// session and never arms the rule itself, so the arm must still arm then.
+    func testTheArmNeverArmsTheRuleOverAStopTheAppHasStarted() {
+        XCTAssertTrue(HandshakeArm.mayArmRule(sessionUp: true, tearingDownForRedial: false),
+                      "a live session, a live rebuild included")
+        XCTAssertFalse(HandshakeArm.mayArmRule(sessionUp: true, tearingDownForRedial: true),
+                       "a disconnect-first rebuild, a Multi-Hop dial over the session, a sibling-relay retry")
+        XCTAssertFalse(HandshakeArm.mayArmRule(sessionUp: false, tearingDownForRedial: false),
+                       "a disconnect, sign-out or the breaker's fail-open (resetSessionState)")
+        XCTAssertFalse(HandshakeArm.mayArmRule(sessionUp: false, tearingDownForRedial: true))
     }
 
     func testNoEventBothStopsTheTunnelAndRestoresAPeerInPlace() {
@@ -466,11 +649,13 @@ final class LiveRebuildTests: XCTestCase {
             "selectServerLive",
             "autoConnectIfEnabled",
         ])
-        // The twin: the guard has to cover BOTH places that stop a live tunnel
-        // and then re-dial it. #350's review named only the multi-hop one.
+        // The guard has to cover EVERY place that stops a live tunnel and then
+        // re-dials it. #350's review named only the multi-hop one; the relay
+        // retry (#549, MR-2212) is the third.
         XCTAssertEqual(RedialTeardownSite.allCases.map(\.rawValue), [
             "connectMultiHopOverALiveSession",
             "legacyRebuild",
+            "relayRetry",
         ])
     }
 }
