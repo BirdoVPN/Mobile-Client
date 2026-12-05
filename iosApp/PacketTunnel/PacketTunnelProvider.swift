@@ -646,36 +646,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let tick = DeadTunnelDetector.checkInterval
         let beatEvery = max(1, Int((Self.heartbeatInterval / tick).rounded()))
         heartbeatTask = Task { [weak self] in
-            // Fresh per start: a swapped peer or a new session starts with no
-            // previous reading, so a stale rx/tx baseline can never misjudge it.
-            var liveness = DeadTunnelDetector.Liveness()
-            var ticks = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
-                if Task.isCancelled { return }
-                guard let self else { return }
-                ticks += 1
-                // Data-plane liveness FIRST, and independently of the network
-                // heartbeat below. The heartbeat cannot detect a dead tunnel: its
-                // request goes through the tunnel (MR-953 F1), so the one condition
-                // worth detecting is exactly the condition that disables the detector.
-                // Battery: while the tunnel is idle one read every third tick
-                // (30 s) is enough; traffic flowing keeps the 10 s cadence.
-                if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
-                    if ticks % beatEvery == 0 {
-                        await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+            // MR-2831 (vpn-88 LOW-3): the beat runs beside this loop, never
+            // awaited by it, one at a time (`HeartbeatSingleFlight`). Through
+            // the tunnel, a beat on a dead tunnel runs to its 20 s deadline,
+            // and awaiting it held the liveness sample below back by those
+            // 20 s. A beat still running when the next is due is skipped. The
+            // loop's cancellation cancels the beat in flight at once, so a
+            // reply that lands later is still dropped (review F5).
+            let beats = HeartbeatSingleFlight()
+            await withTaskCancellationHandler {
+                // Fresh per start: a swapped peer or a new session starts with no
+                // previous reading, so a stale rx/tx baseline can never misjudge it.
+                var liveness = DeadTunnelDetector.Liveness()
+                var ticks = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                    if Task.isCancelled { return }
+                    guard let self else { return }
+                    ticks += 1
+                    // Data-plane liveness FIRST, and independently of the network
+                    // heartbeat below. The heartbeat cannot detect a dead tunnel: its
+                    // request goes through the tunnel (MR-953 F1), so the one condition
+                    // worth detecting is exactly the condition that disables the detector.
+                    // Battery: while the tunnel is idle one read every third tick
+                    // (30 s) is enough; traffic flowing keeps the 10 s cadence.
+                    if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
+                        if ticks % beatEvery == 0 {
+                            self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                        }
+                        continue
                     }
-                    continue
+                    await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
+                                                      clientVersion: clientVersion)
+                    if Task.isCancelled { return }
+                    if ticks % beatEvery == 0 {
+                        self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                    }
                 }
-                await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
-                                                  clientVersion: clientVersion)
-                if Task.isCancelled { return }
-                if ticks % beatEvery == 0 {
-                    await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
-                }
+            } onCancel: {
+                beats.cancel()
             }
+            // The loop also ends when the provider is gone.
+            beats.cancel()
         }
         heartbeatLock.unlock()
+    }
+
+    /// MR-2831: one beat, started beside the liveness loop in `beats`, which
+    /// skips it while the previous one is still running.
+    private func launchHeartbeat(_ beats: HeartbeatSingleFlight, keyId: String, token: String,
+                                 clientVersion: String) {
+        beats.launch { [weak self] in
+            await self?.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+        }
     }
 
     private func stopHeartbeat() {
