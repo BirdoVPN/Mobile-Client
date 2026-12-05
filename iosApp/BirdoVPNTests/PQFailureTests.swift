@@ -254,6 +254,107 @@ final class PQFailureTests: XCTestCase {
         }
     }
 
+    // MARK: - MR-2682 (review of #686, I3): both defaults fail closed
+
+    private enum TagKey: String, CodingKey {
+        case pqKeyConfirmTag
+    }
+
+    /// A keyed container that holds the key (or not) and cannot read it:
+    /// every read throws, `decodeNil` included.
+    private struct UnreadableContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
+        struct Unreadable: Error {}
+        let present: Bool
+
+        var codingPath: [CodingKey] { [] }
+        var allKeys: [Key] { [] }
+        func contains(_ key: Key) -> Bool { present }
+        func decodeNil(forKey key: Key) throws -> Bool { throw Unreadable() }
+        func decode(_ type: Bool.Type, forKey key: Key) throws -> Bool { throw Unreadable() }
+        func decode(_ type: String.Type, forKey key: Key) throws -> String { throw Unreadable() }
+        func decode(_ type: Double.Type, forKey key: Key) throws -> Double { throw Unreadable() }
+        func decode(_ type: Float.Type, forKey key: Key) throws -> Float { throw Unreadable() }
+        func decode(_ type: Int.Type, forKey key: Key) throws -> Int { throw Unreadable() }
+        func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { throw Unreadable() }
+        func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { throw Unreadable() }
+        func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { throw Unreadable() }
+        func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 { throw Unreadable() }
+        func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { throw Unreadable() }
+        func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { throw Unreadable() }
+        func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { throw Unreadable() }
+        func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { throw Unreadable() }
+        func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { throw Unreadable() }
+        func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T { throw Unreadable() }
+        func nestedContainer<NestedKey: CodingKey>(keyedBy type: NestedKey.Type,
+                                                   forKey key: Key) throws -> KeyedDecodingContainer<NestedKey> {
+            throw Unreadable()
+        }
+        func nestedUnkeyedContainer(forKey key: Key) throws -> UnkeyedDecodingContainer { throw Unreadable() }
+        func superDecoder() throws -> Decoder { throw Unreadable() }
+        func superDecoder(forKey key: Key) throws -> Decoder { throw Unreadable() }
+    }
+
+    /// A tag the decoder holds but cannot even null-check (`decodeNil`
+    /// throws) took the no-tag path (`.absent`), which derives without the
+    /// check. JSONDecoder does not throw there, but the field's own rule is
+    /// "never fails", and it failed toward no tag. Now it is `.notAString`: a
+    /// mismatch, the hard refusal. A key that is not there is still no tag.
+    func testATagTheDecoderCannotReadIsAMismatchNotNoTag() {
+        let unreadable = PQKeyConfirmTagField(in: KeyedDecodingContainer(UnreadableContainer<TagKey>(present: true)),
+                                              forKey: .pqKeyConfirmTag)
+        XCTAssertEqual(unreadable, .notAString, "a tag that could not be read took the no-tag path")
+        XCTAssertEqual(BirdoPQKeyConfirmTag.decode(unreadable), .notATag)
+        assertFails(.keyMismatch) {
+            try plan(ciphertext: bytes(ctLen).base64EncodedString(), nonce: bytes(32), confirmTag: unreadable)
+        }
+        let missing = PQKeyConfirmTagField(in: KeyedDecodingContainer(UnreadableContainer<TagKey>(present: false)),
+                                           forKey: .pqKeyConfirmTag)
+        XCTAssertEqual(missing, .absent)
+    }
+
+    /// Only nil (no tag: an older server) reaches `birdo_pq_derive_psk` as
+    /// (NULL, 0), the unchecked derivation. A tag of any other length than
+    /// `BIRDO_PQ_CONFIRM_TAG_LEN`, an empty one included (its bytes can have
+    /// no address, which reads as NULL), is a mismatch before the native call.
+    func testOnlyNoTagReachesTheNativeDerivationAsNoTag() throws {
+        XCTAssertNil(try BirdoPQKeyConfirmTag.forDerivation(nil))
+        XCTAssertEqual(try BirdoPQKeyConfirmTag.forDerivation(tagBytes), tagBytes)
+        let wrong: [(String, Data)] = [("empty", Data()), ("1 byte", bytes(1)), ("31 bytes", bytes(31)),
+                                       ("33 bytes", bytes(33)), ("64 bytes", bytes(64))]
+        for (what, tag) in wrong {
+            XCTAssertThrowsError(try BirdoPQKeyConfirmTag.forDerivation(tag), what) { error in
+                XCTAssertEqual(error as? PQFailure, .keyMismatch, what)
+            }
+        }
+        XCTAssertEqual(BirdoPQKeyConfirmTag.bytes, 32, "BIRDO_PQ_CONFIRM_TAG_LEN (birdo_pq_ios.h)")
+    }
+
+    /// Where it is wired (BirdoPQManager imports BirdoPQNative and cannot be
+    /// compiled into this bundle): the manager hands the native call only a
+    /// checked tag, and `withTagBytes` never turns a tag into (NULL, count).
+    func testTheManagerHandsTheNativeCallOnlyACheckedTag() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let url = root.appendingPathComponent("iosApp/Services/BirdoPQManager.swift")
+        let manager = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "\r\n", with: "\n")
+        guard let checked = manager.range(of: "checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)"),
+              let handed = manager.range(of: "Self.withTagBytes(checkedTag)") else {
+            return XCTFail("the native derivation is handed a tag that was not checked")
+        }
+        XCTAssertLessThan(checked.lowerBound, handed.lowerBound)
+        // #697 review N2: its refusal is logged as the plan's are.
+        XCTAssertTrue(manager[checked.upperBound..<handed.lowerBound].prefix(260)
+                        .contains("debugLog(\"BirdoPQ: bilateral PQ aborted (%@)\""),
+                      "a tag refused before the native call leaves no trace in DEBUG builds")
+        XCTAssertFalse(manager.contains("Self.withTagBytes(confirmTag)"))
+        guard let start = manager.range(of: "private static func withTagBytes<R>("),
+              let end = manager.range(of: "\n    }\n", range: start.upperBound..<manager.endIndex) else {
+            return XCTFail("withTagBytes not found")
+        }
+        let helper = manager[start.lowerBound..<end.upperBound]
+        XCTAssertTrue(helper.contains("precondition(tag.count == Int(BIRDO_PQ_CONFIRM_TAG_LEN)"))
+        XCTAssertFalse(helper.contains("$0.baseAddress?"), "a tag whose bytes have no address is passed as NULL again")
+    }
+
     // MARK: - MR-2674 (prep): the no-tag count
 
     /// The floor (refuse a post-quantum answer with no key-confirmation tag)

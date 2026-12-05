@@ -520,6 +520,9 @@ final class APIClient: @unchecked Sendable {
             over: self,
             otherError: { failed, afterRenewal -> Error in
                 // As every other call: a 401 after the renewal is `.unauthorized`.
+                // DeletionSend has already named the guard's 401 there
+                // (`.sessionEnded`, review of #695 L1) and the handler's other
+                // 401s, so this one is the password check: "Incorrect password".
                 if afterRenewal && failed.status == 401 { return APIError.unauthorized }
                 return APIClient.error(status: failed.status, body: failed.body)
             }
@@ -1725,9 +1728,19 @@ extension APIClient: DeletionTransport {
     }
 
     /// The refresh every other call runs on a 401, coalesced the same way.
+    ///
+    /// Review of #688, D4 (MR-2679): a renewal the server refused (a dead
+    /// refresh token, or none stored: `refreshTokens()`' `.unauthorized`) is
+    /// `DeletionStepUpFailure.sessionEnded`, so the dialog says to sign in
+    /// again. As `.unauthorized` it read "Incorrect password", also to an
+    /// account with no password, and no password was checked.
     func renewSessionForDeletion() async throws {
-        try await refreshActor.refresh { [weak self] in
-            try await self?.refreshTokens()
+        do {
+            try await refreshActor.refresh { [weak self] in
+                try await self?.refreshTokens()
+            }
+        } catch APIError.unauthorized {
+            throw DeletionStepUpFailure.sessionEnded
         }
     }
 }

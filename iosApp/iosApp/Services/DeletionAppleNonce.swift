@@ -400,6 +400,12 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     /// for a tap that would get the same answer, each one charged, until the
     /// 429. `byApple`: the request carried Apple's code or identity token.
     case notConfirmed(byApple: Bool)
+    /// Review of #688, D4 (MR-2679): the JWT guard's 401 on a deletion
+    /// without the nonce renews the session (finding #217), and the server
+    /// refused that renewal: the refresh token is dead, or none is stored.
+    /// Or (review of #695, L1) the renewal returned and the guard refused the
+    /// resend again. The session has ended; no password was checked.
+    case sessionEnded
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
         switch answer.status {
@@ -424,6 +430,8 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
             return byApple
                 ? "Apple could not confirm this Apple ID for this account. Nothing was deleted."
                 : "We could not confirm that it is you. Nothing was deleted."
+        case .sessionEnded:
+            return "Nothing was deleted: your session has ended. Sign out, sign in again, then delete your account."
         }
     }
 }
@@ -492,6 +500,8 @@ protocol DeletionTransport: Sendable {
     func accessTokenStoredNow() -> String?
     func sendDeletionRequest(_ request: URLRequest) async throws -> DeletionHTTPAnswer
     /// Renew the session's access token, as every other call does on a 401.
+    /// Throws `DeletionStepUpFailure.sessionEnded` when the server refused
+    /// the renewal (review of #688, D4).
     func renewSessionForDeletion() async throws
 }
 
@@ -558,6 +568,11 @@ enum DeletionSend {
         try await transport.renewSessionForDeletion()
         let second = try await transport.sendDeletionRequest(
             request(url: url, body: encoded, accessToken: transport.accessTokenStoredNow()))
+        // Review of #695, L1: the guard again after a renewal that returned
+        // normally (a sign-out landed meanwhile, or the renewed session was
+        // ended on the server). No password was checked: the session has
+        // ended, never the generic 401 ("Incorrect password").
+        if DeletionWire.isGuardRefusal(second) { throw DeletionStepUpFailure.sessionEnded }
         return try settle(second, sent: body, afterRenewal: true, otherError: otherError)
     }
 

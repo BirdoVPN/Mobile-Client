@@ -372,6 +372,19 @@ final class AuthViewModel: ObservableObject {
                 deleteHoldError = message ?? "Too many attempts. Please try again later."
             } catch DeletionHoldRefusal.notFiled {
                 deleteHoldError = Self.holdFailedMessage
+            } catch is DeletionHoldPasswordRefusal {
+                // The handler's own 401: the password check answered (as for
+                // `deleteAccount`). Nothing was filed.
+                deleteError = "Incorrect password"
+            } catch APIError.unauthorized {
+                // Review of #695, L2 (MR-2679): only a refused renewal, or the
+                // guard again after one, is left as `.unauthorized` here (the
+                // hook names the password check). The session has ended, and
+                // no password was checked: sign in again, as on the deletion
+                // path. Not `logoutIfUnauthorized`: signing out from inside
+                // this dialog would wipe an anonymous account's number without
+                // the sign-out confirmation's "save your number" warning.
+                deleteHoldError = DeletionStepUpFailure.sessionEnded.userMessage
             } catch {
                 // Not `logoutIfUnauthorized`: a 401 here is the password check
                 // answering (as for `deleteAccount`), not the session dying.

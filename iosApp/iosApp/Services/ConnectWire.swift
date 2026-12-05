@@ -122,8 +122,24 @@ enum PQKeyConfirmTagField: Equatable, Sendable, CustomStringConvertible, CustomD
     case notAString
 
     /// Never fails: a value that is not a string is `.notAString`.
+    ///
+    /// MR-2682 (review of #686, I3): only a missing key or JSON `null` is
+    /// `.absent`, the no-tag path. A present value the decoder cannot even
+    /// null-check (`decodeNil` throws) is `.notAString`, a mismatch: it
+    /// fails closed, never toward the unchecked derivation.
     init<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) {
-        guard container.contains(key), (try? container.decodeNil(forKey: key)) == false else {
+        guard container.contains(key) else {
+            self = .absent
+            return
+        }
+        let isNull: Bool
+        do {
+            isNull = try container.decodeNil(forKey: key)
+        } catch {
+            self = .notAString
+            return
+        }
+        if isNull {
             self = .absent
             return
         }
