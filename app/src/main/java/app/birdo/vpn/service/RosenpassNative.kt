@@ -51,6 +51,22 @@ object RosenpassNative {
     /** WireGuard PresharedKey length. */
     const val PSK_BYTES = 32
 
+    /**
+     * What [nativeDeriveSharedPsk] returns (MR-2597): the numbers
+     * `native/rosenpass-jni/src/lib.rs` defines as `DERIVE_*`, and the iOS
+     * crate's `BirdoPqStatus` uses for the same outcomes.
+     */
+    const val DERIVE_OK = 0
+
+    /** Any other refusal: an unreadable input, a key or ciphertext the KEM refused. */
+    const val DERIVE_FAILED = -1
+
+    /** The nonce is not the 32 bytes the server mints. */
+    const val DERIVE_BAD_NONCE = -5
+
+    /** The server's key-confirmation tag does not match: no PSK was derived. */
+    const val DERIVE_KEY_MISMATCH = -6
+
     @Volatile
     var isLoaded: Boolean = false
         private set
@@ -161,7 +177,7 @@ object RosenpassNative {
         return true
     }
 
-    /** Returns the native lib version string, e.g. `"rosenpass-jni 0.2.1 (BirdoPQ v1, ML-KEM-1024, aarch64, release)"`. */
+    /** Returns the native lib version string, e.g. `"rosenpass-jni 0.3.0 (BirdoPQ v1, ML-KEM-1024, aarch64, release)"`. */
     @JvmStatic
     external fun nativeVersion(): String
 
@@ -188,19 +204,20 @@ object RosenpassNative {
     external fun nativeCpuFeatures(): LongArray?
 
     /**
-     * Generates a long-lived ML-KEM-1024 keypair.
+     * Generates an ML-KEM-1024 keypair (one per connect).
      *
      * @return 2-element array `[publicKey (~1568 B), secretKey (~3168 B)]`.
-     *         Caller MUST persist via [BirdoPqKeyStore] (sealed under an
-     *         Android Keystore key) and zeroize the in-memory secret key copy after
-     *         writing it to encrypted storage.
+     *         The caller keeps the secret key in memory only, for one connect
+     *         (MR-703), and zeroizes it after the decapsulation.
      * @throws RuntimeException if the underlying KEM call fails.
      */
     @JvmStatic
     external fun nativeGenerateKeypair(): Array<ByteArray>
 
     /**
-     * Is a persisted ML-KEM secret key still loadable by the native KEM?
+     * UNUSED by the app since MR-703 (no key is persisted); the export stays
+     * until the native crate cleanup. Is a persisted ML-KEM secret key still
+     * loadable by the native KEM?
      *
      * `ml-kem` enforces FIPS 203 §7.3 (the 3168-byte expanded decapsulation
      * key embeds `H(ek)`, which is recomputed on load and compared) where the
@@ -215,22 +232,30 @@ object RosenpassNative {
 
     /**
      * Decapsulates the server-supplied ML-KEM ciphertext and derives the
-     * 32-byte WireGuard PSK via HKDF-SHA-256 mixed with the per-connect nonce.
+     * 32-byte WireGuard PSK via HKDF-SHA-256 mixed with the per-connect nonce,
+     * after checking the server's key-confirmation tag (MR-2597).
      *
-     * @param clientSecretKey the long-lived ML-KEM-1024 sk (3168 B).
+     * @param clientSecretKey this connect's ML-KEM-1024 sk (3168 B).
      * @param serverCiphertext the bytes from `ConnectResponse.rosenpassPublicKey`
      *                         (semantically repurposed — see Rust module doc).
      * @param serverNonce      the bytes from `ConnectResponse.rosenpassEndpoint`
-     *                         (also repurposed). Mixed into HKDF so each
-     *                         connect derives a fresh PSK.
-     * @return 32-byte PSK on success, `null` on any malformed input.
+     *                         (also repurposed): exactly 32 bytes.
+     * @param serverConfirmTag the bytes of `ConnectResponse.pqKeyConfirmTag`, or
+     *                         null when the server sent none (an older server:
+     *                         derived unchecked, as before). Compared in
+     *                         constant time before the PSK exists.
+     * @param outPsk           a 32-byte array, written only on [DERIVE_OK].
+     * @return [DERIVE_OK], [DERIVE_KEY_MISMATCH], [DERIVE_BAD_NONCE] or
+     *         [DERIVE_FAILED].
      */
     @JvmStatic
     external fun nativeDeriveSharedPsk(
         clientSecretKey: ByteArray,
         serverCiphertext: ByteArray,
         serverNonce: ByteArray,
-    ): ByteArray?
+        serverConfirmTag: ByteArray?,
+        outPsk: ByteArray,
+    ): Int
 
     /**
      * Server-side encapsulation, exposed via JNI ONLY for unit-test use that
@@ -259,10 +284,9 @@ object RosenpassNative {
     // ── Idiomatic Kotlin wrappers ──────────────────────────────────────────
 
     /**
-     * Long-lived ML-KEM-1024 keypair. The secret key half is sensitive
-     * material — callers MUST persist via [BirdoPqKeyStore] (sealed under
-     * an Android Keystore key) and zeroize the in-memory copy as soon as it's
-     * been handed to the native derive call.
+     * ML-KEM-1024 keypair for ONE connect. The secret key half is sensitive
+     * material: it is never persisted (MR-703), and callers zeroize it as soon
+     * as it has been handed to the native derive call.
      */
     data class StaticKeypair(val publicKey: ByteArray, val secretKey: ByteArray) {
         override fun equals(other: Any?): Boolean {
@@ -295,7 +319,7 @@ object RosenpassNative {
     }
 
     /**
-     * Safe wrapper around [nativeStoredKeyUsable]. Returns false when the
+     * UNUSED since MR-703 (nothing is persisted). Safe wrapper around [nativeStoredKeyUsable]. Returns false when the
      * native library is not loaded or the call throws, because the caller's
      * reaction either way is to discard the stored key and re-key — which is
      * always safe, just occasionally wasteful.
@@ -305,18 +329,51 @@ object RosenpassNative {
         return runCatching { nativeStoredKeyUsable(clientSecretKey) }.getOrDefault(false)
     }
 
+    /** What one [deriveSharedPsk] came to. */
+    sealed class Derivation {
+        /** The 32-byte PSK. Never printed. */
+        class Derived(val psk: ByteArray) : Derivation() {
+            override fun toString(): String = "Derived([REDACTED])"
+        }
+
+        /**
+         * MR-2597: the server's key-confirmation tag is not the one this
+         * client derives, so the two sides disagree on the key. No PSK was
+         * derived. A hard refusal: never a reason to take a classical PSK.
+         */
+        data object KeyMismatch : Derivation()
+
+        /** Refused for any other reason; [status] is the native code. */
+        data class Failed(val status: Int) : Derivation()
+    }
+
     /**
-     * Decapsulate + derive PSK. Returns null if the lib isn't loaded or the
-     * underlying call rejected the input.
+     * Decapsulate, check the key-confirmation tag when there is one
+     * ([serverConfirmTag] null: an older server), derive the PSK. [Derivation.Failed]
+     * when the lib isn't loaded or the call threw; the output buffer is wiped
+     * on every outcome but [Derivation.Derived].
      */
     fun deriveSharedPsk(
         clientSecretKey: ByteArray,
         serverCiphertext: ByteArray,
         serverNonce: ByteArray,
-    ): ByteArray? {
-        if (!isLoaded) return null
-        return runCatching {
-            nativeDeriveSharedPsk(clientSecretKey, serverCiphertext, serverNonce)
-        }.getOrNull()
+        serverConfirmTag: ByteArray?,
+    ): Derivation {
+        if (!isLoaded) return Derivation.Failed(DERIVE_FAILED)
+        val out = ByteArray(PSK_BYTES)
+        val status = runCatching {
+            nativeDeriveSharedPsk(clientSecretKey, serverCiphertext, serverNonce, serverConfirmTag, out)
+        }.getOrDefault(DERIVE_FAILED)
+        return when (status) {
+            DERIVE_OK -> Derivation.Derived(out)
+            DERIVE_KEY_MISMATCH -> {
+                out.fill(0)
+                Derivation.KeyMismatch
+            }
+            else -> {
+                out.fill(0)
+                Derivation.Failed(status)
+            }
+        }
     }
 }

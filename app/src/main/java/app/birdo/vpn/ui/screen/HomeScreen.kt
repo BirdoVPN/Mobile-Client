@@ -103,6 +103,8 @@ fun HomeScreen(
     onDismissDeviceNotice: () -> Unit = {},
     /** Anonymous accounts are reminded, before signing out, that the account number is the only way back in. */
     isAnonymousAccount: Boolean = false,
+    /** MR-179: the deletion on hold, if any; signing out cancels it, so the confirmation says so. */
+    pendingDeletion: app.birdo.vpn.data.repository.PendingDeletion? = null,
 ) {
     val palette = BirdoColors.current
     // What the screen says and offers is decided by the pure functions in
@@ -435,6 +437,19 @@ fun HomeScreen(
                         )
                     }
 
+                    // MR-2595: the server did not answer, and the app is trying
+                    // another one, once: in the same country for a location the
+                    // user picked. Information, never the red error style; the
+                    // card follows where the tunnel lands.
+                    val relayRetry = relayRetryBanner(state)
+                    AnimatedVisibility(visible = relayRetry != null) {
+                        HomeBanner(
+                            icon = Icons.Default.Sync,
+                            message = relayRetry.orEmpty(),
+                            tone = BannerTone.Info,
+                        )
+                    }
+
                     // MR-2220: the server says other devices kept taking this free
                     // connection. The tunnel is already up; this only tells.
                     val deviceNotice = state.deviceNotice
@@ -587,6 +602,7 @@ fun HomeScreen(
             isAnonymousAccount = isAnonymousAccount,
             onConfirm = onLogout,
             onDismiss = { showSignOutConfirm = false },
+            pendingDeletionAt = pendingDeletion?.let { pendingDeletionWhen(it.applyAfter) },
         )
     }
 

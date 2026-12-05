@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import androidx.glance.appwidget.updateAll
 import java.net.InetAddress
 import java.net.Socket
@@ -240,6 +241,14 @@ class BirdoVpnService : VpnService() {
          * asked — rather than re-reading the setting during the setup.
          */
         const val EXTRA_STEALTH_REQUESTED = "stealth_requested"
+
+        /**
+         * The Base64 ML-KEM public key THIS dial uploaded (MR-703 / MR-1742;
+         * public, so safe in an intent). The service decapsulates and wipes only
+         * the pair with this key ([BirdoPqManager]), so an older generation's
+         * teardown can never consume or wipe a newer dial's pair.
+         */
+        const val EXTRA_PQ_UPLOADED_KEY = "pq_uploaded_key"
         const val EXTRA_SPLIT_TUNNEL_ENABLED = "split_tunnel_enabled"
         const val EXTRA_SPLIT_TUNNEL_APPS = "split_tunnel_apps"
         /** STOP only: the user asked for this teardown (no "Not connected" notice follows it). */
@@ -379,6 +388,17 @@ class BirdoVpnService : VpnService() {
         // VpnManager collects this flow to receive state changes immediately.
         private val _stateFlow = MutableStateFlow<VpnState>(VpnState.Disconnected)
         val stateFlow: StateFlow<VpnState> = _stateFlow.asStateFlow()
+
+        /**
+         * How many stops [stopTunnel] has finished, bumped after its final
+         * state. [stateFlow] alone cannot tell VpnManager that a stop is done:
+         * a stop of a service with nothing up publishes Disconnected →
+         * Disconnecting → Disconnected on the tunnel executor, and a collector
+         * that resumes after that round trip finds the value unchanged and
+         * sees nothing at all. A count never repeats, so no stop is missed.
+         */
+        private val _stopsCompleted = MutableStateFlow(0L)
+        val stopsCompleted: StateFlow<Long> = _stopsCompleted.asStateFlow()
 
         /**
          * Application context, captured in [onCreate], so [updateState] can ask
@@ -541,6 +561,16 @@ class BirdoVpnService : VpnService() {
     private val transportProbe = AtomicReference<Thread?>(null)
 
     /**
+     * MR-2595: the setup (its transition generation) whose direct handshake
+     * the transport probe found unanswered. When VpnManager makes no Stealth
+     * fallback for it, [connectTimeoutRunnable] ends that setup, and its Error
+     * then says the server never answered, which is what may spend the retry
+     * on another relay. Any newer transition has its own generation, so an
+     * old verdict never marks a later setup. Tunnel executor only.
+     */
+    @Volatile private var unansweredGen = -1L
+
+    /**
      * Watches the PHYSICAL networks under the tunnel (NOT_VPN + INTERNET; see
      * [NetworkMonitor.underlyingNetworkRequest]). Not the default-network
      * callback any more: since D-6 the app rides its own tunnel, so its
@@ -582,6 +612,15 @@ class BirdoVpnService : VpnService() {
 
     /** Whether the dial being set up asked for Stealth ([EXTRA_STEALTH_REQUESTED]). */
     @Volatile private var stealthRequested = false
+
+    /**
+     * The uploaded ML-KEM public key of the session this service is setting up
+     * or running ([EXTRA_PQ_UPLOADED_KEY]); what [cleanupStealthAndQuantum]
+     * names when it ends that session. Set when its START (or live rebuild)
+     * arrives, so a teardown that runs for the PREVIOUS session still names the
+     * previous key.
+     */
+    @Volatile private var sessionPqKey: String? = null
 
     /** Single-thread executor for tunnel operations — avoids ANR on main thread. */
     private val tunnelExecutor = Executors.newSingleThreadExecutor { r ->
@@ -770,7 +809,17 @@ class BirdoVpnService : VpnService() {
             //
             // BLOCK FIRST, THEN PUBLISH Error — see the ordering contract on
             // [activateKillSwitch].
-            blockThenPublish(gen, VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED)) {
+            //
+            // MR-2595: when the probe already found this setup's server silent
+            // and no fallback replaced it, that is what ended it, and the Error
+            // says so. Any other timeout (a wedged setup, a PQ exchange in a
+            // dead zone) says nothing about the server.
+            val error = VpnState.Error(
+                SessionCopy.NO_TUNNEL,
+                FailureKind.NEVER_ESTABLISHED,
+                unanswered = unansweredGen == gen,
+            )
+            blockThenPublish(gen, error) {
                 cleanupStealthAndQuantum()
             }
         }
@@ -1193,6 +1242,7 @@ class BirdoVpnService : VpnService() {
         // A START without the extra (none is sent today) falls back to the
         // stored setting: the old, fail-closed reading.
         stealthRequested = intent.getBooleanExtra(EXTRA_STEALTH_REQUESTED, appPrefs.stealthModeEnabled)
+        sessionPqKey = intent.getStringExtra(EXTRA_PQ_UPLOADED_KEY)
         isSplitTunnelingEnabled = intent.getBooleanExtra(EXTRA_SPLIT_TUNNEL_ENABLED, false)
         splitTunnelAppList = intent.getStringArrayExtra(EXTRA_SPLIT_TUNNEL_APPS)
             ?.toSet() ?: emptySet()
@@ -1811,14 +1861,17 @@ class BirdoVpnService : VpnService() {
      * superseded publishes nothing at all — the newer one owns the tunnel and
      * the state (A1-012).
      */
-    private fun failSetup(gen: Long, message: String, kind: FailureKind) {
+    private fun failSetup(gen: Long, message: String, kind: FailureKind) = failSetup(gen, VpnState.Error(message, kind))
+
+    /** [failSetup] with the Error built by the caller: a live switch's no-answer carries its mark (MR-2595 L2). */
+    private fun failSetup(gen: Long, error: VpnState.Error) {
         mainHandler.removeCallbacks(connectTimeoutRunnable)
         cleanupStealthAndQuantum()
         if (!isCurrent(gen)) {
             Log.i(TAG, "Failed setup was already superseded — no block, no Error")
             return
         }
-        blockThenPublish(gen, VpnState.Error(message, kind))
+        blockThenPublish(gen, error)
     }
 
     /** A checkpoint in [startTunnel]: true (and the setup abandoned) when a newer transition owns the tunnel. */
@@ -2023,11 +2076,12 @@ class BirdoVpnService : VpnService() {
                 Log.i(TAG, "Quantum protection enabled — deriving the BirdoPQ PSK")
                 mainHandler.post { updateNotification("Quantum key exchange…") }
 
-                quantumPsk = runBlocking(Dispatchers.IO) {
-                    BirdoPqManager.performKeyExchange(applicationContext, config)
+                val exchange = runBlocking(Dispatchers.IO) {
+                    BirdoPqManager.performKeyExchange(applicationContext, config, sessionPqKey)
                 }
                 if (supersededAt(gen, "quantum key exchange")) return
 
+                quantumPsk = exchange.pskB64
                 if (quantumPsk != null) {
                     _quantumActiveFlow.value = true
                     Log.i(TAG, "PQ-PSK derived — quantum protection active")
@@ -2035,6 +2089,21 @@ class BirdoVpnService : VpnService() {
                     _quantumActiveFlow.value = false
                     // BirdoPqManager reports the specific cause; this is the
                     // refusal count.
+                    if (exchange == PqExchange.KeyMismatch) {
+                        // MR-2597: the server's key-confirmation tag does not
+                        // match this client's key. A HARD refusal: the PSK was
+                        // never derived, and the server's classical
+                        // presharedKey is never read in its place.
+                        // PQ_KEY_MISMATCH is terminal, so nothing re-dials it,
+                        // and its way out is an update, not Settings (L1).
+                        FaultReporter.report(
+                            FaultReporter.PATH_QUANTUM,
+                            "connect_refused_pq_key_mismatch",
+                            "Refused to connect: the server's post-quantum key-confirmation tag does not match this client's key",
+                        )
+                        failSetup(gen, SessionCopy.PQ_KEY_MISMATCH, FailureKind.PQ_KEY_MISMATCH)
+                        return
+                    }
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
                         "connect_refused_pq_exchange_failed",
@@ -2770,11 +2839,15 @@ class BirdoVpnService : VpnService() {
 
             TransportProbe.Result.BLOCKED -> if (!onStealthTransport) {
                 Log.w(TAG, "Transport probe: no handshake — requesting stealth fallback")
+                // MR-2595: the server did not answer this setup. If no
+                // fallback replaces it, the watchdog below ends it saying so.
+                unansweredGen = gen
                 // tryEmit, not emit: this is a non-suspending context and the
                 // buffer is sized for it. A dropped emission would only mean a
                 // missed fallback, never a blocked tunnel thread. If VpnManager
-                // declines the fallback (cooldown, multi-hop, no server) the
-                // connect watchdog re-armed by startTunnel resolves the state.
+                // declines the fallback (cooldown, multi-hop, no server, the
+                // relay retry's own dial) the connect watchdog re-armed by
+                // startTunnel resolves the state.
                 _transportBlockedFlow.tryEmit(Unit)
             } else {
                 Log.w(TAG, "Transport probe: no handshake over stealth — failing the connect")
@@ -2784,7 +2857,12 @@ class BirdoVpnService : VpnService() {
                 // tun fd, so activateKillSwitch() must do its own ordered
                 // establish-then-teardown — a teardown here first would
                 // revert routing to the physical network before the block.
-                blockThenPublish(gen, VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED)) {
+                // MR-2595: no transport is left, so the server never answered:
+                // VpnManager may spend its one retry on another relay. A block
+                // that cannot be armed publishes its own Error instead, which
+                // spends nothing (blockThenPublish).
+                val noAnswer = VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED, unanswered = true)
+                blockThenPublish(gen, noAnswer) {
                     cleanupStealthAndQuantum()
                     mainHandler.removeCallbacks(connectTimeoutRunnable)
                 }
@@ -2809,9 +2887,17 @@ class BirdoVpnService : VpnService() {
         val id = intent.getLongExtra(EXTRA_REBUILD_ID, -1L)
         val config = rebuildConfig
         rebuildConfig = null
-        fun keepOld() = completeLiveRebuild(id, LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP)
+        // The pair this rebuild's /connect uploaded. A rebuild that ends before
+        // the decapsulation drops it, and only it: the live session's own key
+        // ([sessionPqKey]) is untouched.
+        val rebuildPqKey = intent.getStringExtra(EXTRA_PQ_UPLOADED_KEY)
+        fun keepOld() {
+            BirdoPqManager.discardPending(rebuildPqKey)
+            completeLiveRebuild(id, LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP)
+        }
         // A transition that arrived after this rebuild owns the tunnel.
         if (!isCurrent(seen)) {
+            BirdoPqManager.discardPending(rebuildPqKey)
             completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
             return
         }
@@ -2822,6 +2908,7 @@ class BirdoVpnService : VpnService() {
         // today's path instead (the fail-closed teardown, then a fresh dial)
         // and gives both keys back.
         if (config == null || currentState !is VpnState.Connected || tunnelHandle < 0 || stealthActive) {
+            BirdoPqManager.discardPending(rebuildPqKey)
             completeLiveRebuild(id, LiveRebuildPolicy.Event.NO_LIVE_SESSION)
             return
         }
@@ -2831,6 +2918,7 @@ class BirdoVpnService : VpnService() {
         // thread at any moment, and one that landed after the check above must
         // still win (a check, then a separate incrementAndGet, let it lose).
         if (destroyed || !transitionGen.compareAndSet(seen, seen + 1)) {
+            BirdoPqManager.discardPending(rebuildPqKey)
             completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
             return
         }
@@ -2840,7 +2928,7 @@ class BirdoVpnService : VpnService() {
         intent.getStringArrayExtra(EXTRA_SPLIT_TUNNEL_APPS)?.let { splitTunnelAppList = it.toSet() }
         val rebuildAskedForStealth = intent.getBooleanExtra(EXTRA_STEALTH_REQUESTED, appPrefs.stealthModeEnabled)
 
-        val prepared = prepareLiveRebuild(config, rebuildAskedForStealth) ?: run { keepOld(); return }
+        val prepared = prepareLiveRebuild(config, rebuildAskedForStealth, rebuildPqKey) ?: run { keepOld(); return }
         if (!isCurrent(gen)) {
             completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
             return
@@ -2883,6 +2971,8 @@ class BirdoVpnService : VpnService() {
         startTunnelMonitor(handle, WireGuardConfigBuilder.effectiveKeepaliveSec(prepared.first))
         registerUnderlyingNetworkCallback(handle)
         activeConfig = prepared.first.copy(privateKey = "", presharedKey = null)
+        // The swapped-in session is the rebuild's: its end names this key.
+        sessionPqKey = rebuildPqKey
         _connectedServerFlow.value = config.serverNode?.name ?: "Unknown"
         _rxBytesFlow.value = 0L; _txBytesFlow.value = 0L; _publicIpFlow.value = null
         extractServerIp()
@@ -2896,7 +2986,11 @@ class BirdoVpnService : VpnService() {
      * the requested-vs-granted guards, the PQ derivation, the engine and the
      * config. Null keeps the live session.
      */
-    private fun prepareLiveRebuild(config: ConnectResponse, askedForStealth: Boolean): Pair<ConnectResponse, Config>? {
+    private fun prepareLiveRebuild(
+        config: ConnectResponse,
+        askedForStealth: Boolean,
+        uploadedPk: String?,
+    ): Pair<ConnectResponse, Config>? {
         if (appPrefs.quantumProtectionEnabled && !config.quantumEnabled) {
             FaultReporter.report(
                 FaultReporter.PATH_QUANTUM,
@@ -2910,9 +3004,10 @@ class BirdoVpnService : VpnService() {
         var psk: String? = null
         if (config.quantumEnabled) {
             if (config.rosenpassPublicKey == null || config.rosenpassEndpoint == null) return null
-            // BirdoPqManager reports the specific cause.
-            psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config) }
-                ?: return null
+            // BirdoPqManager reports the specific cause. A key mismatch
+            // (MR-2597) keeps the live session like any other refusal here.
+            psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk) }
+                .pskB64 ?: return null
         }
         if (!app.birdo.vpn.utils.NativeLibraryVerifier.verifyLibrary(this, "wg-go") || !WgNative.init()) return null
         val effective = if (psk != null) config.copy(presharedKey = psk) else config
@@ -2935,7 +3030,20 @@ class BirdoVpnService : VpnService() {
                 publishConnected(handle)
                 completeLiveRebuild(id, LiveRebuildPolicy.Event.NEW_PEER_HANDSHAKED)
             }
-            TransportProbe.Result.BLOCKED -> failLiveRebuildClosed(gen, id)
+            TransportProbe.Result.BLOCKED -> {
+                // MR-2595 L2 (owner 2026-12-02, "Retry once, same country"):
+                // the switch's NEW server never answered its first handshake.
+                // That is what failed the switch, and the Error says so:
+                // VpnManager may spend its one retry, inside that server's
+                // country. The swap's own failures (handleLiveRebuild) are
+                // this device's, and never carry the mark.
+                val noAnswer = VpnState.Error(
+                    SessionCopy.switchFailedClosed(isKillSwitchEnabled),
+                    FailureKind.NEVER_ESTABLISHED,
+                    unanswered = true,
+                )
+                failLiveRebuildClosed(gen, id, noAnswer)
+            }
             TransportProbe.Result.ABORTED -> completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
         }
     }
@@ -2944,9 +3052,17 @@ class BirdoVpnService : VpnService() {
      * After the swap the old session cannot come back (its key is gone from
      * memory), so a new peer that does not work fails CLOSED — block first
      * when the kill switch is on, then the Error — and says so (iOS #354).
+     *
+     * The Error goes out BEFORE the outcome, from this one thread: VpnManager
+     * holds a no-answer ([error] marked unanswered) for the switch's own dial,
+     * which decides once the outcome lands (MR-2595 L2).
      */
-    private fun failLiveRebuildClosed(gen: Long, id: Long) {
-        failSetup(gen, SessionCopy.switchFailedClosed(isKillSwitchEnabled), FailureKind.NEVER_ESTABLISHED)
+    private fun failLiveRebuildClosed(
+        gen: Long,
+        id: Long,
+        error: VpnState.Error = VpnState.Error(SessionCopy.switchFailedClosed(isKillSwitchEnabled), FailureKind.NEVER_ESTABLISHED),
+    ) {
+        failSetup(gen, error)
         completeLiveRebuild(id, LiveRebuildPolicy.Event.FAILED_AFTER_SWAP)
     }
 
@@ -3035,6 +3151,9 @@ class BirdoVpnService : VpnService() {
         }
         leaveForeground()
         stopSelfUnlessNewerStart()
+        // Last, once the status notification is gone too (A-L51): VpnManager
+        // settles the Disconnecting it published for this stop on it.
+        _stopsCompleted.update { it + 1 }
     }
 
     /**
@@ -3211,7 +3330,9 @@ class BirdoVpnService : VpnService() {
     /** Stop Xray Reality and BirdoPQ, zeroing all PQ key material. */
     private fun cleanupStealthAndQuantum() {
         try { XrayManager.stop() } catch (e: Exception) { Log.w(TAG, "Error stopping Xray", e) }
-        try { BirdoPqManager.stop() } catch (e: Exception) { Log.w(TAG, "Error stopping BirdoPQ", e) }
+        // Names THIS session's pair only: a stale generation's teardown must not
+        // wipe the pair a newer dial uploaded (MR-703).
+        try { BirdoPqManager.stop(sessionPqKey) } catch (e: Exception) { Log.w(TAG, "Error stopping BirdoPQ", e) }
     }
 
     // ── Widget ───────────────────────────────────────────────────
@@ -3286,8 +3407,18 @@ sealed class VpnState {
     /**
      * @param kind why, for recovery: the supervisor retries, stops or asks the
      *   user on this, never on the message text.
+     * @param unanswered MR-2595: the server never answered this setup's first
+     *   handshake, by the transport probe's own verdict, on the last transport
+     *   the setup had left. The one failure that may spend the retry on another
+     *   relay (VpnManager). Never set for a failure of this device's own: the
+     *   adapter, the kill switch, a rate limit, the Stealth helper, Quantum
+     *   Protection.
      */
-    data class Error(val message: String, val kind: FailureKind = FailureKind.TRANSIENT) : VpnState()
+    data class Error(
+        val message: String,
+        val kind: FailureKind = FailureKind.TRANSIENT,
+        val unanswered: Boolean = false,
+    ) : VpnState()
 }
 
 /**

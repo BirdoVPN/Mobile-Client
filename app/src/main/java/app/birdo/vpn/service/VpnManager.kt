@@ -42,7 +42,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -170,7 +172,10 @@ class VpnManager @Inject constructor(
      */
     /**
      * MR-2221: the restriction the last refused connect carried, for Home's
-     * "Ask for a review" action. Cleared by a connect that goes through.
+     * "Ask for a review" action. Cleared by a connect that goes through, and
+     * by a sign-out or an account deletion (MR-2380): it names the account's
+     * restriction and review link, which the next account signed in on this
+     * device must not inherit.
      */
     private val _accountRestriction = MutableStateFlow<AccountRestriction?>(null)
     val accountRestriction: StateFlow<AccountRestriction?> = _accountRestriction.asStateFlow()
@@ -188,6 +193,36 @@ class VpnManager @Inject constructor(
 
     private val _stealthNotice = MutableStateFlow<String?>(null)
     val stealthNotice: StateFlow<String?> = _stealthNotice.asStateFlow()
+
+    /**
+     * MR-2373: the BirdoShield FLEET gate ([AppPreferences.dnsFilteringGateOn])
+     * as the dial of the session this class last committed read it, or null
+     * with no such session (none yet, torn down, or one this process did not
+     * dial). Owner 2026-11-20: a gate the server flips while connected does
+     * NOT re-dial; the session keeps what it was dialled with, and the
+     * BirdoShield row compares this with the current gate to say "Applies
+     * when you next connect" ([app.birdo.vpn.ui.screen.birdoShieldRowState]).
+     * Set with [connectedServerId], at each dial's and rebuild's commit.
+     */
+    private val _sessionShieldGate = MutableStateFlow<Boolean?>(null)
+    val sessionShieldGate: StateFlow<Boolean?> = _sessionShieldGate.asStateFlow()
+
+    /**
+     * MR-2595: Home's info notice while the one retry after an unanswered
+     * first handshake runs (SessionCopy.relayRetry), or null.
+     */
+    private val _relayRetryNotice = MutableStateFlow<String?>(null)
+    val relayRetryNotice: StateFlow<String?> = _relayRetryNotice.asStateFlow()
+
+    /**
+     * MR-2595: an EVENT, once per retry that connected: where it landed and
+     * who chose the location it replaced, so Home's card follows the tunnel
+     * without relabelling who chose it. No replay: a screen that opens later
+     * reads the last server and who chose it from AppPreferences, written at
+     * the same moment.
+     */
+    private val _relayRetryLanded = MutableSharedFlow<RelayRetryLanding>(replay = 0, extraBufferCapacity = 1)
+    val relayRetryLanded: SharedFlow<RelayRetryLanding> = _relayRetryLanded.asSharedFlow()
 
     /**
      * What a dial asks for: the stored setting. The server decides entitlement
@@ -253,10 +288,51 @@ class VpnManager @Inject constructor(
 
     /**
      * A server the heartbeat said went offline for good (`server_offline`,
-     * valid = false): the next automatic re-dial picks another one. Cleared
+     * valid = false): the next automatic re-dial moves off it, once, under
+     * the rule of whoever chose it ([moveOffGoneServer], MR-2492). Cleared
      * once a session is up and by every user or system dial.
      */
     private var avoidServerId: String? = null
+
+    /**
+     * MR-2492: the one automatic move off a server that went offline
+     * ([RelayRetry.plan], iOS's RelayRetryBudget). Refilled where
+     * [avoidServerId] is cleared: a session that came up, and every user or
+     * system dial. MR-2595: the same one move is the retry of a connect whose
+     * server never answered ([retryAfterNoAnswer]), as iOS shares its budget.
+     */
+    private val relayRetryBudget = RelayRetryBudget()
+
+    /**
+     * MR-2492: the relay the one move went to, until a session is up again.
+     * When the move's own /connect does not get through, the supervisor's
+     * re-dials go back to it: never a second move.
+     */
+    private var relayRetryTarget: String? = null
+
+    /**
+     * MR-2595: the one retry after an unanswered first handshake has taken
+     * the failure over and is choosing or dialling its relay
+     * ([retryOnAnotherRelay]): no second take-over meanwhile, and no Play
+     * Integrity attestation for its dial. Like [fallbackInFlight] (MR-2625)
+     * it forces NO block (review of #675, M1; [teardownLiveSession]).
+     */
+    private var relayRetryInFlight = false
+
+    /**
+     * MR-2595: the relay the retry dialled and who chose the location it
+     * replaced, until that connect ends. Saved as the last server only once
+     * it answers ([onStateChanged]), never before (Desktop #470, L1).
+     */
+    private var relayRetryLanding: RelayRetryLanding? = null
+
+    /**
+     * MR-2595: this process's retries after no handshake that ended, and those
+     * that connected: counts for the log only. A retry a Disconnect or a newer
+     * dial cancels is not counted (review of #675, L4; Desktop's L4).
+     */
+    private var relayRetriesMade = 0
+    private var relayRetriesConnected = 0
 
     /** The dial in flight, owned by [scope] so a caller's cancellation cannot strand it (A1-011). */
     private var dialJob: Job? = null
@@ -272,6 +348,8 @@ class VpnManager @Inject constructor(
     /** A dial is running (A-M79): the server picker is held while it is, see [dialInFlight]. */
     val dialActive: StateFlow<Boolean> = _dialActive.asStateFlow()
     private var connectWatchdogJob: Job? = null
+    /** Bounds the Disconnecting of a teardown; see [armDisconnectWatchdog]. */
+    private var disconnectWatchdogJob: Job? = null
     private var reconnectJob: Job? = null
     private var cooldownJob: Job? = null
 
@@ -400,7 +478,10 @@ class VpnManager @Inject constructor(
     /**
      * ADAPTIVE TRANSPORT: true while a stealth fallback rebuild is running.
      * Single-threaded by the Main.immediate dispatcher this scope uses, so a
-     * plain Boolean is sufficient — see [onTransportBlocked].
+     * plain Boolean is sufficient — see [onTransportBlocked]. It keeps Play
+     * Integrity attestation out of the fallback's dial ([mayAttest]); it
+     * forces NO block: the fallback follows the kill-switch setting
+     * (MR-2625, [teardownLiveSession]).
      */
     private var fallbackInFlight = false
 
@@ -430,7 +511,10 @@ class VpnManager @Inject constructor(
          * verdict kicks off.
          */
         private const val CONNECT_SERVICE_TIMEOUT_MS = 60_000L
-        /** Max time (ms) before we force Disconnecting → Disconnected if service is stuck */
+        /**
+         * Max time (ms) before we force Disconnecting → Disconnected if service
+         * is stuck. Also the bound of [armDisconnectWatchdog]'s timer.
+         */
         private const val DISCONNECT_STUCK_TIMEOUT_MS = 15_000L
         /**
          * Heartbeat interval. The backend reaps a WireGuard key after 5
@@ -484,6 +568,13 @@ class VpnManager @Inject constructor(
          * changed networks) is still allowed promptly.
          */
         private const val FALLBACK_COOLDOWN_MS = 60_000L
+
+        /**
+         * MR-2595: how long the retry after an unanswered first handshake
+         * waits for a fresh /vpn/servers. No list in time, no retry: a cached
+         * list is never a candidate (Desktop #470 waits 15 s, iOS 5 s).
+         */
+        private const val RELAY_RETRY_LIST_TIMEOUT_MS = 10_000L
 
         /** What a superseded dial returns; no state is published for it. */
         internal const val SUPERSEDED = "Connection superseded by a newer action"
@@ -544,6 +635,32 @@ class VpnManager @Inject constructor(
                         FaultReporter.PATH_CONNECT,
                         "manager_state_collector_threw",
                         "VpnManager state collector threw while applying a service state",
+                        e,
+                    )
+                }
+            }
+        }
+
+        // A stop the service finished. Its final state reaches the collector
+        // above as a rule, but not when it equals the state that collector
+        // last saw: a STOP to a service with nothing up (after a Disconnect,
+        // during a dial's API phase) goes Disconnected → Disconnecting →
+        // Disconnected on the tunnel executor, StateFlow conflates the round
+        // trip, and the Disconnecting tearDownTunnel published waited for an
+        // emission that never came — Home stuck on "Disconnecting…" with
+        // Connect disabled after a sign-out (1.4.40). The count is never
+        // conflated away, so the service's state is applied here instead.
+        scope.launch {
+            BirdoVpnService.stopsCompleted.drop(1).collect {
+                try {
+                    if (_state.value is VpnState.Disconnecting) applyStateWithGuards(BirdoVpnService.currentState)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    FaultReporter.report(
+                        FaultReporter.PATH_CONNECT,
+                        "manager_stop_collector_threw",
+                        "VpnManager threw while applying the state after a finished stop",
                         e,
                     )
                 }
@@ -695,14 +812,20 @@ class VpnManager @Inject constructor(
      *   stealth transport regardless of plan, because plain WireGuard has been
      *   observed failing on this network. Null on an ordinary connect, which
      *   always tries the fast path first.
+     * @param pickedBy MR-2492: who chose [serverId].
+     *   [SelectionOrigin.AUTOMATIC] only for the client's own pick (Home's
+     *   pre-select, or a last server the client had picked). A location the
+     *   user tapped is [SelectionOrigin.USER], the default: if its server goes
+     *   offline, a move never takes it out of its country.
      */
     suspend fun connect(
         serverId: String,
         fallbackReason: String? = null,
+        pickedBy: SelectionOrigin = SelectionOrigin.USER,
     ): ApiResult<ConnectResponse> = runDial {
         val prior = _state.value
         val gen = beginDial(DialOrigin.USER, prior)
-        dialSingle(serverId, fallbackReason, gen, prior)
+        dialSingle(serverId, fallbackReason, gen, prior, pickedBy)
     }
 
     /**
@@ -930,6 +1053,11 @@ class VpnManager @Inject constructor(
                 intentGeneration++
                 cancelRecovery()
                 avoidServerId = null
+                // MR-2492: a new start gets its one move back.
+                relayRetryBudget.refill()
+                relayRetryTarget = null
+                // MR-2595: and ends the retry an older start was making.
+                endRelayRetry()
                 deadSessionKey = null
                 resumeTap.set(null)
                 session = if (origin == DialOrigin.USER) {
@@ -955,8 +1083,8 @@ class VpnManager @Inject constructor(
      * replaces the filtering resolver in the tunnel. The server used to be
      * told dnsFiltering = true for a tunnel that never asked its resolver.
      */
-    private fun shieldInEffect(): Boolean =
-        WireGuardConfigBuilder.shieldInEffect(prefs.dnsFilteringEnabled, prefs.customDnsEnabled)
+    private fun shieldInEffect(gateOn: Boolean): Boolean =
+        WireGuardConfigBuilder.shieldInEffect(prefs.dnsFilteringEnabled, prefs.customDnsEnabled, gateOn)
 
     /**
      * A1-033: attest only on a user-initiated fresh dial with nothing blocked.
@@ -966,7 +1094,7 @@ class VpnManager @Inject constructor(
     private fun mayAttest(prior: VpnState): Boolean = AttestationPolicy.mayAttest(
         priorWasLive = prior is VpnState.Connected || prior is VpnState.Reconnecting,
         blockActive = isKillSwitchActive,
-        automatic = fallbackInFlight || reapplyInProgress,
+        automatic = fallbackInFlight || reapplyInProgress || relayRetryInFlight,
     )
 
     /**
@@ -985,6 +1113,9 @@ class VpnManager @Inject constructor(
      * the second line of defence behind the dead-tunnel probe, for a quota end
      * whose heartbeat reply was lost with the peer. MR-139: the kind follows
      * the refusal's typed reason ([FailureKind.forRefusal]).
+     *
+     * Pure: what it returns is published by [publishRefusal], and only by a
+     * dial that is still current (MR-2380 review, L1).
      */
     private fun refusal(
         serverMessage: String?,
@@ -1012,13 +1143,23 @@ class VpnManager @Inject constructor(
                     base
                 }
             }
-            _accountRestriction.value = restriction
             text to kind
         } else if (kind == FailureKind.QUOTA_EXCEEDED) {
             (serverMessage?.takeIf { it.isNotBlank() } ?: context.getString(R.string.session_quota_exceeded)) to kind
         } else {
             (serverMessage ?: SessionCopy.BAD_SERVER_CONFIG) to kind
         }
+    }
+
+    /**
+     * Publish a refused connect: its Error and, for a restriction, the notice
+     * Home's "Ask for a review" reads (MR-2221). The caller has checked the
+     * dial is still current: a refusal that lands after a sign-out or a
+     * deletion must not put the old account's restriction back (MR-2380).
+     */
+    private fun publishRefusal(message: String, kind: FailureKind, restriction: AccountRestriction?) {
+        if (kind == FailureKind.ACCOUNT_RESTRICTED) _accountRestriction.value = restriction
+        publishError(message, kind)
     }
 
     /**
@@ -1035,15 +1176,27 @@ class VpnManager @Inject constructor(
      * the block even with the kill switch off, so the settings-apply blip
      * can't leak (see reapplySettingsNow).
      *
-     * fallbackInFlight forces it for the same reason, and the case is
-     * stronger. A settings reapply and a server switch are things the USER
-     * asked for; an Adaptive Transport fallback is not. The app decided on its
-     * own to tear down a tunnel the user was told was "Connected", and at that
-     * moment their traffic is stalled inside a tunnel that never handshook —
-     * so every app on the device has requests queued and waiting. Dropping the
-     * interface without the block would release that backlog onto the
-     * physical interface in cleartext, in one burst, for a user who believes
-     * they are protected and did not ask for any of it.
+     * The relay retry after an unanswered first handshake (MR-2595) does NOT
+     * force it (review of #675, M1). There is no live tunnel and no backlog
+     * by then: the service published the verdict after arming the block (kill
+     * switch on, so it is held anyway) or after taking the tunnel down (kill
+     * switch off, the user's fail-open choice). A forced block there protected
+     * nothing, and one whose retry was refused before its START outlived it
+     * with no tunnel. Desktop (#470) and iOS force none either.
+     *
+     * Nor does the Adaptive Transport (Stealth) fallback ([fallbackInFlight],
+     * MR-2625): it follows the kill-switch setting the same way. With the
+     * kill switch on, this teardown arms the user's own block before it takes
+     * the unanswering tunnel down (the service's ordered establish-then-
+     * teardown), and the Stealth tunnel's establish() supersedes it: no leak
+     * window. With it off, a forced block outlived a fallback refused before
+     * its START in #675 M1's two cases, a system start (A1-003: a headless
+     * start never releases one) and a switch from a live session (a switch
+     * keeps a block it finds), so the device sat blocked with no tunnel and
+     * no kill switch. The tunnel it replaces never handshook and the user was
+     * never told it was up (the service publishes Connected only after the
+     * handshake gate), so fail-open here is the same fail-open as any other
+     * connect that never came up with the kill switch off.
      *
      * @return false when a newer action superseded the dial during the wait.
      */
@@ -1051,7 +1204,7 @@ class VpnManager @Inject constructor(
         if (prior !is VpnState.Connected && !prior.isConnectingPhase && prior !is VpnState.Reconnecting) {
             return true
         }
-        switchTeardown(forceBlock = reapplyInProgress || fallbackInFlight)
+        switchTeardown(forceBlock = reapplyInProgress)
         // Wait (bounded) for the service to confirm the old tunnel is down so
         // wg-go is torn down before we register + bring up the new one. The
         // blocking interface stays up throughout this wait (and the /connect
@@ -1082,17 +1235,26 @@ class VpnManager @Inject constructor(
         }
     }
 
+    /**
+     * @param pickedBy MR-2492: who chose [serverId], stored with it as the
+     *   last server when the dial lands. A re-dial of the last server passes
+     *   [lastServerOrigin].
+     * @param rememberAsLast false for the relay retry's dial (MR-2595), whose
+     *   server is saved only once it answers ([onStateChanged]).
+     */
     private suspend fun dialSingle(
         serverId: String,
         fallbackReason: String?,
         gen: Long,
         prior: VpnState,
+        pickedBy: SelectionOrigin,
         allowLiveRebuild: Boolean = true,
+        rememberAsLast: Boolean = true,
     ): ApiResult<ConnectResponse> {
         // A1-034: a switch or a settings reapply on a live single-hop session
         // rebuilds it in place instead of tearing it down to the block.
         if (allowLiveRebuild && fallbackReason == null && activeMultiHop == null && liveRebuildEligible(prior)) {
-            return liveRebuildSingle(serverId, gen, prior)
+            return liveRebuildSingle(serverId, gen, prior, pickedBy)
         }
         if (!teardownLiveSession(prior, gen)) return ApiResult.Error(SUPERSEDED)
 
@@ -1121,82 +1283,101 @@ class VpnManager @Inject constructor(
             }
         } else null
 
-        val integrityToken = if (mayAttest(prior)) requestAttestationToken() else null
+        // MR-703: the pair is THIS dial's until START hands it to the service.
+        // Every exit before that (refused, failed, superseded by a Disconnect
+        // while connecting or by a newer dial, cancelled, or a throw) wipes it
+        // here, at once, rather than leaving its secret key for the backstop.
+        var pqHandedOff = false
+        try {
+            val integrityToken = if (mayAttest(prior)) requestAttestationToken() else null
 
-        // ADAPTIVE TRANSPORT: an explicit retry reason wins; otherwise, if a
-        // recent fallback proved this network filters WireGuard, skip straight
-        // to the transport that works instead of making the user watch another
-        // probe window fail. The preference expires (see shouldStartOnStealth),
-        // so the fast path is re-tested rather than abandoned.
-        val effectiveFallbackReason = fallbackReason
-            ?: TransportFallbackReason.TRANSPORT_BLOCKED.takeIf { prefs.shouldStartOnStealth }
+            // ADAPTIVE TRANSPORT: an explicit retry reason wins; otherwise, if a
+            // recent fallback proved this network filters WireGuard, skip straight
+            // to the transport that works instead of making the user watch another
+            // probe window fail. The preference expires (see shouldStartOnStealth),
+            // so the fast path is re-tested rather than abandoned.
+            val effectiveFallbackReason = fallbackReason
+                ?: TransportFallbackReason.TRANSPORT_BLOCKED.takeIf { prefs.shouldStartOnStealth }
 
-        if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
-        // Asked once, and the same answer goes to the service with the config.
-        val askedForStealth = stealthRequested()
-        val result = requestOrReleaseOnCancel({ r -> (r as? ApiResult.Success)?.data?.takeIf { it.success }?.keyId }) {
-            repository.connectVpn(
-                serverNodeId = serverId,
-                deviceName = deviceName,
-                stealthMode = askedForStealth,
-                fallbackReason = effectiveFallbackReason,
-                quantumProtection = prefs.quantumProtectionEnabled,
-                pqClientPublicKey = pqClientPublicKey,
-                integrityToken = integrityToken,
-                // BirdoShield (D18): read at dial time like stealth, so a flip while
-                // connected reaches the server on the reapply reconnect, not before.
-                dnsFiltering = shieldInEffect(),
-            )
-        }
-
-        when (result) {
-            is ApiResult.Success -> {
-                val config = result.data
-                if (!config.success || config.privateKey == null ||
-                    config.serverPublicKey == null || config.endpoint == null ||
-                    config.assignedIp == null
-                ) {
-                    val (message, kind) = refusal(
-                        config.message, config.quotaExceeded, config.refusalReason, config.accountRestriction,
-                    )
-                    if (!superseded(gen)) publishError(message, kind)
-                    return ApiResult.Error(message)
-                }
-
-                // Supersede guard: a Disconnect, sign-out or newer dial landed
-                // during the /connect round trip. Do NOT bring the tunnel up
-                // against it; release exactly the peer this call minted — by
-                // its own key id, so a newer session's peer is never touched.
-                if (superseded(gen)) {
-                    releasePeer(config.keyId)
-                    return ApiResult.Error(SUPERSEDED)
-                }
-
-                if (!startServiceFor(config, gen, askedForStealth)) {
-                    return ApiResult.Error(SessionCopy.ENGINE_FAILED)
-                }
-                _stealthNotice.value = stealthNoticeFor(askedForStealth, config)
-                // The connect went through: no restriction stands, and a notice
-                // the server attached is shown without touching the tunnel.
-                _accountRestriction.value = null
-                _deviceNotice.value = config.deviceNotice?.takeIf { ConnectNotices.noticeText(it) != null }
-                // Don't set Connected here — the service publishes it once a
-                // WireGuard handshake is observed. We stay in Connecting.
-                _connectedServer.value = config.serverNode?.name ?: "Unknown Server"
-                _connectedServerId.value = serverId
-                prefs.lastServerId = serverId
-                return result
+            if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
+            // Asked once, and the same answer goes to the service with the config.
+            val askedForStealth = stealthRequested()
+            // MR-2373: the fleet gate this dial is built under, read once and
+            // kept with the session it commits ([sessionShieldGate]).
+            val dialGate = prefs.dnsFilteringGateOn
+            val result = requestOrReleaseOnCancel({ r -> (r as? ApiResult.Success)?.data?.takeIf { it.success }?.keyId }) {
+                repository.connectVpn(
+                    serverNodeId = serverId,
+                    deviceName = deviceName,
+                    stealthMode = askedForStealth,
+                    fallbackReason = effectiveFallbackReason,
+                    quantumProtection = prefs.quantumProtectionEnabled,
+                    pqClientPublicKey = pqClientPublicKey,
+                    integrityToken = integrityToken,
+                    // BirdoShield (D18): read at dial time like stealth, so a flip while
+                    // connected reaches the server on the reapply reconnect, not before.
+                    dnsFiltering = shieldInEffect(dialGate),
+                )
             }
-            is ApiResult.Error -> {
-                if (!superseded(gen)) {
-                    retryAfterHintMs = result.retryAfterMs ?: 0L
-                    publishError(
-                        apiErrorCopy(result.code, result.message),
-                        FailureKind.forApiError(result.code, result.serverCode),
-                    )
+
+            when (result) {
+                is ApiResult.Success -> {
+                    val config = result.data
+                    if (!config.success || config.privateKey == null ||
+                        config.serverPublicKey == null || config.endpoint == null ||
+                        config.assignedIp == null
+                    ) {
+                        val (message, kind) = refusal(
+                            config.message, config.quotaExceeded, config.refusalReason, config.accountRestriction,
+                        )
+                        if (!superseded(gen)) publishRefusal(message, kind, config.accountRestriction)
+                        return ApiResult.Error(message)
+                    }
+
+                    // Supersede guard: a Disconnect, sign-out or newer dial landed
+                    // during the /connect round trip. Do NOT bring the tunnel up
+                    // against it; release exactly the peer this call minted — by
+                    // its own key id, so a newer session's peer is never touched.
+                    if (superseded(gen)) {
+                        releasePeer(config.keyId)
+                        return ApiResult.Error(SUPERSEDED)
+                    }
+
+                    if (!startServiceFor(config, gen, askedForStealth, pqClientPublicKey)) {
+                        return ApiResult.Error(SessionCopy.ENGINE_FAILED)
+                    }
+                    // The service owns the pair from here: it decapsulates or wipes it.
+                    pqHandedOff = true
+                    _stealthNotice.value = stealthNoticeFor(askedForStealth, config)
+                    // The connect went through: no restriction stands, and a notice
+                    // the server attached is shown without touching the tunnel.
+                    _accountRestriction.value = null
+                    _deviceNotice.value = config.deviceNotice?.takeIf { ConnectNotices.noticeText(it) != null }
+                    // Don't set Connected here — the service publishes it once a
+                    // WireGuard handshake is observed. We stay in Connecting.
+                    _connectedServer.value = config.serverNode?.name ?: "Unknown Server"
+                    _connectedServerId.value = serverId
+                    _sessionShieldGate.value = dialGate
+                    // MR-2492: who chose it goes with it, in the same write, for
+                    // the re-dials the tile, the widget and a system start make later.
+                    if (rememberAsLast) {
+                        prefs.rememberLastServer(serverId, autoPicked = pickedBy == SelectionOrigin.AUTOMATIC)
+                    }
+                    return result
                 }
-                return result
+                is ApiResult.Error -> {
+                    if (!superseded(gen)) {
+                        retryAfterHintMs = result.retryAfterMs ?: 0L
+                        publishError(
+                            apiErrorCopy(result.code, result.message),
+                            FailureKind.forApiError(result.code, result.serverCode),
+                        )
+                    }
+                    return result
+                }
             }
+        } finally {
+            if (!pqHandedOff) BirdoPqManager.discardPending(pqClientPublicKey)
         }
     }
 
@@ -1237,126 +1418,141 @@ class VpnManager @Inject constructor(
             }
         } else null
 
-        val integrityToken = if (mayAttest(prior)) requestAttestationToken() else null
+        // MR-703: the pair is THIS dial's until START hands it to the service.
+        // Every exit before that (refused, failed, superseded by a Disconnect
+        // while connecting or by a newer dial, cancelled, or a throw) wipes it
+        // here, at once, rather than leaving its secret key for the backstop.
+        var pqHandedOff = false
+        try {
+            val integrityToken = if (mayAttest(prior)) requestAttestationToken() else null
 
-        // Same skip-the-doomed-probe logic as the single hop: a recent fallback
-        // proved this network filters WireGuard, so ask for stealth up front.
-        val effectiveFallbackReason = fallbackReason
-            ?: TransportFallbackReason.TRANSPORT_BLOCKED.takeIf { prefs.shouldStartOnStealth }
+            // Same skip-the-doomed-probe logic as the single hop: a recent fallback
+            // proved this network filters WireGuard, so ask for stealth up front.
+            val effectiveFallbackReason = fallbackReason
+                ?: TransportFallbackReason.TRANSPORT_BLOCKED.takeIf { prefs.shouldStartOnStealth }
 
-        if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
-        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-        val askedForStealth = stealthRequested()
-        val result = requestOrReleaseOnCancel({ r -> (r as? ApiResult.Success)?.data?.takeIf { it.success }?.keyId }) {
-            repository.connectMultiHop(
-                entryNodeId = entryNodeId,
-                exitNodeId = exitNodeId,
-                deviceName = deviceName,
-                stealthMode = askedForStealth,
-                fallbackReason = effectiveFallbackReason,
-                quantumProtection = prefs.quantumProtectionEnabled,
-                pqClientPublicKey = pqClientPublicKey,
-                integrityToken = integrityToken,
-                // BirdoShield (D18) — the multi-hop twin of the single hop's flag.
-                dnsFiltering = shieldInEffect(),
-            )
-        }
-
-        when (result) {
-            is ApiResult.Success -> {
-                val config = result.data
-                // The supersede check sits directly after the API call, before
-                // anything is recorded. It used to live in connectWithConfig,
-                // one line after `_state.value = Connecting`, where it could
-                // never be true (A1-006).
-                if (superseded(gen)) {
-                    releasePeer(config.keyId)
-                    return ApiResult.Error(SUPERSEDED)
-                }
-                if (!config.success || config.privateKey == null ||
-                    config.serverPublicKey == null || config.endpoint == null ||
-                    config.assignedIp == null
-                ) {
-                    val (message, kind) = refusal(config.message, config.quotaExceeded, config.refusalReason)
-                    publishError(message, kind)
-                    return ApiResult.Error(message)
-                }
-
-                // VERIFY THE ROUTE WE ASKED FOR IS THE ROUTE WE GOT.
-                //
-                // `success: true` only means the request was handled. The
-                // response carries a `multiHop` block describing what was
-                // ACTUALLY installed, and it was never checked — the UI rendered
-                // the route from our own request instead. So any failure mode
-                // that still yields a working single-hop tunnel (forwarding
-                // install skipped, a fallback path, a response for a different
-                // pair) was shown to the user as their chosen multi-hop route.
-                //
-                // The user cannot observe their own egress country. This client
-                // is the only thing that can tell them, and it was reporting its
-                // own intent rather than what happened. Refuse instead: no
-                // tunnel is recoverable, a single hop believed to be two is a
-                // silent, indefinite jurisdiction leak.
-                val mh = config.multiHop
-                if (mh == null) {
-                    val msg = "The server did not confirm the Multi-Hop route. Not connecting."
-                    // The jurisdiction-leak guard. A refusal here is a backend
-                    // contract violation, and the user cannot observe their own
-                    // egress country — this client is the only witness.
-                    FaultReporter.report(
-                        FaultReporter.PATH_CONNECT,
-                        "multihop_route_unconfirmed",
-                        "Refused multi-hop: the server reported success without a route block",
-                    )
-                    releasePeer(config.keyId)
-                    publishError(msg, FailureKind.REFUSED)
-                    return ApiResult.Error(msg)
-                }
-                if (mh.entryNode.id != entryNodeId || mh.exitNode.id != exitNodeId) {
-                    // The server's route string is not shown: it is server text.
-                    val msg = "The server established a different Multi-Hop route than the one " +
-                        "selected. Not connecting."
-                    // Node ids deliberately not sent — the fact is the signal.
-                    FaultReporter.report(
-                        FaultReporter.PATH_CONNECT,
-                        "multihop_route_mismatch",
-                        "Refused multi-hop: the server established a different route than the one requested",
-                    )
-                    android.util.Log.d(
-                        "VpnManager",
-                        "multi-hop route mismatch: asked ${entryNodeId}->${exitNodeId}, " +
-                            "got ${mh.entryNode.id}->${mh.exitNode.id}",
-                    )
-                    releasePeer(config.keyId)
-                    publishError(msg, FailureKind.REFUSED)
-                    return ApiResult.Error(msg)
-                }
-
-                // Record the route from the REQUEST (the response's multiHop
-                // block is nullable in the schema) so a reapply/auto-reconnect
-                // rebuilds multi-hop, not a silent single-hop downgrade — but
-                // ONLY on success, mirroring single-hop's lastServerId, so a
-                // FAILED cold-start multi-hop connect can't arm a futile
-                // auto-reconnect storm.
-                activeMultiHop = entryNodeId to exitNodeId
-                if (!startServiceFor(config.toConnectResponse(), gen, askedForStealth)) {
-                    return ApiResult.Error(SessionCopy.ENGINE_FAILED)
-                }
-                _stealthNotice.value = stealthNoticeFor(askedForStealth, config.toConnectResponse())
-                _connectedServer.value = "${mh.entryNode.name} → ${mh.exitNode.name}"
-                _connectedServerId.value = entryNodeId
-                return result
+            if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
+            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+            val askedForStealth = stealthRequested()
+            // MR-2373: as in the single hop, kept with the session it commits.
+            val dialGate = prefs.dnsFilteringGateOn
+            val result = requestOrReleaseOnCancel({ r -> (r as? ApiResult.Success)?.data?.takeIf { it.success }?.keyId }) {
+                repository.connectMultiHop(
+                    entryNodeId = entryNodeId,
+                    exitNodeId = exitNodeId,
+                    deviceName = deviceName,
+                    stealthMode = askedForStealth,
+                    fallbackReason = effectiveFallbackReason,
+                    quantumProtection = prefs.quantumProtectionEnabled,
+                    pqClientPublicKey = pqClientPublicKey,
+                    integrityToken = integrityToken,
+                    // BirdoShield (D18) — the multi-hop twin of the single hop's flag.
+                    dnsFiltering = shieldInEffect(dialGate),
+                )
             }
-            is ApiResult.Error -> {
-                if (!superseded(gen)) {
-                    retryAfterHintMs = result.retryAfterMs ?: 0L
-                    publishError(
-                        apiErrorCopy(result.code, result.message),
-                        FailureKind.forApiError(result.code, result.serverCode),
-                    )
+
+            when (result) {
+                is ApiResult.Success -> {
+                    val config = result.data
+                    // The supersede check sits directly after the API call, before
+                    // anything is recorded. It used to live in connectWithConfig,
+                    // one line after `_state.value = Connecting`, where it could
+                    // never be true (A1-006).
+                    if (superseded(gen)) {
+                        releasePeer(config.keyId)
+                        return ApiResult.Error(SUPERSEDED)
+                    }
+                    if (!config.success || config.privateKey == null ||
+                        config.serverPublicKey == null || config.endpoint == null ||
+                        config.assignedIp == null
+                    ) {
+                        val (message, kind) = refusal(config.message, config.quotaExceeded, config.refusalReason)
+                        // Current: the supersede check above, and nothing suspends since.
+                        publishRefusal(message, kind, null)
+                        return ApiResult.Error(message)
+                    }
+
+                    // VERIFY THE ROUTE WE ASKED FOR IS THE ROUTE WE GOT.
+                    //
+                    // `success: true` only means the request was handled. The
+                    // response carries a `multiHop` block describing what was
+                    // ACTUALLY installed, and it was never checked — the UI rendered
+                    // the route from our own request instead. So any failure mode
+                    // that still yields a working single-hop tunnel (forwarding
+                    // install skipped, a fallback path, a response for a different
+                    // pair) was shown to the user as their chosen multi-hop route.
+                    //
+                    // The user cannot observe their own egress country. This client
+                    // is the only thing that can tell them, and it was reporting its
+                    // own intent rather than what happened. Refuse instead: no
+                    // tunnel is recoverable, a single hop believed to be two is a
+                    // silent, indefinite jurisdiction leak.
+                    val mh = config.multiHop
+                    if (mh == null) {
+                        val msg = "The server did not confirm the Multi-Hop route. Not connecting."
+                        // The jurisdiction-leak guard. A refusal here is a backend
+                        // contract violation, and the user cannot observe their own
+                        // egress country — this client is the only witness.
+                        FaultReporter.report(
+                            FaultReporter.PATH_CONNECT,
+                            "multihop_route_unconfirmed",
+                            "Refused multi-hop: the server reported success without a route block",
+                        )
+                        releasePeer(config.keyId)
+                        publishError(msg, FailureKind.REFUSED)
+                        return ApiResult.Error(msg)
+                    }
+                    if (mh.entryNode.id != entryNodeId || mh.exitNode.id != exitNodeId) {
+                        // The server's route string is not shown: it is server text.
+                        val msg = "The server established a different Multi-Hop route than the one " +
+                            "selected. Not connecting."
+                        // Node ids deliberately not sent — the fact is the signal.
+                        FaultReporter.report(
+                            FaultReporter.PATH_CONNECT,
+                            "multihop_route_mismatch",
+                            "Refused multi-hop: the server established a different route than the one requested",
+                        )
+                        android.util.Log.d(
+                            "VpnManager",
+                            "multi-hop route mismatch: asked ${entryNodeId}->${exitNodeId}, " +
+                                "got ${mh.entryNode.id}->${mh.exitNode.id}",
+                        )
+                        releasePeer(config.keyId)
+                        publishError(msg, FailureKind.REFUSED)
+                        return ApiResult.Error(msg)
+                    }
+
+                    // Record the route from the REQUEST (the response's multiHop
+                    // block is nullable in the schema) so a reapply/auto-reconnect
+                    // rebuilds multi-hop, not a silent single-hop downgrade — but
+                    // ONLY on success, mirroring single-hop's lastServerId, so a
+                    // FAILED cold-start multi-hop connect can't arm a futile
+                    // auto-reconnect storm.
+                    activeMultiHop = entryNodeId to exitNodeId
+                    if (!startServiceFor(config.toConnectResponse(), gen, askedForStealth, pqClientPublicKey)) {
+                        return ApiResult.Error(SessionCopy.ENGINE_FAILED)
+                    }
+                    // The service owns the pair from here: it decapsulates or wipes it.
+                    pqHandedOff = true
+                    _stealthNotice.value = stealthNoticeFor(askedForStealth, config.toConnectResponse())
+                    _connectedServer.value = "${mh.entryNode.name} → ${mh.exitNode.name}"
+                    _connectedServerId.value = entryNodeId
+                    _sessionShieldGate.value = dialGate
+                    return result
                 }
-                return result
+                is ApiResult.Error -> {
+                    if (!superseded(gen)) {
+                        retryAfterHintMs = result.retryAfterMs ?: 0L
+                        publishError(
+                            apiErrorCopy(result.code, result.message),
+                            FailureKind.forApiError(result.code, result.serverCode),
+                        )
+                    }
+                    return result
+                }
             }
+        } finally {
+            if (!pqHandedOff) BirdoPqManager.discardPending(pqClientPublicKey)
         }
     }
 
@@ -1404,6 +1600,9 @@ class VpnManager @Inject constructor(
         quantumEnabled = quantumEnabled,
         rosenpassPublicKey = rosenpassPublicKey,
         rosenpassEndpoint = rosenpassEndpoint,
+        // MR-2597: dropped here, a Multi-Hop dial would take the no-tag path
+        // and skip the key confirmation.
+        pqKeyConfirmTag = pqKeyConfirmTag,
     )
 
     /**
@@ -1413,10 +1612,18 @@ class VpnManager @Inject constructor(
      * is (re)started rapidly during a server switch: a recoverable error
      * instead of a crash.
      */
-    private fun startServiceFor(config: ConnectResponse, gen: Long, askedForStealth: Boolean): Boolean {
+    private fun startServiceFor(
+        config: ConnectResponse,
+        gen: Long,
+        askedForStealth: Boolean,
+        pqUploadedKey: String?,
+    ): Boolean {
         BirdoVpnService.setConfig(config)
         val intent = Intent(context, BirdoVpnService::class.java).apply {
             action = BirdoVpnService.ACTION_START
+            // The public key THIS dial uploaded: the service decapsulates and
+            // wipes only that pair (MR-703).
+            pqUploadedKey?.let { putExtra(BirdoVpnService.EXTRA_PQ_UPLOADED_KEY, it) }
             putExtra(BirdoVpnService.EXTRA_KILL_SWITCH, prefs.killSwitchEnabled)
             putExtra(BirdoVpnService.EXTRA_STEALTH_REQUESTED, askedForStealth)
             putExtra(BirdoVpnService.EXTRA_SPLIT_TUNNEL_ENABLED, prefs.splitTunnelingEnabled)
@@ -1454,7 +1661,7 @@ class VpnManager @Inject constructor(
         if (BirdoVpnService.running) context.startService(intent) else context.startForegroundService(intent)
     }
 
-    private suspend fun quickDial(gen: Long, prior: VpnState, exclude: String? = null): ApiResult<ConnectResponse> {
+    private suspend fun quickDial(gen: Long, prior: VpnState): ApiResult<ConnectResponse> {
         // Connecting is published for the server lookup so every surface shows
         // the dial at once; dialSingle is handed the state from BEFORE it, so
         // a quick connect from idle no longer mistakes its own Connecting for
@@ -1471,14 +1678,325 @@ class VpnManager @Inject constructor(
             return ApiResult.Error(serversResult.message, serversResult.code)
         }
         if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
-        // [exclude]: a server the heartbeat said went offline for good.
-        val servers = (serversResult as ApiResult.Success).data.filter { it.id != exclude }
+        val servers = (serversResult as ApiResult.Success).data
         val bestServer = bestServer(servers)
         if (bestServer == null) {
             publishError(SessionCopy.NO_SERVERS, FailureKind.REFUSED)
             return ApiResult.Error(SessionCopy.NO_SERVERS)
         }
-        return dialSingle(bestServer.id, null, gen, prior)
+        // MR-2492: the client chose this server, not the user.
+        return dialSingle(bestServer.id, null, gen, prior, SelectionOrigin.AUTOMATIC)
+    }
+
+    /** MR-2492: who chose prefs.lastServerId, as the dial that landed on it recorded. */
+    private fun lastServerOrigin(): SelectionOrigin = SelectionOrigin.ofLastServer(prefs.lastServerAutoPicked)
+
+    /**
+     * MR-2492 (MR-2212's rule; iOS RelayRetry, Mobile #645): the heartbeat, or
+     * the probe after a dead tunnel, said [goneId], the server this session
+     * was on, went offline for good. Move ONCE ([RelayRetry.plan]) to a relay
+     * chosen from a fresh /vpn/servers: the same city first; then, for a
+     * server the client chose, the best relay in any country, and for a
+     * location the user picked, only another relay in its own country.
+     * Online and open to this plan in every case. When nothing qualifies,
+     * stop and say so: a location the user picked never leaves its country
+     * without a tap. This used to be a quick connect that skipped [goneId],
+     * the best relay in ANY country, whoever had chosen the location.
+     *
+     * The move takes the rule of the pick it replaces: a server the client
+     * chose stays the client's choice, a location the user picked stays
+     * theirs. When the move's own /connect does not get through, the
+     * supervisor's re-dials go back to the same relay ([relayRetryTarget]),
+     * never to a second one.
+     */
+    private suspend fun moveOffGoneServer(gen: Long, prior: VpnState, goneId: String): ApiResult<ConnectResponse> {
+        val pickedBy = lastServerOrigin()
+        relayRetryTarget?.let { target ->
+            android.util.Log.i("VpnManager", RelayRetry.logLine(null, alreadySpent = true))
+            return dialSingle(target, null, gen, prior, pickedBy)
+        }
+        enterConnecting(gen)
+        // Owner decision (round 3): a server deleted from the fleet is gone
+        // from the fresh list; where it was is only in the list cached before
+        // it, so that entry is read first, before the refresh replaces it.
+        val lastKnown = repository.lastKnownServer(goneId)
+        // Fresh, as on iOS: a relay depooled since the list was cached (a
+        // jurisdiction hold included) is not chosen. The server's connect
+        // gate refuses a node that is not online either way.
+        val serversResult = repository.getServers(forceRefresh = true)
+        if (serversResult is ApiResult.Error) {
+            if (!superseded(gen)) {
+                publishError(
+                    apiErrorCopy(serversResult.code, serversResult.message),
+                    FailureKind.fromHttpStatus(serversResult.code),
+                )
+            }
+            return ApiResult.Error(serversResult.message, serversResult.code)
+        }
+        if (superseded(gen)) return ApiResult.Error(SUPERSEDED)
+        val servers = (serversResult as ApiResult.Success).data
+        val spentBefore = relayRetryBudget.spent
+        val planned = RelayRetry.plan(goneId, servers, pickedBy, relayRetryBudget, lastKnown)
+        // Counts only: whether it moves and how far, never which relay.
+        android.util.Log.i("VpnManager", RelayRetry.logLine(planned, spentBefore))
+        if (planned == null) {
+            // Round 2 (lead vpn-c6): nothing this plan can use is left anywhere
+            // is a plan matter, said as a quick connect says it. Otherwise it
+            // is reachability: a location the user picked has nothing left in
+            // its country, or a deleted server's country is unknown; Home
+            // offers Choose server beside it.
+            val message = if (bestServer(servers.filter { it.id != goneId }) == null) {
+                SessionCopy.NO_SERVERS
+            } else {
+                SessionCopy.SERVER_UNREACHABLE
+            }
+            stopOnGoneServer(message)
+            return ApiResult.Error(message)
+        }
+        relayRetryTarget = planned.server.id
+        return dialSingle(planned.server.id, null, gen, prior, pickedBy)
+    }
+
+    /**
+     * MR-2492 (review of #652, M1): the server this single-hop session was on
+     * went offline and nothing replaces it; [message] says why, as REFUSED, so
+     * the supervisor stops and never re-dials on its own.
+     *  - Kill switch on: fail-closed. The block the teardown put up stays held
+     *    (giveUp keeps it for a session that was up), as for any such stop.
+     *  - Kill switch off: the user chose fail-open, and the dead tunnel carries
+     *    nothing, so it comes down, as a revoke's does ([endSessionForServer]).
+     *    The Error alone left the interface up on a peer the server had
+     *    removed: no traffic at all, for a user who chose not to block.
+     */
+    private suspend fun stopOnGoneServer(message: String) {
+        if (prefs.killSwitchEnabled) {
+            publishError(message, FailureKind.REFUSED)
+        } else {
+            endSessionForServer(message, FailureKind.REFUSED)
+        }
+    }
+
+    /**
+     * MR-2595 [ANDROID-FIRST-HANDSHAKE-RETRY]: the ONE automatic retry, on
+     * another relay, of a connect whose server never answered its first
+     * handshake: [VpnState.Error.unanswered], the transport probe's verdict on
+     * the last transport the setup had (direct, then Stealth where the Adaptive
+     * Transport tried it). Android stopped there; Desktop (#470) and iOS
+     * (#549, #645, #648) retried.
+     *
+     * The owner's rule (2026-11-19, MR-2212 Q2; 2026-11-20 "Same country, like
+     * iPhone"), the same on every client:
+     *  - a server the CLIENT chose: the same city first, then the best server
+     *    in any country;
+     *  - a location the USER picked: the same city, then the same country,
+     *    never abroad; with nothing there, its own error stands;
+     *  - only relays a FRESH /vpn/servers lists online and open to this plan
+     *    ([RelayRetry.next], #652's table), never the server that failed;
+     *  - ONE retry ([relayRetryBudget], shared with #652's move): its own
+     *    failure ends the connect, and it gets no Stealth fallback of its own;
+     *  - a Multi-Hop route, the user's own pair, never moves; nor does a
+     *    session that was up (the supervisor's re-dials and #652's move own
+     *    those);
+     *  - only a true no-answer: a failure of this device's own (the adapter,
+     *    the kill switch, a rate limit, the Stealth helper) never carries the
+     *    mark (BirdoVpnService), so it spends nothing;
+     *  - the move keeps who chose it, and the log says counts only.
+     *
+     * L2 (owner 2026-12-02, "Retry once, same country"): a live in-place
+     * switch whose NEW server never answers gets the same one retry, inside
+     * the country of the server switched to ([retrySilentSwitch]).
+     *
+     * Called for the service's Error BEFORE it is published
+     * ([applyStateWithGuards]).
+     *
+     * @return true when the retry took the failure over, or holds it for a
+     *   live switch to decide: the Error is not published, and the manager
+     *   says Connecting instead. When nothing qualifies, the retry publishes
+     *   the same Error, unmarked, and the supervisor judges it exactly as before.
+     */
+    private fun retryAfterNoAnswer(error: VpnState.Error): Boolean {
+        if (!error.unanswered) return false
+        // L2 (owner 2026-12-02): a live switch's NEW server never answered
+        // after the swap. The switch's own dial decides once the service has
+        // answered the rebuild ([retrySilentSwitch]); until then this Error
+        // waits in that rebuild's hold, unpublished. The service publishes it
+        // before it answers the rebuild, both from its one executor thread,
+        // and both reach this thread in that order, so it is always held
+        // first. A Multi-Hop rebuild never moves; a settings reapply is no switch.
+        val hold = rebuildHold
+        if (hold != null && hold.swapping && activeMultiHop == null && !reapplyInProgress) {
+            hold.noAnswer = error
+            return true
+        }
+        if (activeMultiHop != null || rebuildHold != null || dialJob?.isActive == true) return false
+        if (!noAnswerRetryAllowed()) return false
+        val failedId = _connectedServerId.value ?: return false
+        // Who chose it, as the dial that reached it recorded (MR-2492); the
+        // safe side if the record names another server.
+        val origin = if (prefs.lastServerId == failedId) lastServerOrigin() else SelectionOrigin.USER
+        // Taken over, not yet spent: the one move goes only on a server chosen.
+        relayRetryInFlight = true
+        val gen = intentGeneration
+        // The connect is not over: Connecting while a fresh list is fetched,
+        // not the Error the retry may yet replace.
+        enterConnecting(gen)
+        scope.launch {
+            runDial { retryOnAnotherRelay(gen, error, failedId, origin) }
+        }
+        return true
+    }
+
+    /**
+     * MR-2595: what both retries need ([retryAfterNoAnswer],
+     * [retrySilentSwitch]): a connect that never came up and is still wanted,
+     * a network that can carry a list, and the one move neither spent nor
+     * under way. Reads state only.
+     */
+    private fun noAnswerRetryAllowed(): Boolean {
+        if (!session.wantUp || session.established) return false
+        // Review of #675, L1: offline or behind a sign-in page the "no answer"
+        // may be the network's, and no list can come: the error stands, and
+        // the one move is left for a no-answer the network can carry.
+        if (!online || captivePortal) return false
+        return !relayRetryBudget.spent && !relayRetryInFlight
+    }
+
+    /**
+     * MR-2595 L2 (owner 2026-12-02, "Retry once, same country"): a live
+     * in-place switch (A1-034) whose NEW server never answered its first
+     * handshake after the swap. Android cannot swap the previous session back
+     * (LiveRebuildPolicy), so the switch failed closed and stopped there;
+     * Desktop's switch retried. Now it gets the ONE retry of a connect that
+     * never came up, on the same path ([retryOnAnotherRelay]): a fresh list,
+     * the one move shared with #652 and taken only with a server chosen, no
+     * forced block, no attestation, counts only. One rule differs: it stays
+     * in the COUNTRY of [serverId], the server switched to, whoever chose it,
+     * never abroad ([RelayRetry.next]'s rule for a user's pick). With nothing
+     * there, or no retry allowed, the switch's own no-answer is published,
+     * unmarked, and the supervisor judges it as before.
+     *
+     * Runs inside the switch's own dial, so a newer dial, a Disconnect, a
+     * sign-out or an account deletion ends it as it ends any dial.
+     *
+     * @param error the service's no-answer, held unpublished (RebuildHold.noAnswer).
+     * @param pickedBy who chose [serverId]: the landing keeps it.
+     */
+    private suspend fun retrySilentSwitch(
+        gen: Long,
+        error: VpnState.Error,
+        serverId: String,
+        pickedBy: SelectionOrigin,
+    ): ApiResult<ConnectResponse> {
+        // A newer dial waits for this one to end, or a Disconnect has ended
+        // it: that owns the state now.
+        if (superseded(gen) || !currentCoroutineContext().isActive) return ApiResult.Error(SUPERSEDED)
+        if (!noAnswerRetryAllowed()) {
+            publishError(error.message, error.kind)
+            return ApiResult.Error(error.message)
+        }
+        // Taken over, not yet spent: the one move goes only on a server chosen.
+        relayRetryInFlight = true
+        enterConnecting(gen)
+        return retryOnAnotherRelay(gen, error, serverId, pickedBy, rule = SelectionOrigin.USER)
+    }
+
+    /**
+     * MR-2595: choose the relay from a fresh list and dial it, once, under the
+     * rule of the pick it replaces ([retryAfterNoAnswer]), or [rule] where it
+     * differs (a switch stays in its country, [retrySilentSwitch]). With the
+     * kill switch on, the block the service armed before its verdict is held
+     * from there to the next tunnel (the retry's teardown keeps it). With it
+     * off, the service took the tunnel down for the user's fail-open choice,
+     * and the retry forces nothing ([teardownLiveSession], review of #675, M1).
+     */
+    private suspend fun retryOnAnotherRelay(
+        gen: Long,
+        error: VpnState.Error,
+        failedId: String,
+        origin: SelectionOrigin,
+        rule: SelectionOrigin = origin,
+    ): ApiResult<ConnectResponse> = try {
+        chooseAndDial(gen, error, failedId, origin, rule)
+    } finally {
+        // Also when a Disconnect or a newer dial cancels it.
+        relayRetryInFlight = false
+    }
+
+    /**
+     * @param origin who chose the server that did not answer: the landing,
+     *   the notice and the log keep it.
+     * @param rule whose table chooses: [origin]'s, except a switch's, which
+     *   is a user's pick's (its country only).
+     */
+    private suspend fun chooseAndDial(
+        gen: Long,
+        error: VpnState.Error,
+        failedId: String,
+        origin: SelectionOrigin,
+        rule: SelectionOrigin,
+    ): ApiResult<ConnectResponse> {
+        // Where the failed server was, should the fresh list not have it any
+        // more (deleted meanwhile): read before the refresh replaces the cache.
+        val lastKnown = repository.lastKnownServer(failedId)
+        val listed = withTimeoutOrNull(RELAY_RETRY_LIST_TIMEOUT_MS) { repository.getServers(forceRefresh = true) }
+        // A Disconnect, a sign-out or a newer dial owns the state now.
+        if (superseded(gen) || !session.wantUp) return ApiResult.Error(SUPERSEDED)
+        val servers = (listed as? ApiResult.Success)?.data
+        // Review of #675, L1: the one move is spent on a server chosen, and
+        // only then (iOS RelayRetry.plan; #652's plan here too).
+        val choice = servers?.let { RelayRetry.next(failedId, it, rule, lastKnown) }
+            ?.takeIf { relayRetryBudget.take() }
+        // Counts only: who chose, whether it retries and how far, never which relay.
+        logRelayRetry(RelayRetry.noAnswerLine(choice, origin, listed = servers != null))
+        if (choice == null) {
+            // Nothing qualifies, or no list in time: the original error stands.
+            publishError(error.message, error.kind)
+            return ApiResult.Error(error.message)
+        }
+        relayRetryLanding = RelayRetryLanding(choice.server, origin)
+        _relayRetryNotice.value = SessionCopy.relayRetry(origin, choice.reach)
+        // One fresh connect, direct (or over Stealth Mode when the user turned
+        // it on), never a live rebuild, saved only once it answers.
+        return dialSingle(
+            choice.server.id,
+            null,
+            gen,
+            VpnState.Connecting,
+            origin,
+            allowLiveRebuild = false,
+            rememberAsLast = false,
+        )
+    }
+
+    /**
+     * MR-2595: the retry's own connect ended, in a session or in its error:
+     * say how, in counts. Counted here and only here, so a retry a Disconnect
+     * or a newer dial cancels is not (review of #675, L4).
+     */
+    private fun settleRelayRetry(connected: Boolean) {
+        endRelayRetry()
+        relayRetriesMade++
+        if (connected) relayRetriesConnected++
+        logRelayRetry(RelayRetry.noAnswerOutcomeLine(connected, relayRetriesMade, relayRetriesConnected))
+    }
+
+    /**
+     * MR-2595: a counts-only line of the retry. Release builds strip
+     * android.util.Log (proguard-rules.pro), so it also goes on the
+     * crash-report breadcrumb trail, which leaves the device only with a
+     * report the user opted in to (review of #675, L3). It never names a
+     * server ([RelayRetry.noAnswerLine]).
+     */
+    private fun logRelayRetry(line: String) {
+        android.util.Log.i("VpnManager", line)
+        FaultReporter.trail(FaultReporter.PATH_CONNECT, line)
+    }
+
+    /** MR-2595: no retry is under way any more (it ended, or a Disconnect or a newer start ended it). */
+    private fun endRelayRetry() {
+        relayRetryLanding = null
+        relayRetryInFlight = false
+        _relayRetryNotice.value = null
     }
 
     private suspend fun preferredDial(
@@ -1524,7 +2042,7 @@ class VpnManager @Inject constructor(
             }
             MultiHopPolicy.NewConnection.SingleHop -> {
                 val last = prefs.lastServerId
-                if (last != null) dialSingle(last, null, gen, prior) else quickDial(gen, prior)
+                if (last != null) dialSingle(last, null, gen, prior, lastServerOrigin()) else quickDial(gen, prior)
             }
         }
     }
@@ -1562,9 +2080,10 @@ class VpnManager @Inject constructor(
         val last = prefs.lastServerId
         when {
             route != null -> dialMultiHop(route.first, route.second, null, gen, prior)
-            // The heartbeat said this server went offline: the best other one.
-            last != null && last == avoidServerId -> quickDial(gen, prior, exclude = last)
-            last != null -> dialSingle(last, null, gen, prior)
+            // The heartbeat said this server went offline: move once, under
+            // the rule of whoever chose it (MR-2492).
+            last != null && last == avoidServerId -> moveOffGoneServer(gen, prior, last)
+            last != null -> dialSingle(last, null, gen, prior, lastServerOrigin())
             else -> quickDial(gen, prior)
         }
     }
@@ -1594,6 +2113,13 @@ class VpnManager @Inject constructor(
      * setup to race, and all four brakes above apply identically.
      */
     private suspend fun onTransportBlocked() {
+        // MR-2595: the retry on another relay is ONE attempt (Desktop #470,
+        // I1). Its own blocked handshake gets no fallback; the service's
+        // watchdog ends it, saying the server never answered.
+        if (relayRetryLanding != null) {
+            android.util.Log.i("VpnManager", "Transport blocked on the relay retry's own dial — no fallback for it")
+            return
+        }
         val serverId = prefs.lastServerId
         val multiHop = activeMultiHop
         if (serverId == null && multiHop == null) {
@@ -1628,7 +2154,7 @@ class VpnManager @Inject constructor(
                 if (multiHop != null) {
                     dialMultiHop(multiHop.first, multiHop.second, TransportFallbackReason.HANDSHAKE_TIMEOUT, gen, prior)
                 } else {
-                    dialSingle(serverId!!, TransportFallbackReason.HANDSHAKE_TIMEOUT, gen, prior)
+                    dialSingle(serverId!!, TransportFallbackReason.HANDSHAKE_TIMEOUT, gen, prior, lastServerOrigin())
                 }
             } is ApiResult.Success
             // Only remember the preference when the fallback actually produced a
@@ -1678,6 +2204,12 @@ class VpnManager @Inject constructor(
         var cutShort = false
         /** The rebuild's /connect while it is out ([rebuildRequest]). */
         var request: Job? = null
+        /**
+         * MR-2595 L2: the swap's NEW server never answered. Held UNPUBLISHED
+         * for the switch's own dial, which retries it once inside that
+         * server's country or publishes it as before ([retrySilentSwitch]).
+         */
+        var noAnswer: VpnState.Error? = null
     }
 
     /**
@@ -1849,11 +2381,23 @@ class VpnManager @Inject constructor(
         return key to null
     }
 
-    private suspend fun liveRebuildSingle(serverId: String, gen: Long, prior: VpnState): ApiResult<ConnectResponse> {
-        val oldKey = sessionKeyId ?: return dialSingle(serverId, null, gen, prior, allowLiveRebuild = false)
+    private suspend fun liveRebuildSingle(
+        serverId: String,
+        gen: Long,
+        prior: VpnState,
+        pickedBy: SelectionOrigin,
+    ): ApiResult<ConnectResponse> {
+        val oldKey = sessionKeyId ?: return dialSingle(serverId, null, gen, prior, pickedBy, allowLiveRebuild = false)
         val hold = holdFailuresForRebuild()
+        // MR-703: as in a dial, this rebuild's pair is wiped here unless
+        // LIVE_REBUILD handed it to the service (which then consumes or drops it).
+        var rebuildPq: String? = null
+        var pqHandedOff = false
+        // MR-2373: the fleet gate this rebuild's request is built under.
+        val dialGate = prefs.dnsFilteringGateOn
         val (result, event) = try {
             val (pqKey, pqRefusal) = rebuildPqKey()
+            rebuildPq = pqKey
             // Through the live tunnel (ApiRoutePolicy: still Connected), naming the
             // key it rides. No attestation: the session is live, and attestation is
             // a property of the install, not of each switch (A1-033).
@@ -1869,7 +2413,7 @@ class VpnManager @Inject constructor(
                         quantumProtection = prefs.quantumProtectionEnabled,
                         pqClientPublicKey = pqKey,
                         integrityToken = null,
-                        dnsFiltering = shieldInEffect(),
+                        dnsFiltering = shieldInEffect(dialGate),
                         rebuildOf = oldKey,
                     )
                 }
@@ -1891,26 +2435,43 @@ class VpnManager @Inject constructor(
                     config.assignedIp == null -> LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP
                 else -> {
                     hold.swapping = true
-                    swapInService(config, gen, oldKey)
+                    pqHandedOff = true
+                    swapInService(config, gen, oldKey, pqKey)
                 }
             }
         } catch (t: Throwable) {
             abandonRebuildHold(hold)
             throw t
+        } finally {
+            if (!pqHandedOff) BirdoPqManager.discardPending(rebuildPq)
         }
         releaseRebuildHold(hold)
         val config = (result as? ApiResult.Success)?.data
         val directive = finishLiveRebuild(event, oldKey, config?.keyId)
+        // MR-2595 L2: the new server never answered after the swap: the one
+        // retry, or the switch's own no-answer. Under any other directive a
+        // newer dial abandoned this one and owns the state: it is dropped.
+        hold.noAnswer?.let { silent ->
+            hold.noAnswer = null
+            if (directive == LiveRebuildPolicy.Directive.FAILED_CLOSED) {
+                return retrySilentSwitch(gen, silent, serverId, pickedBy)
+            }
+        }
         val stopped = settleHeldFailure(hold, directive, unansweredRequest(event, result))
         return when (directive) {
             LiveRebuildPolicy.Directive.LEGACY_TEARDOWN ->
-                if (stopped != null) ApiResult.Error(stopped) else dialSingle(serverId, null, gen, prior, allowLiveRebuild = false)
+                if (stopped != null) {
+                    ApiResult.Error(stopped)
+                } else {
+                    dialSingle(serverId, null, gen, prior, pickedBy, allowLiveRebuild = false)
+                }
             LiveRebuildPolicy.Directive.KEEP_OLD_SESSION ->
                 ApiResult.Error(keptSessionCopy(event, config?.message, result as? ApiResult.Error))
             LiveRebuildPolicy.Directive.COMMIT_NEW -> {
                 _connectedServer.value = config!!.serverNode?.name ?: "Unknown Server"
                 _connectedServerId.value = serverId
-                prefs.lastServerId = serverId
+                _sessionShieldGate.value = dialGate
+                prefs.rememberLastServer(serverId, autoPicked = pickedBy == SelectionOrigin.AUTOMATIC)
                 ApiResult.Success(config)
             }
             LiveRebuildPolicy.Directive.FAILED_CLOSED -> ApiResult.Error(SessionCopy.switchFailedClosed(prefs.killSwitchEnabled))
@@ -1927,8 +2488,15 @@ class VpnManager @Inject constructor(
         val oldKey = sessionKeyId
             ?: return dialMultiHop(entryNodeId, exitNodeId, null, gen, prior, allowLiveRebuild = false)
         val hold = holdFailuresForRebuild()
+        // MR-703: as in a dial, this rebuild's pair is wiped here unless
+        // LIVE_REBUILD handed it to the service (which then consumes or drops it).
+        var rebuildPq: String? = null
+        var pqHandedOff = false
+        // MR-2373: the fleet gate this rebuild's request is built under.
+        val dialGate = prefs.dnsFilteringGateOn
         val (result, event) = try {
             val (pqKey, pqRefusal) = rebuildPqKey()
+            rebuildPq = pqKey
             val result = if (pqRefusal != null || hold.cutShort) {
                 null
             } else {
@@ -1942,7 +2510,7 @@ class VpnManager @Inject constructor(
                         quantumProtection = prefs.quantumProtectionEnabled,
                         pqClientPublicKey = pqKey,
                         integrityToken = null,
-                        dnsFiltering = shieldInEffect(),
+                        dnsFiltering = shieldInEffect(dialGate),
                         rebuildOf = oldKey,
                     )
                 }
@@ -1967,12 +2535,15 @@ class VpnManager @Inject constructor(
                     config.assignedIp == null -> LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP
                 else -> {
                     hold.swapping = true
-                    swapInService(config.toConnectResponse(), gen, oldKey)
+                    pqHandedOff = true
+                    swapInService(config.toConnectResponse(), gen, oldKey, pqKey)
                 }
             }
         } catch (t: Throwable) {
             abandonRebuildHold(hold)
             throw t
+        } finally {
+            if (!pqHandedOff) BirdoPqManager.discardPending(rebuildPq)
         }
         releaseRebuildHold(hold)
         val config = (result as? ApiResult.Success)?.data
@@ -1992,6 +2563,7 @@ class VpnManager @Inject constructor(
                 activeMultiHop = entryNodeId to exitNodeId
                 _connectedServer.value = "${mh!!.entryNode.name} → ${mh.exitNode.name}"
                 _connectedServerId.value = entryNodeId
+                _sessionShieldGate.value = dialGate
                 ApiResult.Success(config)
             }
             LiveRebuildPolicy.Directive.FAILED_CLOSED -> ApiResult.Error(SessionCopy.switchFailedClosed(prefs.killSwitchEnabled))
@@ -2005,7 +2577,12 @@ class VpnManager @Inject constructor(
      * once the service publishes Connected, the heartbeat must name it — the
      * old one is only deferred, and its reply would be "evicted".
      */
-    private suspend fun swapInService(config: ConnectResponse, gen: Long, oldKey: String): LiveRebuildPolicy.Event {
+    private suspend fun swapInService(
+        config: ConnectResponse,
+        gen: Long,
+        oldKey: String,
+        pqUploadedKey: String?,
+    ): LiveRebuildPolicy.Event {
         val id = ++liveRebuildCounter
         val outcome = BirdoVpnService.expectLiveRebuild(id)
         BirdoVpnService.setRebuildConfig(config)
@@ -2013,6 +2590,7 @@ class VpnManager @Inject constructor(
         val intent = Intent(context, BirdoVpnService::class.java).apply {
             action = BirdoVpnService.ACTION_LIVE_REBUILD
             putExtra(BirdoVpnService.EXTRA_REBUILD_ID, id)
+            pqUploadedKey?.let { putExtra(BirdoVpnService.EXTRA_PQ_UPLOADED_KEY, it) }
             putExtra(BirdoVpnService.EXTRA_KILL_SWITCH, prefs.killSwitchEnabled)
             // A live rebuild never asks for Stealth (its /connect sends
             // stealthMode = false; Stealth is not rebuilt in place).
@@ -2031,6 +2609,8 @@ class VpnManager @Inject constructor(
             )
             BirdoVpnService.forgetLiveRebuild(id)
             sessionKeyId = oldKey
+            // The service never saw this rebuild: its pair is wiped here.
+            BirdoPqManager.discardPending(pqUploadedKey)
             return LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP
         }
         // Shielded from cancellation (A-M79): a newer dial cancels this one to
@@ -2151,7 +2731,7 @@ class VpnManager @Inject constructor(
      * service and so skipped the peer release, the reconnect cancel and the
      * supersede of an in-flight dial.
      */
-    suspend fun disconnect() = withContext(Dispatchers.Main.immediate) {
+    suspend fun disconnect(signingOut: Boolean = false) = withContext(Dispatchers.Main.immediate) {
         // On Main, like every other writer of the supervisor's state: the
         // tile calls this from its own IO scope, and a Disconnect racing
         // onFailure there could leave a re-dial scheduled (REVIEW-AND-017).
@@ -2169,11 +2749,13 @@ class VpnManager @Inject constructor(
         prefs.sessionShouldBeUp = false
         _stealthNotice.value = null
         _deviceNotice.value = null
+        // MR-2595: a retry under way is the Disconnect's now; counted as nothing.
+        endRelayRetry()
         // The not-armed warning describes the session the user just ended.
         // Cleared here, not only when the service's stop lands: Home must not
         // keep saying it over the user's own Disconnect.
         BirdoVpnService.clearKillSwitchNotArmed()
-        tearDownTunnel(userInitiated = true)
+        tearDownTunnel(userInitiated = true, signingOut = signingOut)
     }
 
     /** Fire-and-forget [disconnect] for callers with no coroutine of their own. */
@@ -2189,8 +2771,17 @@ class VpnManager @Inject constructor(
      * regardless.
      */
     suspend fun disconnectForSignOut() {
-        withTimeoutOrNull(SIGN_OUT_RELEASE_TIMEOUT_MS) { disconnect() }
+        // MR-2613 (D-2): the sign-out window opens here. From now until the
+        // next sign-in nothing refreshes: a dial's /vpn/connect, a heartbeat
+        // or a superseded release still out gets no refresh on its 401
+        // (BirdoRepository.beginSignOut).
+        repository.beginSignOut()
+        // MR-2532 (owner, 2026-11-24): the release goes once, never through a
+        // refresh (BirdoRepository.releasePeerForSignOut).
+        withTimeoutOrNull(SIGN_OUT_RELEASE_TIMEOUT_MS) { disconnect(signingOut = true) }
         _sessionExpired.value = false
+        // MR-2380: the restriction was this account's; the next one starts clean.
+        _accountRestriction.value = null
     }
 
     /**
@@ -2208,6 +2799,9 @@ class VpnManager @Inject constructor(
         _sessionExpired.value = false
         prefs.sessionShouldBeUp = false
         sessionKeyId = null
+        // MR-2380: so is the deleted account's restriction notice.
+        _accountRestriction.value = null
+        endRelayRetry()
         scope.launch { tearDownTunnel(userInitiated = true, releasePeer = false) }
     }
 
@@ -2229,11 +2823,14 @@ class VpnManager @Inject constructor(
         reason: String? = null,
         reasonKind: FailureKind = FailureKind.TRANSIENT,
         releasePeer: Boolean = true,
+        signingOut: Boolean = false,
     ) {
         _state.value = VpnState.Disconnecting
         transitionStartTime = System.currentTimeMillis()
+        armDisconnectWatchdog(reason, reasonKind)
         activeMultiHop = null
         _connectedServerId.value = null
+        _sessionShieldGate.value = null
 
         val intent = Intent(context, BirdoVpnService::class.java).apply {
             action = BirdoVpnService.ACTION_STOP
@@ -2258,10 +2855,38 @@ class VpnManager @Inject constructor(
         // Notify backend (best effort), naming THIS session's key.
         val key = sessionKeyId
         sessionKeyId = null
-        if (releasePeer) repository.disconnectVpn(key)
+        // A sign-out releases it once, never through a refresh (MR-2532, owner
+        // 2026-11-24): see BirdoRepository.releasePeerForSignOut.
+        if (releasePeer) {
+            if (signingOut) repository.releasePeerForSignOut(key) else repository.disconnectVpn(key)
+        }
 
         // Don't set Disconnected here — the service sets it after the tunnel is
-        // actually stopped, and the state collector picks it up.
+        // actually stopped, and the state collector (or, when that state did
+        // not change, the stop-count collector) picks it up.
+    }
+
+    /**
+     * A TIMER on the Disconnecting [tearDownTunnel] publishes, for a STOP the
+     * service never carries out: a dispatch Android refused, a service that
+     * died first. Nothing else would ever end it: the safety net in
+     * [applyStateWithGuards] runs only when the service publishes, and
+     * [disconnect] cancels the connect watchdog. Ends in what the STOP would
+     * have ended in: the stop's [reason], or Disconnected (the safety net's
+     * answer). Not in an Error the service still holds: a new one would
+     * already have reached this class (Errors always propagate), so one
+     * still unseen is from before the STOP. The session's peer went with the
+     * STOP either way.
+     */
+    private fun armDisconnectWatchdog(reason: String?, reasonKind: FailureKind) {
+        disconnectWatchdogJob?.cancel()
+        disconnectWatchdogJob = scope.launch {
+            delay(DISCONNECT_STUCK_TIMEOUT_MS)
+            if (_state.value !is VpnState.Disconnecting) return@launch
+            _connectedServer.value = null
+            _connectedSince.value = 0L
+            if (reason != null) publishError(reason, reasonKind) else _state.value = VpnState.Disconnected
+        }
     }
 
     /**
@@ -2276,6 +2901,8 @@ class VpnManager @Inject constructor(
     private suspend fun switchTeardown(forceBlock: Boolean = false) {
         _state.value = VpnState.Disconnecting
         transitionStartTime = System.currentTimeMillis()
+        // This Disconnecting is the rebuild's, bounded by its own wait.
+        disconnectWatchdogJob?.cancel()
 
         val intent = Intent(context, BirdoVpnService::class.java).apply {
             action = BirdoVpnService.ACTION_SWITCH_TEARDOWN
@@ -2400,11 +3027,27 @@ class VpnManager @Inject constructor(
                 if (vpnState.kind == FailureKind.DIED_AFTER_HANDSHAKE && session.established) {
                     deadSessionKey = sessionKeyId
                 }
+                // MR-2595: the retry on another relay took its connect's
+                // unanswered handshake over before it was published
+                // (applyStateWithGuards). An Error now, with a retry landing
+                // pending, is the retry's own connect failing: so did the retry.
+                if (relayRetryLanding != null) settleRelayRetry(connected = false)
                 onFailure(vpnState.kind)
             }
             is VpnState.Connected -> {
                 session = session.connected()
                 avoidServerId = null
+                // MR-2595: the retry answered. The last server is where it
+                // landed, saved now and not before, under the rule of whoever
+                // chose the location it replaced; Home follows it.
+                relayRetryLanding?.let { landing ->
+                    prefs.rememberLastServer(landing.server.id, autoPicked = landing.origin == SelectionOrigin.AUTOMATIC)
+                    _relayRetryLanded.tryEmit(landing)
+                    settleRelayRetry(connected = true)
+                }
+                // MR-2492: a relay answered; the next server that goes away gets its one move.
+                relayRetryBudget.refill()
+                relayRetryTarget = null
                 cancelRecovery()
                 connectWatchdogJob?.cancel()
                 _switching.value = false
@@ -2446,8 +3089,8 @@ class VpnManager @Inject constructor(
         // The kill switch is for unexpected drops of an ESTABLISHED session,
         // not for a connect that never worked (A1-003). When a user dial from
         // an unprotected state is what put the block up — the service arms it
-        // on every setup failure, the stealth fallback forces it — the dial
-        // takes it down again and leaves its error on screen. A switch away
+        // on every setup failure with the kill switch on — the dial takes it
+        // down again and leaves its error on screen. A switch away
         // from a protected session, a session that was up, and anything the
         // system started keep it.
         val attemptOwnsBlock = session.owner == ReconnectPolicy.Owner.USER && !session.established &&
@@ -2643,6 +3286,12 @@ class VpnManager @Inject constructor(
 
         // Always propagate Error states from the service immediately
         if (serviceState is VpnState.Error) {
+            // MR-2595: except a connect's unanswered first handshake that its
+            // one retry on another relay takes over. The connect is not over,
+            // so no surface (Home, the widget, the alert) may say it failed
+            // before the retry decides; when nothing qualifies, the retry
+            // publishes this Error itself and the supervisor judges it.
+            if (retryAfterNoAnswer(serviceState)) return
             _state.value = serviceState
             _connectedServer.value = BirdoVpnService.connectedServer
             _connectedSince.value = BirdoVpnService.connectedSince
@@ -2862,7 +3511,7 @@ class VpnManager @Inject constructor(
                 if (mh != null) {
                     dialMultiHop(mh.first, mh.second, null, gen, prior, allowLiveRebuild = true)
                 } else {
-                    dialSingle(serverId!!, null, gen, prior)
+                    dialSingle(serverId!!, null, gen, prior, lastServerOrigin())
                 }
             }.also { result ->
                 if (result is ApiResult.Error && _state.value is VpnState.Connected && result.message != SUPERSEDED) {
@@ -3088,9 +3737,11 @@ class VpnManager @Inject constructor(
      *  - EVICTED: another device of this account took the slot. As REVOKED,
      *    with the sentence that says so — and never re-dialled, or the two
      *    devices would evict each other in turn (A1-004's ping-pong).
-     *  - SERVER_GONE: the node was drained or destroyed. Re-dial a DIFFERENT
-     *    server, fail-closed meanwhile; a Multi-Hop route cannot be re-chosen
-     *    for the user, so it stops and says which choice to make.
+     *  - SERVER_GONE: the node was drained or destroyed. Move once to a
+     *    DIFFERENT server, fail-closed meanwhile, under MR-2492's rule
+     *    ([moveOffGoneServer]): a location the user picked stays in its
+     *    country or stops; a Multi-Hop route cannot be re-chosen for the
+     *    user, so it stops and says which choice to make.
      */
     private suspend fun onHeartbeatVerdict(verdict: HeartbeatPolicy.Verdict) {
         when (verdict) {
@@ -3118,11 +3769,20 @@ class VpnManager @Inject constructor(
                 endSessionForServer(context.getString(R.string.session_quota_exceeded), FailureKind.QUOTA_EXCEEDED)
             }
             HeartbeatPolicy.Verdict.SERVER_GONE -> if (activeMultiHop != null) {
-                sessionDeadTeardown(SessionCopy.MULTI_HOP_ROUTE_OFFLINE, FailureKind.REFUSED)
+                // MR-2492 round 3 (review of #652, M1): fail-closed behind the
+                // block with the kill switch on; with it off the dead route
+                // comes down, as stopOnGoneServer does for a single hop.
+                if (prefs.killSwitchEnabled) {
+                    sessionDeadTeardown(SessionCopy.MULTI_HOP_ROUTE_OFFLINE, FailureKind.REFUSED)
+                } else {
+                    endSessionForServer(SessionCopy.MULTI_HOP_ROUTE_OFFLINE, FailureKind.REFUSED)
+                }
             } else {
-                android.util.Log.w("VpnManager", "Heartbeat: this server went offline — moving to another")
+                android.util.Log.w("VpnManager", "Heartbeat: this server went offline — the retry rule decides")
                 avoidServerId = prefs.lastServerId
-                sessionDeadTeardown(SessionCopy.SERVER_OFFLINE, FailureKind.DIED_AFTER_HANDSHAKE)
+                // MR-2492 round 2: "another location" only for a server the
+                // client chose; a location the user picked may not move at all.
+                sessionDeadTeardown(SessionCopy.serverOffline(lastServerOrigin()), FailureKind.DIED_AFTER_HANDSHAKE)
             }
         }
     }
@@ -3155,7 +3815,9 @@ class VpnManager @Inject constructor(
 
     /**
      * The server ended this session on purpose: release the block, show
-     * [message], forget the intent, and never re-dial on our own.
+     * [message], forget the intent, and never re-dial on our own. Also the
+     * fail-open end of a session whose server went offline with nothing to
+     * replace it (MR-2492, kill switch off: there is no block to release).
      */
     private suspend fun endSessionForServer(message: String, kind: FailureKind) {
         _quotaGrace.value = null

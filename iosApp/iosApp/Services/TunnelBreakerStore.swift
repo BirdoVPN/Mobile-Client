@@ -96,9 +96,70 @@ final class TunnelBreakerStore: @unchecked Sendable {
         write(account: Self.onDemandAccount, data: Data((armed ? "1" : "0").utf8))
     }
 
+    // MARK: - Heartbeat hand-off (MR-2524)
+
+    /// What the extension's heartbeat decided and left to the host (a rebuild,
+    /// a move), or stopped and wants said (an ending): see `HeartbeatHandOff`.
+    /// The latest decision wins; the host acts on it for its own session only.
+    ///
+    /// Absent or unreadable reads as nil: nothing handed over, which is how the
+    /// host behaved before the hand-off existed.
+    var heartbeatHandOff: HeartbeatHandOff? {
+        heartbeatRecords.handOff
+    }
+
+    /// The records' logic is `HeartbeatRecords` (HeartbeatRecordsTests runs
+    /// it on slots in memory); these slots are this store's keychain items.
+    private var heartbeatRecords: HeartbeatRecords {
+        HeartbeatRecords(slots: KeychainHeartbeatSlots(store: self))
+    }
+
+    /// Review F4: written in ONE step (`replace`), so a reader never finds the
+    /// slot empty between a delete and an add, and labelled with the decision
+    /// so the host's clear can name exactly the one it dealt with.
+    func setHeartbeatHandOff(_ handOff: HeartbeatHandOff) {
+        lock.lock()
+        defer { lock.unlock() }
+        heartbeatRecords.setHandOff(handOff)
+    }
+
+    /// Delete `handOff` once the host has dealt with it, unless the extension
+    /// has written a newer one since it was read: that one is still owed. The
+    /// keychain compares the label itself (review F4), so a newer decision the
+    /// extension writes between this read and this delete is never deleted,
+    /// even though the two processes share no lock.
+    func clearHeartbeatHandOff(_ handOff: HeartbeatHandOff) {
+        lock.lock()
+        defer { lock.unlock() }
+        heartbeatRecords.clearHandOff(handOff)
+    }
+
+    /// The last good beat of `keyId` (review F2): written by the extension at
+    /// most every `TunnelHeartbeatState.shareEvery`, read by every extension
+    /// instance and by a host started cold, so neither restarts the reap clock.
+    /// A record about another key reads as nil.
+    func heartbeatLastOk(for keyId: String) -> Date? {
+        heartbeatRecords.lastOk(for: keyId)
+    }
+
+    func setHeartbeatLastOk(_ at: Date, keyId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        heartbeatRecords.setLastOk(at, keyId: keyId)
+    }
+
+    /// Review F3: both heartbeat records name this session's key (D-13 scrubs
+    /// it from the profile at sign-out too), so sign-out and account deletion
+    /// remove them (`VpnViewModel.resetForLogout`).
+    func clearHeartbeatRecords() {
+        lock.lock()
+        defer { lock.unlock() }
+        heartbeatRecords.clearAll()
+    }
+
     // MARK: - Keychain primitives
 
-    private func read(account: String) -> Data? {
+    fileprivate func read(account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -129,7 +190,7 @@ final class TunnelBreakerStore: @unchecked Sendable {
         SecItemAdd(add as CFDictionary, nil)
     }
 
-    private func delete(account: String) {
+    fileprivate func delete(account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.service,
@@ -139,4 +200,54 @@ final class TunnelBreakerStore: @unchecked Sendable {
         ]
         SecItemDelete(query as CFDictionary)
     }
+
+    /// One-step write: update the item in place, and add it only when there is
+    /// none yet. Unlike `write` (delete, then add), no reader in either process
+    /// can find the slot empty, and no delete of the old value can land on the
+    /// new one.
+    fileprivate func replace(account: String, data: Data, label: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.accessGroup,
+            kSecUseDataProtectionKeychain as String: kCFBooleanTrue as Any,
+        ]
+        let changes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrLabel as String: label,
+        ]
+        guard SecItemUpdate(query as CFDictionary, changes as CFDictionary) == errSecItemNotFound else { return }
+        var add = query
+        add[kSecValueData as String] = data
+        add[kSecAttrLabel as String] = label
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        add[kSecAttrSynchronizable as String] = kCFBooleanFalse as Any
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    /// Delete the item only while it still carries `label`: the keychain does
+    /// the comparison, across both processes.
+    fileprivate func delete(account: String, label: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: Self.accessGroup,
+            kSecAttrLabel as String: label,
+            kSecUseDataProtectionKeychain as String: kCFBooleanTrue as Any,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// The real `HeartbeatSlots`: this store's shared keychain items, with the
+/// one-step write and the label-matched delete the keychain itself performs.
+private struct KeychainHeartbeatSlots: HeartbeatSlots {
+    let store: TunnelBreakerStore
+
+    func read(account: String) -> Data? { store.read(account: account) }
+    func replace(account: String, data: Data, label: String) { store.replace(account: account, data: data, label: label) }
+    func delete(account: String) { store.delete(account: account) }
+    func delete(account: String, label: String) { store.delete(account: account, label: label) }
 }

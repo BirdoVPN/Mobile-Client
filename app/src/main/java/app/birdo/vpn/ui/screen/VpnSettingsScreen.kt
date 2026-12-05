@@ -26,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.birdo.vpn.R
 import app.birdo.vpn.service.StealthPolicy
+import app.birdo.vpn.service.VpnState
 import app.birdo.vpn.ui.components.BirdoCard
 import app.birdo.vpn.ui.components.BirdoSectionHeader
 import app.birdo.vpn.ui.components.BirdoTextField
@@ -45,8 +46,29 @@ internal data class BirdoShieldRowState(
     val checked: Boolean,
     val enabled: Boolean,
     val unavailable: Boolean,
+    /**
+     * Whether the row is composed at all. Owner decision 2026-11-13: while the
+     * FLEET gate is off the row is HIDDEN, not shown with a "not available"
+     * reason, so a feature the account cannot use is not advertised. It comes
+     * back by itself if the gate is ever turned on. One exception (MR-2373,
+     * owner 2026-11-25): a gate turned off while a connected session dialled
+     * under it still filters keeps the row, with the note, until that session
+     * ends.
+     */
+    val visible: Boolean = !unavailable,
     /** Custom DNS replaces the filtering resolver, so the switch would do nothing (A1-024). */
     val overriddenByCustomDns: Boolean = false,
+    /**
+     * MR-2373: the connected session does not match what the gate now says,
+     * and the app does not re-dial for a gate flip (owner 2026-11-20), so the
+     * row says "Applies when you next connect". Either the gate came ON after
+     * the session was dialled without it (the row reads the user's ON; the
+     * session does not filter yet), or it went OFF while the session, dialled
+     * under it, still filters (owner 2026-11-25: the row stays until that
+     * session ends; owner L1 2026-12-02: it reads OFF and is greyed, so the
+     * switch always shows what the NEXT connect gets).
+     */
+    val appliesWhenNextConnected: Boolean = false,
 )
 
 /**
@@ -55,32 +77,62 @@ internal data class BirdoShieldRowState(
  *   `null` NOT KNOWN YET (cold start, failed fetch, or a web deploy older than
  *   birdo-web#465).
  *
- * `== false` rather than `!available` is the whole point: unknown counts as
- * AVAILABLE. Hiding a working feature because the client could not reach the
- * web app is worse than showing it a moment before the gate is confirmed, and
- * the backend refuses the flag anyway while the gate is off.
+ * Owner 2026-11-13: the row exists ONLY while the gate is known to be on
+ * (`== true`). Unknown (a cold start before the fetch lands, an offline
+ * device, an older web deploy) HIDES it, like off: a row that may be switched
+ * on for a feature the account's fleet does not offer is the lie this hides.
+ * It appears when the config fetch confirms the gate.
  *
  * Note what this does NOT do: it never writes. An unavailable gate makes the
  * row read OFF, but [dnsFilteringEnabled] is left untouched in preferences, so
  * the user's own choice comes back by itself when the gate does.
+ *
+ * @param sessionShieldGate MR-2373: the fleet gate the CONNECTED session was
+ *   dialled under ([liveSessionShieldGate]), or null with no connected
+ *   session. A gate the server turns on mid-session does not re-dial (owner
+ *   2026-11-20), so a row that reads ON over a session dialled with the gate
+ *   off says "Applies when you next connect". A gate turned OFF mid-session
+ *   (owner 2026-11-25) keeps the row while that session still filters: it
+ *   reads OFF, is greyed, and says the same note (owner L1, 2026-12-02: the
+ *   switch shows what the next connect gets); after the next connect it is
+ *   hidden, as the 2026-11-13 rule says.
  */
 internal fun birdoShieldRowState(
     dnsFilteringEnabled: Boolean,
     dnsFilteringAvailable: Boolean?,
     customDnsEnabled: Boolean = false,
+    sessionShieldGate: Boolean? = null,
 ): BirdoShieldRowState {
-    val unavailable = dnsFilteringAvailable == false
+    val unavailable = dnsFilteringAvailable != true
     // A1-024, as Windows does it: with Custom DNS on, the tunnel never asks
     // the filtering resolver, so the row reads OFF, cannot be switched, and
     // says why. The stored preference is kept for when Custom DNS goes off.
     val overridden = !unavailable && customDnsEnabled
+    val checked = dnsFilteringEnabled && !unavailable && !overridden
+    // MR-2373, owner 2026-11-25: the server turned the gate OFF, but the
+    // connected session was dialled under it and still filters. The row stays,
+    // with the note, until that session ends. Owner L1 (2026-12-02): it reads
+    // OFF and greyed, the NEXT connect's state; the running session is not
+    // reconfigured.
+    val stillFiltering = dnsFilteringAvailable == false && sessionShieldGate == true &&
+        dnsFilteringEnabled && !customDnsEnabled
     return BirdoShieldRowState(
-        checked = dnsFilteringEnabled && !unavailable && !overridden,
+        checked = checked,
         enabled = !unavailable && !overridden,
         unavailable = unavailable,
+        visible = !unavailable || stillFiltering,
         overriddenByCustomDns = overridden,
+        appliesWhenNextConnected = (checked && sessionShieldGate == false) || stillFiltering,
     )
 }
+
+/**
+ * MR-2373: the fleet gate the session was dialled under, only while that
+ * session is CONNECTED (null otherwise): the BirdoShield row's
+ * "Applies when you next connect" speaks of a live connection only.
+ */
+internal fun liveSessionShieldGate(vpnState: VpnState, sessionShieldGate: Boolean?): Boolean? =
+    sessionShieldGate.takeIf { vpnState is VpnState.Connected }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -102,6 +154,9 @@ fun VpnSettingsScreen(
     // this account dials has DNS filtering switched on at all. Defaults to
     // `null` (unknown), which reads as available — see [birdoShieldRowState].
     dnsFilteringAvailable: Boolean? = null,
+    // MR-2373: the gate the connected session was dialled under
+    // ([liveSessionShieldGate]); null with no connected session.
+    sessionShieldGate: Boolean? = null,
 ) {
     var mtuText by rememberSaveable {
         mutableStateOf(if (state.wireGuardMtu > 0) state.wireGuardMtu.toString() else "")
@@ -151,34 +206,41 @@ fun VpnSettingsScreen(
                 )
             }
 
-            item {
-                // BirdoShield (D18): per-device DNS filtering, OFF by default and
-                // available on every plan (no lock affordance — it is not a paid
-                // feature, so no upgrade route). The flag only travels on the
-                // connect body; a flip while connected goes through the same
-                // apply-on-change reconnect as Stealth (SettingsViewModel).
-                //
-                // Disabled, not locked, when the FLEET gate is off: there is
-                // nothing for the user to buy or change, so the row simply
-                // states why. Their stored preference is untouched and returns
-                // on its own when the gate comes back.
-                val shield = birdoShieldRowState(state.dnsFilteringEnabled, dnsFilteringAvailable, state.customDnsEnabled)
-                VpnToggle(
-                    icon = Icons.Default.Shield,
-                    iconColor = if (shield.enabled) BirdoGreen else palette.onSurfaceFaint,
-                    title = stringResource(R.string.vpn_settings_birdoshield_title),
+            // BirdoShield (D18): per-device DNS filtering, OFF by default and
+            // available on every plan (no lock affordance — it is not a paid
+            // feature, so no upgrade route). The flag only travels on the
+            // connect body; a flip while connected goes through the same
+            // apply-on-change reconnect as Stealth (SettingsViewModel).
+            //
+            // Hidden when the FLEET gate is off (owner 2026-11-13): there is
+            // nothing for the user to buy or change, and a row that only says
+            // "not available" advertises a feature the account cannot use.
+            // Their stored preference is untouched and the row returns on
+            // its own when the gate comes back.
+            //
+            // A gate the server turns on while connected does not re-dial (owner
+            // 2026-11-20, MR-2373): the row says the session gets it when the
+            // user next connects.
+            val shield = birdoShieldRowState(state.dnsFilteringEnabled, dnsFilteringAvailable, state.customDnsEnabled, sessionShieldGate)
+            if (shield.visible) {
+                item {
+                    VpnToggle(
+                        icon = Icons.Default.Shield,
+                        iconColor = if (shield.enabled) BirdoGreen else palette.onSurfaceFaint,
+                        title = stringResource(R.string.vpn_settings_birdoshield_title),
                     // Only why the switch cannot act; no description of what it
                     // does (owner 2026-11-07).
-                    description = when {
-                        shield.unavailable -> stringResource(R.string.vpn_settings_birdoshield_unavailable)
-                        shield.overriddenByCustomDns -> stringResource(R.string.vpn_settings_birdoshield_custom_dns)
-                        else -> null
-                    },
-                    checked = shield.checked,
-                    onCheckedChange = onDnsFilteringChange,
-                    enabled = shield.enabled,
-                    testTag = "vpn_settings_birdoshield",
-                )
+                        description = when {
+                            shield.overriddenByCustomDns -> stringResource(R.string.vpn_settings_birdoshield_custom_dns)
+                            shield.appliesWhenNextConnected -> stringResource(R.string.vpn_settings_birdoshield_next_connect)
+                            else -> null
+                        },
+                        checked = shield.checked,
+                        onCheckedChange = onDnsFilteringChange,
+                        enabled = shield.enabled,
+                        testTag = "vpn_settings_birdoshield",
+                    )
+                }
             }
 
             // ── Network Section ──────────────────────────────────

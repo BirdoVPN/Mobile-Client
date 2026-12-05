@@ -5,6 +5,9 @@ import Foundation
 // (`$defs.HeartbeatResponse` in contract/vpn-protocol.schema.json), and the
 // only way to check the REAL model against it is to compile it into the test
 // bundle, which cannot host APIClient.swift. See ConnectContractTests.
+// MR-2343 puts the host's decision here as well (HeartbeatPolicy, below).
+// That decision also uses RelayRetry.swift, which is Foundation-only and is
+// compiled into the same bundle.
 
 /// `HeartbeatResult.reason`: why the key is in the state the reply reports.
 ///
@@ -36,14 +39,12 @@ enum HeartbeatReason: String, CaseIterable, Sendable {
     case notFound = "not_found"
 }
 
-/// Response of `POST /vpn/heartbeat/{keyId}`. `valid: false` means the
-/// connection was revoked server-side (silent free-tier eviction) — the
-/// client must disconnect and surface `message`. Fail-open on decode
-/// surprises: an absent `valid` must never kill a live tunnel.
+/// Response of `POST /vpn/heartbeat/{keyId}`. `valid: false` means the key
+/// is no longer this device's live session; `reason` says why. Fail-open on
+/// decode surprises: an absent `valid` must never kill a live tunnel.
 ///
-/// The host acts on `valid`, `serverOnline` and `message` (VpnViewModel's
-/// heartbeat); `reason` and the quota fields are decoded so the model holds
-/// the whole contract, and nothing reads them yet.
+/// The host acts on the whole reply through `HeartbeatPolicy` below
+/// (MR-2343). It never shows `message`: the outcome carries the sentence.
 struct HeartbeatResult: Sendable {
     let valid: Bool
     let serverOnline: Bool?
@@ -79,5 +80,331 @@ extension HeartbeatResult: Decodable {
         quotaExceeded = (try? c.decodeIfPresent(Bool.self, forKey: .quotaExceeded)) ?? false
         quotaGraceEndsAt = try? c.decodeIfPresent(String.self, forKey: .quotaGraceEndsAt)
         quotaGraceSecondsRemaining = try? c.decodeIfPresent(TimeInterval.self, forKey: .quotaGraceSecondsRemaining)
+    }
+}
+
+// MARK: - What the host does with a reply (MR-2343)
+//
+// The decision lives here, not in VpnViewModel, so that ConnectContractTests
+// runs it over every body the contract's server writes and checks the APP's
+// code, not a copy of it. VpnViewModel.sendHeartbeat only carries it out.
+// Android twin: `HeartbeatPolicy`, `QuotaPolicy` and the sentences of
+// `SessionCopy` (SessionPolicy.kt), carried out by
+// `VpnManager.onHeartbeatVerdict`.
+
+/// What `VpnViewModel.sendHeartbeat` does with one reply.
+enum HeartbeatOutcome: Equatable, Sendable {
+    /// The session stays as it is. `nodeOffline`: its node reports it is not
+    /// ONLINE, which is logged only (a node may flap during maintenance).
+    /// `grace`: the Free plan's grace notice to show, nil for none.
+    case keep(nodeOffline: Bool, grace: QuotaGrace?)
+    /// Server housekeeping released the key and nobody ended anything: one
+    /// quiet rebuild of the same route, within `HeartbeatRebuildBudget`.
+    case rebuild
+    /// The key went with its drained or deleted server: connect to a
+    /// different one (`HeartbeatPolicy.moveTarget`). Single-hop only.
+    case moveServer
+    /// The server ended the session: stop, say `HeartbeatEnding.message`,
+    /// and never reconnect on our own.
+    case end(HeartbeatEnding)
+}
+
+/// How the client tells the user about a session the server ended. The
+/// sentence is the client's own and depends on the reason, never on the
+/// reply's `message`. A removal record says "Connection not found" whatever
+/// removed the key (an eviction, the allowance's end), and the 60 s check-in
+/// cache overwrites a revoke's sentence with the offline one when the node is
+/// not ONLINE. Showing those sentences named all of these cases wrongly.
+/// Android: `SessionCopy`.
+struct HeartbeatEnding: Equatable, Sendable {
+    let message: String
+    /// Home offers the plans under the banner: the Free allowance ended it.
+    let offersPlans: Bool
+
+    /// `revoked`; a reply with no record of why while beats were flowing; and
+    /// a second reap inside `HeartbeatRebuildBudget.window`.
+    static let revoked = HeartbeatEnding(
+        message: "Connection has been revoked. Please reconnect.", offersPlans: false)
+    /// `evicted`: another device of the account took the slot.
+    static let evicted = HeartbeatEnding(
+        message: "Another device on your account connected, so this one was disconnected. "
+            + "Tap Connect to take it back.",
+        offersPlans: false)
+    /// `quota_exceeded`, or `quotaExceeded: true` on a reply that is not valid.
+    static let quotaExceeded = HeartbeatEnding(
+        message: "You've used this month's free data allowance. Upgrade to keep using BirdoVPN.",
+        offersPlans: true)
+    /// A drained node under a Multi-Hop session: the pair is the user's to choose again.
+    static let multiHopRouteOffline = HeartbeatEnding(
+        message: "A server on your Multi-Hop route went offline. Choose another entry or exit.",
+        offersPlans: false)
+    /// A drained node and no other relay the retry rule allows (`moveTarget` is nil).
+    static let serverOffline = HeartbeatEnding(
+        message: "This server went offline. Choose another location.", offersPlans: false)
+}
+
+/// The Free plan's grace window (birdo-web #590): the allowance is used up
+/// and the server ends the session in `minutesLeft` minutes, or "soon" when
+/// the reply does not say when. Home shows it as a notice; the session is not
+/// touched until the server ends it. Android: `QuotaGrace`, `QuotaPolicy.grace`.
+struct QuotaGrace: Equatable, Sendable {
+    /// Whole minutes, rounded up so "ends in 0 min" is never said; nil when unknown.
+    let minutesLeft: Int?
+
+    /// No grace window is a day long. Bounding the seconds first keeps a
+    /// nonsense number (1e300 decodes fine) from trapping `Int(_:)`.
+    private static let maxSeconds: TimeInterval = 24 * 60 * 60
+
+    /// Android `home_quota_grace` / `home_quota_grace_soon`.
+    var message: String {
+        if let minutesLeft {
+            return "Free data allowance used — your connection ends in \(minutesLeft) min."
+        }
+        return "Free data allowance used — your connection ends soon."
+    }
+
+    /// The notice `reply` asks for, or nil: only a live reply over the
+    /// allowance has one. The server's seconds win (its clock, not ours); the
+    /// end instant is the fallback.
+    static func from(_ reply: HeartbeatResult, now: Date) -> QuotaGrace? {
+        guard reply.valid, reply.quotaExceeded else { return nil }
+        let reported = reply.quotaGraceSecondsRemaining.flatMap { $0.isFinite ? $0 : nil }
+        guard let seconds = reported ?? endInstant(reply.quotaGraceEndsAt)?.timeIntervalSince(now) else {
+            return QuotaGrace(minutesLeft: nil)
+        }
+        let bounded = min(max(seconds, 1), maxSeconds)
+        return QuotaGrace(minutesLeft: Int((bounded / 60).rounded(.up)))
+    }
+
+    /// `quotaGraceEndsAt` as birdo-web writes it (`toISOString()`, with
+    /// milliseconds), or without them.
+    private static func endInstant(_ iso: String?) -> Date? {
+        guard let iso else { return nil }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = formatter.date(from: iso) { return date }
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: iso)
+    }
+}
+
+/// The table, as on Android (HeartbeatPolicy.verdict):
+///
+/// | reply | outcome |
+/// |---|---|
+/// | not valid, and `quota_exceeded` or `quotaExceeded` | end: the allowance, plans offered |
+/// | `ok` | keep (with the grace notice when over the allowance) |
+/// | `server_offline`, valid | keep, node logged offline (and the grace notice) |
+/// | `server_offline`, not valid | move to another server; Multi-Hop: end, choose another pair |
+/// | `revoked` | end: revoked, whatever the reply's sentence |
+/// | `evicted` | end: another device took over, never reconnect |
+/// | `reaped` | one quiet rebuild (`HeartbeatRebuildBudget`) |
+/// | `not_found`, or no / an unknown reason and not valid | last good beat a reap window ago or more: rebuild; else end: revoked |
+/// | no / an unknown reason, valid | keep |
+enum HeartbeatPolicy {
+    /// birdo-web's stale-key reap (cleanup.service.ts). Android `REAP_WINDOW_MS`.
+    static let reapWindow: TimeInterval = 5 * 60
+
+    /// - Parameters:
+    ///   - sinceLastOk: time since the last `valid: true` beat this session heard.
+    ///   - multiHop: the session is a Multi-Hop pair.
+    ///   - now: for the grace notice's end-instant fallback.
+    static func outcome(of reply: HeartbeatResult, sinceLastOk: TimeInterval,
+                        multiHop: Bool, now: Date) -> HeartbeatOutcome {
+        // birdo-web #590: past the grace window the peer is removed. Read from
+        // either field, so a reply that carries only one of them still ends as
+        // the allowance's end and not as a revoke.
+        if !reply.valid && (reply.reason == .quotaExceeded || reply.quotaExceeded) {
+            return .end(.quotaExceeded)
+        }
+        switch reply.reason {
+        case .ok?:
+            return keep(reply, now: now)
+        case .serverOffline?:
+            if reply.valid { return keep(reply, now: now) }
+            return multiHop ? .end(.multiHopRouteOffline) : .moveServer
+        case .revoked?:
+            return .end(.revoked)
+        case .evicted?:
+            return .end(.evicted)
+        case .reaped?:
+            return .rebuild
+        case .notFound?:
+            return inferred(sinceLastOk)
+        case .quotaExceeded?, nil:
+            // nil: absent (a backend before birdo-web #599) or a reason this
+            // build does not know, which the contract says to treat alike.
+            return reply.valid ? keep(reply, now: now) : inferred(sinceLastOk)
+        }
+    }
+
+    private static func keep(_ reply: HeartbeatResult, now: Date) -> HeartbeatOutcome {
+        .keep(nodeOffline: reply.serverOnline == false, grace: QuotaGrace.from(reply, now: now))
+    }
+
+    /// Android's inference, and WEB-HB's not_found rule. If the key is gone
+    /// after the device went longer than the reap window without a good beat,
+    /// it was reaped while the device slept. If it went while beats were
+    /// flowing, someone ended it on purpose.
+    private static func inferred(_ sinceLastOk: TimeInterval) -> HeartbeatOutcome {
+        sinceLastOk >= reapWindow ? .rebuild : .end(.revoked)
+    }
+
+    /// Where `.moveServer` goes: `RelayRetry.next` with the list the session
+    /// was dialled from (`cached`), the one implementation of the retry rule
+    /// (MR-2535, review L1 of #651 round 2). It applies alike to a drained
+    /// server (listed offline in `list`) and a deleted one (missing from it):
+    ///
+    /// - the SAME city first, for either pick, when the gone server is still
+    ///   listed (drained), as iOS RelayRetry (#655), Android and Desktop do;
+    /// - then an AUTOMATIC pick (`SelectionOrigin.automatic`) moves to the
+    ///   best server anywhere, and a USER pick stays in its own country
+    ///   (MR-2212);
+    /// - a DELETED server follows the owner's rule (2026-11-19): an automatic
+    ///   pick moves to the best server anywhere, a user pick within the
+    ///   country `cached` gives it, else nowhere.
+    ///
+    /// Only servers listed online and open to this plan qualify. nil means no
+    /// move, and the session ends (`HeartbeatEnding.serverOffline`).
+    static func moveTarget<S: RelayRetryCandidate>(from goneId: String, in list: [S], cached: [S],
+                                                   origin: SelectionOrigin) -> RelayRetry.Choice<S>? {
+        RelayRetry.next(after: goneId, in: list, cached: cached, origin: origin)
+    }
+
+    /// The one tap (#648's `RelayOffer`, MR-2493) beside the stop, for a USER
+    /// pick that could not move because nothing qualified in its country.
+    /// The tap offers the best server in `fresh` other than the gone one,
+    /// which by then can only be outside that country. The caller passes a
+    /// FRESH list only, as #648 does. An automatic pick stops only when
+    /// nothing anywhere qualifies, so it is never offered anything. Nothing
+    /// is dialled until the user taps (`VpnViewModel.acceptRelayOffer`).
+    static func offer<S: RelayRetryCandidate>(from goneId: String, in fresh: [S],
+                                              origin: SelectionOrigin) -> S? {
+        guard origin == .user else { return nil }
+        return QuickSelect.bestServer(in: fresh.filter { $0.id != goneId })
+    }
+}
+
+/// MR-2343: ONE quiet rebuild per `window` after a reap. Android
+/// (ReconnectPolicy) gives REAPED one fresh connect in its 10-minute failure
+/// window; Desktop gives one per episode (QUIET_REBUILDS_PER_EPISODE). A
+/// second reap inside the window ends the session like a revoke, so a key
+/// that keeps vanishing can never become a rebuild loop.
+struct HeartbeatRebuildBudget: Equatable, Sendable {
+    static let window: TimeInterval = 10 * 60
+
+    private(set) var lastRebuildAt: Date?
+
+    init() {}
+
+    /// `outcome`, except that a `.rebuild` inside the window of the last one
+    /// becomes `.end(.revoked)`. Only an admitted rebuild starts a window. A
+    /// clock that went backwards counts as the window having passed.
+    mutating func admit(_ outcome: HeartbeatOutcome, now: Date) -> HeartbeatOutcome {
+        guard outcome == .rebuild else { return outcome }
+        if let last = lastRebuildAt {
+            let elapsed = now.timeIntervalSince(last)
+            if elapsed >= 0, elapsed < Self.window { return .end(.revoked) }
+        }
+        lastRebuildAt = now
+        return .rebuild
+    }
+}
+
+// MARK: - MR-2525: the rebuild and the move, in place first
+//
+// The heartbeat's rebuild (`reaped`) and move (`server_offline`) used to stop
+// the session first (`VPNManager.disconnect()`: on-demand saved OFF, the
+// tunnel stopped) and dial again. With the kill switch on, traffic left on the
+// physical interface for that gap. Android keeps its TUN up across the same
+// move.
+//
+// The reply that asks for the rebuild or the move came THROUGH the tunnel
+// (#621 F1: the host heartbeat rides it), so the old path answered a moment
+// ago. The new key is minted over it, and swapped onto the RUNNING session
+// (`VPNManager.swapConfig`, #159): the session never drops, so
+// `includeAllNetworks` and the armed on-demand rule keep blocking throughout.
+// No `rebuild` flag: the server has already removed the old key, so there is
+// nothing for it to defer (a rebuild would be refused `unknown-current-key`).
+//
+// Anything short of a proven new peer falls back to the disconnect-first path
+// this replaced, so the result is never worse than before. The attempt is
+// bounded: `mintCap` for the request, `LiveRebuildProbe` for the handshake.
+
+/// Where one in-place attempt ended. Each case is terminal for the attempt.
+enum HeartbeatRedialStep: Equatable, CaseIterable, Sendable {
+    /// The session was not up and settled when the outcome arrived (a
+    /// reassert, a re-dial): nothing to swap onto. Nothing minted.
+    case sessionNotUp
+    /// `/vpn/connect` (or the Multi-Hop one) got no answer (a transport
+    /// failure, or nothing within `HeartbeatRedial.mintCap`): the old path is
+    /// gone too. Nothing minted.
+    case mintFailed
+    /// The server ANSWERED the request with a refusal or an error. That answer
+    /// is the outcome, as it would be for the disconnect-first path's own
+    /// dial; the caller has recorded and shown it. Nothing minted.
+    case mintRefused
+    /// The user disconnected, signed out or dialled while the attempt was out.
+    /// A key may have been minted.
+    case userActed
+    /// Multi-Hop: the server confirmed a different route than asked for. A
+    /// key was minted; nothing was swapped.
+    case routeNotConfirmed
+    /// The session went away before the swap (`noLiveSession`, thrown before
+    /// any write). A key was minted; nothing was swapped.
+    case sessionGoneBeforeSwap
+    /// The swap was refused (keychain, preferences, the extension). The new
+    /// key was minted and may be half installed.
+    case swapFailed
+    /// The new peer delivered bytes inside the probe window: it is the session.
+    case newPeerHandshaked
+    /// The new peer stayed silent through the window, or the session dropped
+    /// while it was probed.
+    case newPeerSilent
+}
+
+/// What follows an in-place attempt.
+enum HeartbeatRedialDirective: Equatable, Sendable {
+    /// The new peer is the session. Nothing is stopped.
+    case commit
+    /// The user acted meanwhile and owns the state: change nothing else.
+    case standDown(releaseNewKey: Bool)
+    /// The server refused the new key: the session, whose own key is gone,
+    /// ends with the server's words. Nothing is asked again.
+    case stopAfterRefusal
+    /// The pre-MR-2525 path: stop, wait for the teardown, dial again.
+    case disconnectFirst(releaseNewKey: Bool)
+}
+
+enum HeartbeatRedial {
+    /// The cap on the in-place `/vpn/connect`. A request into a path that no
+    /// longer answers would otherwise wait out URLSession's timeout while
+    /// traffic is blocked; past the cap the disconnect-first path runs.
+    static let mintCap: Duration = .seconds(8)
+
+    /// The one table. Only a proven new peer is kept; a key minted for an
+    /// attempt that is not kept is always released (DELETE), so it cannot
+    /// hold the account's slot.
+    /// Whether a failed request was ANSWERED (a refusal, an HTTP error, an
+    /// unreadable body) rather than lost on the way (a transport failure, a
+    /// cancelled TLS pin check, the cap). Only an unanswered request is
+    /// worth the disconnect-first path's second dial.
+    static func serverAnswered(_ error: Error) -> Bool {
+        !(error is CancellationError || error is URLError)
+    }
+
+    static func directive(after step: HeartbeatRedialStep) -> HeartbeatRedialDirective {
+        switch step {
+        case .newPeerHandshaked:
+            return .commit
+        case .userActed:
+            return .standDown(releaseNewKey: true)
+        case .mintRefused:
+            return .stopAfterRefusal
+        case .sessionNotUp, .mintFailed:
+            return .disconnectFirst(releaseNewKey: false)
+        case .routeNotConfirmed, .sessionGoneBeforeSwap, .swapFailed, .newPeerSilent:
+            return .disconnectFirst(releaseNewKey: true)
+        }
     }
 }

@@ -181,6 +181,18 @@ class AppPreferences @Inject constructor(
         get() = prefs.getBoolean(KEY_DNS_FILTERING_ENABLED, false)
         set(value) = prefs.edit(commit = true) { putBoolean(KEY_DNS_FILTERING_ENABLED, value) }
 
+    /**
+     * The BirdoShield FLEET gate as the last config fetch reported it
+     * (`dnsFilteringAvailable == true`); false until a fetch said so. The
+     * connect body carries `dnsFiltering` only while this is true, so a
+     * preference set while the gate was on is not sent while it is off or not
+     * known (owner 2026-11-13). Not an HMAC-protected key, like
+     * [dnsFilteringEnabled]: it can only withhold the flag.
+     */
+    var dnsFilteringGateOn: Boolean
+        get() = prefs.getBoolean(KEY_DNS_FILTERING_GATE_ON, false)
+        set(value) = prefs.edit(commit = true) { putBoolean(KEY_DNS_FILTERING_GATE_ON, value) }
+
     // ── Adaptive Transport (automatic stealth fallback) ──────────
     /**
      * When the last automatic fallback succeeded, the epoch-millis at which it
@@ -387,6 +399,31 @@ class AppPreferences @Inject constructor(
         set(value) = prefs.edit { putString(KEY_LAST_SERVER, value) }
 
     /**
+     * MR-2492: whether the CLIENT chose [lastServerId] (a quick connect's best
+     * server, the pre-select) rather than the user. Written with it by every
+     * dial that lands. The tile, the widget and a system start re-dial that
+     * server long after the choice, and a move off it when it goes offline
+     * may leave its country only for the client's own pick. false, the
+     * default, is the user's: a move never leaves the country. Not
+     * HMAC-protected: like [lastServerId], it names no setting the backend
+     * relies on.
+     */
+    var lastServerAutoPicked: Boolean
+        get() = prefs.getBoolean(KEY_LAST_SERVER_AUTO_PICKED, false)
+        set(value) = prefs.edit { putBoolean(KEY_LAST_SERVER_AUTO_PICKED, value) }
+
+    /**
+     * MR-2492: the server a dial landed on, and who chose it, in ONE edit
+     * (review of #652, L1). Two writes could be split by a process death into
+     * a new server the user picked beside the previous "the client chose it",
+     * which a move off that server would read as free to leave the country.
+     */
+    fun rememberLastServer(id: String, autoPicked: Boolean) = prefs.edit {
+        putString(KEY_LAST_SERVER, id)
+        putBoolean(KEY_LAST_SERVER_AUTO_PICKED, autoPicked)
+    }
+
+    /**
      * The plan this account last had, as the server reported it (the
      * subscription fetch writes it, sign-out clears it). What a dial with no
      * UI in front of it — Always-on, a restart, the tile, the widget — reads
@@ -462,6 +499,7 @@ class AppPreferences @Inject constructor(
         private const val KEY_SPLIT_TUNNEL_APPS = "split_tunnel_apps"
         private const val KEY_FAVORITES = "favorite_servers"
         private const val KEY_LAST_SERVER = "last_server_id"
+        private const val KEY_LAST_SERVER_AUTO_PICKED = "last_server_auto_picked"
         private const val KEY_SESSION_SHOULD_BE_UP = "session_should_be_up"
         private const val KEY_LAST_KNOWN_PLAN = "last_known_plan"
         private const val KEY_PRIVACY_ACCEPTED = "privacy_policy_accepted"
@@ -480,6 +518,7 @@ class AppPreferences @Inject constructor(
         private const val KEY_LOCAL_NETWORK_SHARING = "local_network_sharing"
         private const val KEY_STEALTH_MODE = "stealth_mode_enabled"
         private const val KEY_DNS_FILTERING_ENABLED = "dns_filtering_enabled"
+        private const val KEY_DNS_FILTERING_GATE_ON = "dns_filtering_gate_on"
         private const val KEY_STEALTH_PREFERRED_SINCE = "stealth_preferred_since"
 
         /**

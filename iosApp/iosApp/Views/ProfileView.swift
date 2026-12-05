@@ -24,6 +24,17 @@ struct ProfileView: View {
 
     @State private var showSubscription = false
     @State private var showDeleteDialog = false
+    /// MR-179 (review of #616): sign-out is one tap, except while a deletion
+    /// is on hold: then it asks first, saying what signing out does to it
+    /// (`SignOutConfirmation`; only a hold this session filed is cancelled).
+    @State private var showSignOutHoldConfirm = false
+    /// MR-179 (hold origin): Sign out was tapped with no hold known, and the
+    /// list is being read (at most `SignOutHold.readWait`) before deciding.
+    @State private var checkingSignOut = false
+    /// Whether that read answered (the confirmation's input).
+    @State private var signOutListAnswered = false
+    /// That read and its decision; cancelled when Profile goes away.
+    @State private var signOutCheckTask: Task<Void, Never>?
     @State private var deletePassword = ""
     /// Local empty-password guard message ("Please enter your password") —
     /// applied ONLY when the account has a password. Server-side results
@@ -62,6 +73,11 @@ struct ProfileView: View {
                 if isGuest {
                     guestCard
                 } else {
+                    // MR-179: a deletion on hold is not a deletion yet; say
+                    // when it will be, with Cancel, above everything else.
+                    if let pending = authVM.pendingDeletion {
+                        pendingDeletionBanner(pending)
+                    }
                     identityCard
                     subscriptionCard
                 }
@@ -89,11 +105,12 @@ struct ProfileView: View {
                     ProfileActionRow(
                         icon: "rectangle.portrait.and.arrow.right",
                         title: "Sign out",
-                        subtitle: signOutSubtitle,
+                        subtitle: checkingSignOut ? DeletionHold.signOutChecking : signOutSubtitle,
                         destructive: true
                     ) {
                         signOut()
                     }
+                    .disabled(checkingSignOut)
                     ProfileActionRow(
                         icon: "trash",
                         title: "Delete Account",
@@ -140,10 +157,17 @@ struct ProfileView: View {
             // without a session, so the guest card never triggers a request.
             guard !isGuest else { return }
             vpnVM.refreshSubscription()
+            // MR-179: the deletion on hold, read when the tab opens.
+            authVM.refreshPendingDeletion()
             await authVM.refreshProfile()
         }
         .onDisappear {
             copyToastTask?.cancel()
+            // MR-179: a sign-out still waiting for the list read must not act
+            // once Profile is gone.
+            signOutCheckTask?.cancel()
+            signOutCheckTask = nil
+            checkingSignOut = false
         }
         .onChange(of: scenePhase) { _, phase in
             // MR-1094: a revealed number is masked again once the app leaves
@@ -153,6 +177,44 @@ struct ProfileView: View {
                 revealEpoch.enterBackground()
                 accountNumberShown = false
             }
+            // MR-179: and again whenever the app comes back to Profile.
+            if phase == .active, !isGuest {
+                authVM.refreshPendingDeletion()
+            }
+        }
+        .overlay {
+            ZStack {
+                if showSignOutHoldConfirm {
+                    SignOutConfirmation(
+                        title: "Sign out?",
+                        message: "Are you sure you want to sign out?",
+                        confirmLabel: "Sign out",
+                        listAnswered: signOutListAnswered,
+                        signOut: {
+                            // As performSignOut(): the slot release reads the
+                            // access token before the wipe and goes once, never
+                            // through a refresh, not awaited (MR-2532), before
+                            // the server half (MR-2613).
+                            let release = await vpnVM.disconnectForSignOut()
+                            authVM.logout(releasing: release)
+                        },
+                        onClose: { showSignOutHoldConfirm = false }
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .animation(BirdoTheme.Motion.easeStandard(BirdoTheme.Motion.quick),
+                       value: showSignOutHoldConfirm)
+        }
+        .onChange(of: authVM.deletionHoldFiled) { _, filed in
+            // MR-179: a filed hold is not a deletion. The dialog closes, the
+            // user stays signed in and connected, and the banner says when.
+            guard filed else { return }
+            showDeleteDialog = false
+            deletePassword = ""
+            localDeleteError = nil
+            authVM.resetDeletionFlow()
+            authVM.acknowledgeDeletionHold()
         }
         .onChange(of: authVM.isLoggedIn) { _, loggedIn in
             // A confirmed deletion signs the user out from inside the dialog.
@@ -538,18 +600,115 @@ struct ProfileView: View {
                             localDeleteError = nil
                         }
                 }
+                if authVM.deleteRequiresAccountNumber {
+                    accountNumberStep
+                        .padding(.top, requiresPassword ? 12 : 0)
+                }
+                if authVM.deleteRequiresEmailCode {
+                    emailCodeStep
+                        .padding(.top, (requiresPassword || authVM.deleteRequiresAccountNumber) ? 12 : 0)
+                }
                 if authVM.deleteRequiresTwoFactor {
                     twoFactorStep
                         .padding(.top, requiresPassword ? 12 : 0)
-                } else if !requiresPassword, let err = authVM.deleteError {
+                } else if !requiresPassword, !authVM.deleteRequiresAccountNumber,
+                          !authVM.deleteRequiresEmailCode, let err = authVM.deleteError {
                     Text(err)
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.red)
                         .multilineTextAlignment(.center)
                 }
+                if authVM.offersDeletionHold {
+                    deletionHoldStep
+                        .padding(.top, 12)
+                }
             }
             .padding(.top, 4)
         }
+    }
+
+    /// MR-179 hold fallback (birdo-web #883): offered only while the preflight
+    /// says `holdAvailable`. Without the number (or the e-mailed code) the
+    /// deletion waits 24 hours instead; the password and 2FA code above are
+    /// still sent where the account has them.
+    private var deletionHoldStep: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("The deletion then waits 24 hours, and you can cancel it until then.")
+                .font(BirdoTheme.Fonts.bodySmall)
+                .foregroundStyle(BirdoTheme.onSurfaceMuted)
+                .fixedSize(horizontal: false, vertical: true)
+            // MR-179 (hold origin): only once the list ANSWERED that no hold
+            // waits (MR-2389). With one waiting, this request is answered 409
+            // for a hold this session may not have filed.
+            if let note = DeletionHold.holdStepSignOutNote(holdKnown: authVM.pendingDeletion != nil,
+                                                           listAnswered: authVM.heldDeletionListAnswered) {
+                Text(note)
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.onSurface)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(authVM.deletionHoldIsForLostNumber
+                   ? "Delete in 24 hours (I lost my account number)"
+                   : "Delete in 24 hours instead") {
+                confirmHold()
+            }
+            .birdoFont(13, weight: .semibold)
+            .foregroundStyle(BirdoTheme.red)
+            .buttonStyle(.plain)
+            .frame(minHeight: 44) // touch target
+            .disabled(authVM.isDeleting)
+            .accessibilityIdentifier("delete_hold_button")
+            if let err = authVM.deleteHoldError {
+                Text(err)
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// MR-179: the account's deletion on hold. Not deleted yet: when it will
+    /// be, and Cancel.
+    private func pendingDeletionBanner(_ pending: PendingDeletion) -> some View {
+        BirdoCard(cornerRadius: 20, horizontalPadding: 18, verticalPadding: 18) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(BirdoTheme.red)
+                        .accessibilityHidden(true)
+                    Text(DeletionHold.bannerText(applyAfter: pending.applyAfter))
+                        .font(BirdoTheme.Fonts.bodyMedium)
+                        .foregroundStyle(BirdoTheme.onBackground)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                // MR-179 (hold origin): signing out of this app cancels only
+                // a hold this session filed; one from the website or another
+                // device stays.
+                Text(DeletionHold.bannerSignOutNote(filedHere: authVM.heldDeletion.filedHere))
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.onSurfaceMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let err = authVM.pendingDeletionError {
+                    Text(err)
+                        .font(BirdoTheme.Fonts.bodySmall)
+                        .foregroundStyle(BirdoTheme.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button(authVM.isCancellingPendingDeletion ? "Cancelling\u{2026}" : "Cancel deletion") {
+                    authVM.cancelPendingDeletion()
+                }
+                .birdoFont(14, weight: .semibold)
+                .foregroundStyle(BirdoTheme.accent)
+                .buttonStyle(.plain)
+                .frame(minHeight: 44) // touch target
+                .disabled(authVM.isCancellingPendingDeletion)
+                .accessibilityIdentifier("cancel_pending_deletion_button")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .contain)
     }
 
     /// Owner item 97: say up front that Apple's sheet will appear, and, if it
@@ -571,6 +730,79 @@ struct ProfileView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 12)
         }
+    }
+
+    /// MR-179: an anonymous account re-enters its 24-digit number. Shown from
+    /// the preflight, or once the server answered `account_number_required`.
+    private var accountNumberStep: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            BirdoTextField("Account number",
+                           placeholder: "24 digits",
+                           text: $authVM.deleteAccountNumber,
+                           isSecure: true,
+                           error: authVM.deleteError,
+                           keyboardType: .numberPad,
+                           monospaced: true)
+                .disabled(authVM.isDeleting)
+                .accessibilityIdentifier("delete_account_number_field")
+                .onChange(of: authVM.deleteAccountNumber) { _, newValue in
+                    let filtered = String(AccountDeletion.digitsOnly(newValue).prefix(24))
+                    if filtered != newValue { authVM.deleteAccountNumber = filtered }
+                }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// MR-179: an SSO account asks for a code first, then types it.
+    private var emailCodeStep: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let sentTo = authVM.deleteEmailCodeSentTo {
+                Text(sentTo.isEmpty
+                     ? "We emailed a code to your account address. It works once for 10 minutes."
+                     : "We emailed a code to \(sentTo). It works once for 10 minutes.")
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.onSurface)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Enter the code we emailed you to delete your account.")
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.onSurface)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button(authVM.deleteEmailCodeSentTo == nil ? "Email me a code" : "Send a new code") {
+                authVM.sendDeletionCode()
+            }
+            .birdoFont(13, weight: .semibold)
+            .foregroundStyle(BirdoTheme.accent)
+            .buttonStyle(.plain)
+            .frame(minHeight: 44) // touch target
+            .disabled(authVM.isDeleting || authVM.isSendingDeleteCode)
+            .accessibilityIdentifier("delete_send_code_button")
+            if authVM.deleteEmailCodeSentTo == nil, let err = authVM.deleteError {
+                // A send that was refused (3 an hour, mail down) has no code
+                // field to carry its message yet.
+                Text(err)
+                    .font(BirdoTheme.Fonts.bodySmall)
+                    .foregroundStyle(BirdoTheme.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if authVM.deleteEmailCodeSentTo != nil {
+                BirdoTextField("Emailed code",
+                               placeholder: "123456",
+                               text: $authVM.deleteEmailCode,
+                               error: authVM.deleteRequiresAccountNumber ? nil : authVM.deleteError,
+                               keyboardType: .numberPad,
+                               textContentType: .oneTimeCode,
+                               monospaced: true)
+                    .disabled(authVM.isDeleting)
+                    .accessibilityIdentifier("delete_email_code_field")
+                    .onChange(of: authVM.deleteEmailCode) { _, newValue in
+                        let filtered = String(AccountDeletion.digitsOnly(newValue).prefix(6))
+                        if filtered != newValue { authVM.deleteEmailCode = filtered }
+                    }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Owner item 85: the server answered `two_factor_required`. The code is
@@ -622,6 +854,17 @@ struct ProfileView: View {
                              tearDownTunnel: { vpn.tearDownForAccountDeletion() })
     }
 
+    /// MR-179: "Delete in 24 hours". The same local password guard as
+    /// `confirmDelete`. Nothing is torn down: a hold is not a deletion.
+    private func confirmHold() {
+        if requiresPassword && deletePassword.isEmpty {
+            localDeleteError = "Please enter your password"
+            return
+        }
+        localDeleteError = nil
+        authVM.requestDeletionHold(password: requiresPassword ? deletePassword : nil)
+    }
+
     private func dismissDeleteDialog() {
         guard !authVM.isDeleting else { return }
         showDeleteDialog = false
@@ -633,11 +876,44 @@ struct ProfileView: View {
     // MARK: - Actions
 
     private func signOut() {
-        // No confirmation dialog (Android parity). Slot release is awaited so
-        // the server frees this device's connection before the tokens die.
+        guard !checkingSignOut else { return }
+        // MR-179 (review of #616): a deletion on hold changes what signing out
+        // means, so that one case asks first.
+        if authVM.pendingDeletion != nil {
+            signOutListAnswered = true
+            showSignOutHoldConfirm = true
+            return
+        }
+        // MR-179 (hold origin): no hold known yet, e.g. a tap before Profile's
+        // opening list read answered. Read it first (at most 3 s), so a fast
+        // tap cannot skip the warning. Nothing waits: one tap, as before. A
+        // hold, or a read that failed: the confirmation says which.
+        // MR-2589 (owner 2026-11-24): that read is part of the Sign Out: once,
+        // never through a refresh, not sent without a usable access token.
+        checkingSignOut = true
+        signOutCheckTask = Task {
+            let answered = await SignOutHold.check(current: { authVM.heldDeletion },
+                                                   read: { [authVM] in await authVM.readHeldDeletionForSignOut() })
+            checkingSignOut = false
+            // Profile went away meanwhile (onDisappear cancels this task):
+            // nothing signs out, nothing opens.
+            guard !Task.isCancelled, authVM.isLoggedIn else { return }
+            if authVM.heldDeletion.signOutNotice(listAnswered: answered) == .nothingWaiting {
+                performSignOut()
+            } else {
+                signOutListAnswered = answered
+                showSignOutHoldConfirm = true
+            }
+        }
+    }
+
+    private func performSignOut() {
+        // No confirmation dialog (Android parity). The slot release reads the
+        // access token before the wipe and goes once, never through a refresh,
+        // without holding the wipe up (MR-2532, owner 2026-11-24).
         Task {
-            await vpnVM.disconnectForSignOut()
-            authVM.logout()
+            let release = await vpnVM.disconnectForSignOut()
+            authVM.logout(releasing: release)
         }
     }
 

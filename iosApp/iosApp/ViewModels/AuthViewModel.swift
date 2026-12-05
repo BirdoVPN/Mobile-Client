@@ -153,16 +153,74 @@ final class AuthViewModel: ObservableObject {
             if oldValue != deleteTwoFactorCode && deleteError != nil { deleteError = nil }
         }
     }
+    /// MR-179 (owner 2026-11-13): the server asks an anonymous account for its
+    /// 24-digit number (the preflight's `account_number`, or a refusal).
+    @Published private(set) var deleteRequiresAccountNumber = false
+    @Published var deleteAccountNumber = "" {
+        didSet {
+            if oldValue != deleteAccountNumber && deleteError != nil { deleteError = nil }
+        }
+    }
+    /// MR-179: the server asks an SSO account for the code it e-mails. The
+    /// user taps "Email me a code" (`sendDeletionCode`) and types it.
+    @Published private(set) var deleteRequiresEmailCode = false
+    /// MR-179: the server refuses a deletion without the step-up (preflight
+    /// `enforced`, or a `*_required` refusal). Until then the factor is OPTIONAL:
+    /// a user whose code e-mail fails can still delete, as before.
+    private var deleteStepUpEnforced = false
+    @Published var deleteEmailCode = "" {
+        didSet {
+            if oldValue != deleteEmailCode && deleteError != nil { deleteError = nil }
+        }
+    }
+    /// The masked address the code went to, once sent (empty string: sent, address unknown).
+    @Published private(set) var deleteEmailCodeSentTo: String?
+    @Published private(set) var isSendingDeleteCode = false
+    /// MR-179 hold fallback (birdo-web #883): the account's deletion on hold,
+    /// from the hold request (202 / 409) or `GET /auth/pending-changes` (read
+    /// when Profile opens, when the app becomes active and before a sign-out
+    /// confirmation decides what to say). The account is NOT deleted: Profile
+    /// shows when it will be, with Cancel. Nil for none.
+    var pendingDeletion: PendingDeletion? { heldDeletion.pending }
+    /// The hold and whether THIS session filed it (its own 202), which decides
+    /// what signing out of this app does to it (`HeldDeletionRecord`). The
+    /// filed id is kept in the keychain with the session, so a cold start
+    /// still knows (`KeychainService.heldDeletionFiledHereId`).
+    @Published private(set) var heldDeletion = HeldDeletionRecord()
+    @Published private(set) var isCancellingPendingDeletion = false
+    /// MR-2389: a list read has answered in this session, so "no hold" is
+    /// known rather than assumed (`HeldDeletionController.listAnswered`). The
+    /// deletion dialog's hold step says "signing out cancels the deletion"
+    /// only then.
+    @Published private(set) var heldDeletionListAnswered = false
+    /// A cancel that failed, shown on the banner. Never a deletion error.
+    @Published private(set) var pendingDeletionError: String?
+    /// One-shot: a hold request was answered with a hold. ProfileView closes
+    /// the deletion dialog and acknowledges it (`acknowledgeDeletionHold`).
+    @Published private(set) var deletionHoldFiled = false
+    /// Why the last "Delete in 24 hours" did nothing, shown under its button
+    /// (a wrong password or 2FA code stays on its own field, as for a deletion).
+    @Published private(set) var deleteHoldError: String?
+    private var pendingDeletionTask: Task<Void, Never>?
+
+    /// MR-179: "Delete in 24 hours" is offered only when the preflight says
+    /// `holdAvailable: true`. Loading, failed or an older backend: not offered.
+    var offersDeletionHold: Bool { deletionPreflight?.stepUp?.holdAvailable == true }
+
+    /// The hold's button names the lost account number for an account that has one.
+    var deletionHoldIsForLostNumber: Bool {
+        isAnonymousAccount || deletionPreflight?.stepUp?.needsAccountNumber == true
+    }
     /// Owner item 97: a non-error note for the deletion dialog — set when the
     /// Sign in with Apple re-authentication was cancelled or failed, and the
     /// next tap deletes without it.
     @Published private(set) var deleteNotice: String?
-    /// The fresh Apple `authorizationCode` for this deletion attempt, kept
-    /// for a resend after a password or two-factor refusal.
-    private var deletionAppleCode: String?
-    /// The Apple step has run for this attempt (a code, a cancel or a
-    /// failure) — it is offered once, never in a loop.
-    private var deletionAppleStepDone = false
+    /// Owner item 97 / MR-179 / MR-2627: the Apple step of the deletion. Not
+    /// run; a fresh proof (Apple's code, identity token and the SERVER's nonce)
+    /// for the NEXT request only, since that request spends the nonce whatever
+    /// the answer; or declined (cancelled or failed: offered once, never in a
+    /// loop). `DeletionAppleState`.
+    private var deletionApple = DeletionAppleState()
 
     /// Owner item 97: deletion re-authenticates with Sign in with Apple first
     /// when the app knows the account is Apple-linked (`AccountDeletion`).
@@ -226,7 +284,275 @@ final class AuthViewModel: ObservableObject {
             let result = try? await self.api.deletionPreflight()
             guard !Task.isCancelled else { return }
             self.deletionPreflight = result
+            // MR-179: ask for what the account will be asked for BEFORE the
+            // first attempt. An older backend sends no `stepUp`: nothing new.
+            if result?.stepUp?.enforced == true { self.deleteStepUpEnforced = true }
+            if result?.stepUp?.needsAccountNumber == true { self.deleteRequiresAccountNumber = true }
+            if result?.stepUp?.needsEmailCode == true { self.deleteRequiresEmailCode = true }
+            // Review of #688, L1: ask for the 2FA code up front, so the first
+            // tap carries it and Apple's sheet comes last, once.
+            if result?.stepUp?.needsTwoFactor == true { self.deleteRequiresTwoFactor = true }
         }
+    }
+
+    /// MR-179: e-mail the deletion code to an SSO account. Shows where it
+    /// went; a 429 (3 an hour) or 503 shows the mapped copy.
+    func sendDeletionCode() {
+        guard !isSendingDeleteCode, !isDeleting else { return }
+        isSendingDeleteCode = true
+        deleteError = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let sent = try await api.sendDeletionCode()
+                deleteEmailCodeSentTo = sent.sentTo ?? ""
+            } catch {
+                deleteError = Self.mapDeleteError(error)
+            }
+            isSendingDeleteCode = false
+        }
+    }
+
+    /// MR-179 hold fallback (birdo-web #883): "Delete in 24 hours (I lost my
+    /// account number)". The password and 2FA code are still sent where the
+    /// account has them, as for `deleteAccount`.
+    ///
+    /// A hold is NOT a deletion, and nothing a hold request answers is taken
+    /// for one (review of #616): no tunnel teardown, no sign-out, no keychain
+    /// wipe. The dialog closes and Profile shows when the account will be
+    /// deleted, with Cancel.
+    func requestDeletionHold(password: String?) {
+        guard !isDeleting else { return }
+        var twoFactorCode: String?
+        if deleteRequiresTwoFactor {
+            guard AccountDeletion.isCompleteTwoFactorCode(deleteTwoFactorCode) else {
+                deleteError = "Enter the 6-digit code from your authenticator app, or a backup code."
+                return
+            }
+            twoFactorCode = deleteTwoFactorCode.trimmingCharacters(in: .whitespaces)
+        }
+        isDeleting = true
+        deleteError = nil
+        deleteHoldError = nil
+        Task { [weak self, twoFactorCode] in
+            guard let self else { return }
+            do {
+                // A 202 was filed by this session; a 409 names one filed
+                // earlier, maybe on the website or another device.
+                let answer = try await api.requestDeletionHold(password: password, twoFactorCode: twoFactorCode)
+                showDeletionHold(answer.pending, filedHere: answer.filedHere)
+            } catch let refusal as DeletionRefusal {
+                // Nothing was deleted. The 2FA prompt works as for a deletion.
+                switch refusal {
+                case .twoFactorRequired:
+                    deleteRequiresTwoFactor = true
+                    deleteError = twoFactorCode == nil
+                        ? nil
+                        : "Enter the 6-digit code from your authenticator app, or a backup code."
+                case .twoFactorInvalid:
+                    deleteRequiresTwoFactor = true
+                    deleteError = "That code is not valid. Check it and try again."
+                default:
+                    deleteHoldError = Self.holdFailedMessage
+                }
+            } catch DeletionHoldRefusal.alreadyPending, DeletionHoldRefusal.unexpectedAnswer {
+                // A hold may exist but the answer did not name it: read the list.
+                await reloadPendingDeletion()
+                if let pending = pendingDeletion {
+                    // A list read never says which session filed it.
+                    showDeletionHold(pending, filedHere: false)
+                } else {
+                    deleteHoldError = Self.holdFailedMessage
+                }
+            } catch DeletionHoldRefusal.unavailable(let message) {
+                // Switched off, or no session to tie it to: the server says which.
+                deleteHoldError = message ?? "A delayed deletion is not available. Nothing was deleted."
+            } catch DeletionHoldRefusal.limited(let message) {
+                // Past 3 holds a day: "try again tomorrow", in the server's words.
+                deleteHoldError = message ?? "Too many attempts. Please try again later."
+            } catch DeletionHoldRefusal.notFiled {
+                deleteHoldError = Self.holdFailedMessage
+            } catch is DeletionHoldPasswordRefusal {
+                // The handler's own 401: the password check answered (as for
+                // `deleteAccount`). Nothing was filed.
+                deleteError = "Incorrect password"
+            } catch APIError.unauthorized {
+                // Review of #695, L2 (MR-2679): only a refused renewal, or the
+                // guard again after one, is left as `.unauthorized` here (the
+                // hook names the password check). The session has ended, and
+                // no password was checked: sign in again, as on the deletion
+                // path. Not `logoutIfUnauthorized`: signing out from inside
+                // this dialog would wipe an anonymous account's number without
+                // the sign-out confirmation's "save your number" warning.
+                deleteHoldError = DeletionStepUpFailure.sessionEnded.userMessage
+            } catch {
+                // Not `logoutIfUnauthorized`: a 401 here is the password check
+                // answering (as for `deleteAccount`), not the session dying.
+                if Self.httpStatus(of: error) == 401 {
+                    deleteError = "Incorrect password"
+                } else {
+                    deleteHoldError = Self.mapHoldError(error)
+                    // The answer may have been lost on the way: the banner tells.
+                    await reloadPendingDeletion()
+                }
+            }
+            isDeleting = false
+        }
+    }
+
+    /// A filed hold: the banner carries it; the dialog closes (`deletionHoldFiled`).
+    /// `filedHere` only for this session's own 202 (MR-179 hold origin): a 409
+    /// or a list read names a hold that may come from the website or another
+    /// device, which this app's sign-out may not cancel.
+    private func showDeletionHold(_ pending: PendingDeletion, filedHere: Bool) {
+        // Review of #632 (L2, Android #623): an answer naming a hold this
+        // session already cancelled is late, not a new hold. The list
+        // decides; nothing is claimed and the dialog stays as it is.
+        guard heldDeletions.show(filedHere ? .filed(pending) : .alreadyPending(pending)) else {
+            refreshPendingDeletion()
+            return
+        }
+        pendingDeletionError = nil
+        deleteError = nil
+        deleteHoldError = nil
+        deletionHoldFiled = true
+    }
+
+    /// ProfileView closed the dialog for a filed hold.
+    func acknowledgeDeletionHold() {
+        deletionHoldFiled = false
+    }
+
+    /// MR-179 (hold origin): every read, write and cancel of the held deletion
+    /// goes through `HeldDeletionController` (read ordering, the single cancel
+    /// in flight, the keychain copy of the id this session filed).
+    /// `heldDeletion` and `isCancellingPendingDeletion` mirror it for the views.
+    /// Built first thing in `init` (`makeHeldDeletions`), never nil after.
+    private var heldDeletions: HeldDeletionController!
+
+    private func makeHeldDeletions() -> HeldDeletionController {
+        let api = self.api
+        let controller = HeldDeletionController(
+            server: HeldDeletionController.Server(
+                list: { try await api.pendingDeletion() },
+                cancel: { id in try await api.cancelPendingChange(id: id) },
+                // MR-2589 (owner 2026-11-24, "never refresh at sign-out"): the
+                // Sign Out flow's read and cancel-first go once, with the
+                // access token on file read here (before the wipe), never
+                // through a refresh.
+                listForSignOut: { try await api.pendingDeletionForSignOut(bearer: api.storedAccessToken) },
+                cancelForSignOut: { id in
+                    try await api.cancelPendingChangeForSignOut(id: id, bearer: api.storedAccessToken)
+                }),
+            store: keychain,
+            endsSession: { [weak self] error in self?.logoutIfUnauthorized(error) ?? false },
+            isSignedIn: { [weak self] in self?.isLoggedIn ?? false })
+        controller.onChange = { [weak self, weak controller] in
+            guard let self, let controller else { return }
+            if heldDeletion != controller.record { heldDeletion = controller.record }
+            if isCancellingPendingDeletion != controller.isCancelling {
+                isCancellingPendingDeletion = controller.isCancelling
+            }
+            if heldDeletionListAnswered != controller.listAnswered {
+                heldDeletionListAnswered = controller.listAnswered
+            }
+        }
+        return controller
+    }
+
+    /// MR-179: re-read the deletion on hold. Called when Profile opens, when
+    /// the app becomes active and after a number rotation. A hold the server
+    /// cancelled by itself (sign-out elsewhere, number rotation, a password or
+    /// 2FA change) or swept simply leaves the list: no error. A failure keeps
+    /// what is shown; a definitive 401 is the ordinary sign-out, never taken
+    /// for a deletion. Skipped while a cancel is in flight, whose own answer
+    /// decides. An answer older than one already applied is dropped.
+    func refreshPendingDeletion() {
+        guard isLoggedIn, !isCancellingPendingDeletion else { return }
+        pendingDeletionTask?.cancel()
+        pendingDeletionTask = Task { [weak self] in
+            await self?.reloadPendingDeletion()
+        }
+    }
+
+    /// True when what is known is at least as fresh as the server's answer.
+    @discardableResult
+    private func reloadPendingDeletion() async -> Bool {
+        await heldDeletions.read()
+    }
+
+    /// MR-179 (hold origin): the list read a sign-out confirmation waits for
+    /// (`SignOutHold.check`, and the read after `prepareSignOut`'s
+    /// cancel-first). True when the server answered. MR-2589 (owner
+    /// 2026-11-24, "never refresh at sign-out"): sent once, never through a
+    /// refresh, and not sent without a usable access token, which reads as
+    /// "could not check".
+    func readHeldDeletionForSignOut() async -> Bool {
+        await heldDeletions.read(forSignOut: true)
+    }
+
+    /// The ordinary read, awaited (a 401 may refresh), after "Cancel deletion"
+    /// in a sign-out confirmation: the user stays signed in for that, as on
+    /// Desktop #475 (`cancelHeldDeletion(hold.id)` and its re-read).
+    func readHeldDeletion() async -> Bool {
+        await reloadPendingDeletion()
+    }
+
+    /// MR-179: cancel the deletion on hold (the Profile banner), then read the
+    /// list again. A 404 means it is already gone (cancelled elsewhere, or
+    /// applied). Once the cancel went through, a list read still in flight is
+    /// dropped, so it cannot bring the hold back.
+    func cancelPendingDeletion() {
+        guard let pending = pendingDeletion, !isCancellingPendingDeletion else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            switch await cancelHeldDeletion(id: pending.id) {
+            case .cancelled, .alreadyGone:
+                refreshPendingDeletion()
+            case .failed, .sessionEnded:
+                break
+            }
+        }
+    }
+
+    /// The same cancel, awaited: the sign-out confirmations' "Cancel deletion"
+    /// and, `forSignOut`, the cancel a sign-out makes first for a hold filed
+    /// here (`SignOutHold.prepareSignOut`). One at a time: a second call for
+    /// the same id waits for the first. Only `.cancelled` / `.alreadyGone` are
+    /// the server's word that the hold is gone. The caller reads the list again.
+    /// Capped at `HeldDeletionController.cancelCap` (MR-2389 R2).
+    ///
+    /// MR-2389 (R3): a list read already in flight is left alone until the
+    /// cancel SUCCEEDS. If the cancel fails, that read's answer still stands
+    /// (as Android #623); once it succeeds, the read is stale and dropped.
+    ///
+    /// MR-2589 (owner 2026-11-24, "never refresh at sign-out"): `forSignOut`
+    /// sends it once, never through a refresh, and not without a usable
+    /// access token (then it failed, and the sign-out stops). "Cancel
+    /// deletion" keeps the ordinary path: the user stays signed in for it.
+    func cancelHeldDeletion(id: String, forSignOut: Bool = false) async -> HeldDeletionCancelOutcome {
+        pendingDeletionError = nil
+        let outcome = await heldDeletions.cancel(id: id, forSignOut: forSignOut)
+        switch outcome {
+        case .cancelled, .alreadyGone:
+            pendingDeletionTask?.cancel()
+        case .failed(let message):
+            pendingDeletionError = message
+        case .sessionEnded:
+            break
+        }
+        return outcome
+    }
+
+    private static let holdFailedMessage = "Nothing was deleted. Please try again."
+
+    /// The hold's failures: like `mapDeleteError`, but a 5xx or an unknown
+    /// failure says plainly that nothing was deleted.
+    private static func mapHoldError(_ error: Error) -> String {
+        if let status = httpStatus(of: error), status >= 500 { return holdFailedMessage }
+        let mapped = mapDeleteError(error)
+        let generic = mapped == DeletionCopy.failed(status: nil) || mapped == DeletionCopy.nothingSent
+        return generic ? holdFailedMessage : mapped
     }
 
     /// App-shell reset hook, fired at the END of every local sign-out
@@ -315,11 +641,19 @@ final class AuthViewModel: ObservableObject {
     init(api: APIClient = .shared, keychain: KeychainService = .shared) {
         self.api = api
         self.keychain = keychain
+        // MR-179 (hold origin): every other stored property has its default,
+        // so the controller's closures may capture self (weakly) from here.
+        heldDeletions = makeHeldDeletions()
 
-        // MR-1729: move the app's own items (tokens, ids, the BirdoPQ key) out
-        // of the group the PacketTunnel extension can read, before anything
-        // below reads them. Lossless and idempotent: whatever cannot move now
-        // stays readable where it is and moves on a later launch.
+        // MR-703 / MR-1742: delete the legacy BirdoPQ keypair item BEFORE the
+        // migration below, which would otherwise re-write it into the host
+        // group on every launch (`HostKeychainItem.allCases`). Idempotent.
+        BirdoPQManager.shared.purgeLegacyKeypair()
+
+        // MR-1729: move the app's own items (tokens, ids) out of the group the
+        // PacketTunnel extension can read, before anything below reads them.
+        // Lossless and idempotent: whatever cannot move now stays readable
+        // where it is and moves on a later launch.
         keychain.migrateHostOnlyItems()
 
         // MR-1726: a fresh install signs out the session a previous install
@@ -349,7 +683,11 @@ final class AuthViewModel: ObservableObject {
         // Cold-start routing from local tokens only: logged in iff either
         // stored JWT is unexpired. Unparseable = expired (fail-safe). Never on
         // a previous install's session that a failed clean-up left behind.
+        // #671 review (MR-2580): nor on a refresh token a rotation spent and
+        // could not replace (`SessionTokenVault`): it is never presented, and
+        // the session is signed out here, locally, with no request.
         let sessionLive = !install.storedSessionUnusable
+            && !keychain.storedRefreshTokenIsSpent
             && (Self.isTokenLive(keychain.accessToken) || Self.isTokenLive(keychain.refreshToken))
         // A signed-in session is no longer grandfathered into consent: it
         // used to set `gdpr_consented` here, which made a signed-in user
@@ -361,6 +699,9 @@ final class AuthViewModel: ObservableObject {
         if sessionLive {
             isLoggedIn = true
             userEmail = keychain.userEmail
+            // MR-179 (hold origin): the hold this session filed, if any. Shown
+            // as filed here only once a list read names the same hold.
+            heldDeletions.restore()
             if RootRoute.decide(hasConsented: storedConsent, consentDeferred: storedDeferral) == .shell {
                 Task { [weak self] in
                     await self?.hydrateOnColdStart()
@@ -378,7 +719,7 @@ final class AuthViewModel: ObservableObject {
             // account number included (#485 review): `clear()` alone kept
             // `anonymous_id`, a signed-out device's copy of a previous
             // account's number.
-            if keychain.accessToken != nil || keychain.refreshToken != nil {
+            if keychain.accessToken != nil || keychain.refreshToken != nil || keychain.storedRefreshTokenIsSpent {
                 LocalSignOut.wipe(keychain)
             }
         }
@@ -918,10 +1259,14 @@ final class AuthViewModel: ObservableObject {
                 error = "Your account was created, but this device could not store the session. Sign in with the account number you just saved."
                 return
             }
+            sessionEpoch &+= 1
             AnonymousNumberRecord.recordSignIn(anonymous: true, number: minted, in: keychain)
             keychain.setSignedInWithApple(false)
             isLoggedIn = true
             Task { [weak self] in
+                // L1: a new session owes nothing to the last one's refresh
+                // wait, before its first request.
+                await self?.api.beginSession()
                 if let profile = try? await self?.api.fetchProfile() {
                     self?.applyProfile(profile)
                 }
@@ -1042,18 +1387,45 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
+    /// MR-1771 / MR-2500: the app came to the foreground (ContentView's
+    /// `scenePhase == .active`). A token refresh the server held (429) or
+    /// that is backing off (403, 5xx, no answer) is retried now if its wait
+    /// is over, never sooner and never on a timer
+    /// (`APIClient.retryHeldRefresh`). Only a 401 signs out, here as anywhere.
+    func retryHeldRefresh() async {
+        guard isLoggedIn else { return }
+        do {
+            try await api.retryHeldRefresh()
+        } catch {
+            logoutIfUnauthorized(error)
+        }
+    }
+
     // MARK: - Logout / Session Expiry
 
     /// Sign out. ORDER IS LOAD-BEARING for callers: run
-    /// `VpnViewModel.disconnect()` BEFORE this — logout wipes the shared
-    /// keychain the tunnel extension reads. Server-side revocation is
-    /// best-effort and never blocks the local wipe.
-    func logout() {
-        let token = keychain.accessToken
-        if token != nil {
+    /// `VpnViewModel.disconnectForSignOut()` (or `disconnect()`) BEFORE this
+    /// — logout wipes the shared keychain the tunnel extension reads.
+    /// Server-side revocation is best-effort and never blocks the local wipe.
+    ///
+    /// MR-2532: both tokens are read before the wipe, and the server half
+    /// (`APIClient.signOut`) presents the refresh token whenever the access
+    /// token cannot end the session. It never refreshes.
+    ///
+    /// MR-2613 (D-3, review of #666): `release` is the peer release
+    /// `disconnectForSignOut` returned. It is sent FIRST, in the same detached
+    /// task as the server half and bounded at
+    /// `SignOutRevocation.peerReleaseTimeout`, so the bearer sign-out cannot
+    /// revoke the session the release presents. Neither holds the wipe up.
+    func logout(releasing release: SignOutRelease? = nil) {
+        let tokens = SignOutTokens(accessToken: keychain.accessToken, refreshToken: keychain.refreshToken)
+        if release != nil || tokens.accessToken != nil || tokens.refreshToken != nil {
             let api = self.api
             Task.detached {
-                await api.logout(bearerToken: token)
+                if let release {
+                    await api.releasePeerForSignOut(keyId: release.keyId, bearer: release.bearer)
+                }
+                await api.signOut(tokens)
             }
         }
         completeLocalLogout()
@@ -1067,13 +1439,26 @@ final class AuthViewModel: ObservableObject {
     @discardableResult
     func logoutIfUnauthorized(_ error: Error) -> Bool {
         guard case APIError.unauthorized = error else { return false }
+        // MR-2581 (I5 of the #653 review): only the session that died is
+        // signed out. A pair stored after its 401 (a number rotation's
+        // commit, a sign-in) is a session that 401 said nothing about.
+        guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
             completeLocalLogout()
         }
         return true
     }
 
+    /// MR-2581: which session this app is in, counted on the main actor. A
+    /// sign-out and every sign-in start a new one, synchronously, before
+    /// anything else. A number rotation stores its pair only if the session it
+    /// sent its confirm from is still the current one
+    /// (`AnonNumberRotationCommit`). APIClient's own generation cannot fence
+    /// that: a sign-out bumps it later, from a Task.
+    private(set) var sessionEpoch: UInt64 = 0
+
     private func completeLocalLogout() {
+        sessionEpoch &+= 1
         // Keychain keeps `device_id` (stable device identity) — everything else
         // goes, the anonymous account number too, as on Android
         // (`TokenManager.clearAll()`): no signed-out screen reads it, and a
@@ -1086,8 +1471,8 @@ final class AuthViewModel: ObservableObject {
         // belt-and-braces generation guard for writes that already read it.
         let api = self.api
         Task { await api.invalidateSession() }
-        // AUDIT-C1: drop the persisted ML-KEM-1024 client identity so the
-        // next user gets a fresh PQ keypair instead of inheriting this one.
+        // MR-703: wipe any in-flight per-connect ML-KEM-1024 pair and delete the
+        // legacy Keychain item an older build kept (no key is stored any more).
         BirdoPQManager.shared.resetPersistedKeypair()
         // Audit 2026-09-29, D-13: the persisted VPN profile must not keep this
         // session's heartbeat credentials (token reference, legacy token, key
@@ -1110,9 +1495,22 @@ final class AuthViewModel: ObservableObject {
         deleteError = nil
         deleteRequiresTwoFactor = false
         deleteTwoFactorCode = ""
+        deleteRequiresAccountNumber = false
+        deleteAccountNumber = ""
+        deleteRequiresEmailCode = false
+        deleteEmailCode = ""
+        deleteEmailCodeSentTo = nil
         deleteNotice = nil
-        deletionAppleCode = nil
-        deletionAppleStepDone = false
+        deletionApple.clear()
+        // MR-179: a hold belongs to the account that filed it, and "filed
+        // here" to this session (the keychain copy went with the wipe above).
+        pendingDeletionTask?.cancel()
+        heldDeletions.endSession()
+        pendingDeletionError = nil
+        deleteHoldError = nil
+        isCancellingPendingDeletion = false
+        heldDeletionListAnswered = false
+        deletionHoldFiled = false
         isLoading = false
         isDeleting = false
         selectedTab = .email
@@ -1159,37 +1557,129 @@ final class AuthViewModel: ObservableObject {
             }
             twoFactorCode = deleteTwoFactorCode.trimmingCharacters(in: .whitespaces)
         }
+        // MR-179: a whole number / code, or nothing is sent.
+        var accountNumber: String?
+        if deleteRequiresAccountNumber {
+            let typed = AccountDeletion.digitsOnly(deleteAccountNumber)
+            // Optional until the server enforces it, but never half a number.
+            if deleteStepUpEnforced || !typed.isEmpty {
+                guard AccountDeletion.isCompleteAccountNumber(deleteAccountNumber) else {
+                    deleteError = "The account number is 24 digits."
+                    return
+                }
+                accountNumber = typed
+            }
+        }
+        var emailCode: String?
+        if deleteRequiresEmailCode {
+            let typed = AccountDeletion.digitsOnly(deleteEmailCode)
+            if deleteStepUpEnforced || !typed.isEmpty {
+                guard AccountDeletion.isCompleteEmailCode(deleteEmailCode) else {
+                    deleteError = "The code is 6 digits."
+                    return
+                }
+                emailCode = typed
+            }
+        }
         isDeleting = true
         deleteError = nil
-        Task { [weak self, twoFactorCode] in
+        Task { [weak self, twoFactorCode, accountNumber, emailCode] in
             guard let self else { return }
             // Owner item 97: Apple first, so the code is fresh when it is sent.
             guard await runAppleReauthStepIfNeeded() else {
                 isDeleting = false
                 return
             }
+            // MR-2627 (birdo-web #987): the proof goes out ONCE. The app cannot
+            // tell whether this request gets its nonce spent, so the next
+            // attempt fetches a new nonce and asks Apple again.
+            let apple = deletionApple.takeForSending()
             do {
                 let stillBilling = try await api.deleteAccount(password: password,
                                                                twoFactorCode: twoFactorCode,
-                                                               appleAuthorizationCode: deletionAppleCode)
+                                                               appleAuthorizationCode: apple?.authorizationCode,
+                                                               accountNumber: accountNumber,
+                                                               emailCode: emailCode,
+                                                               appleIdentityToken: apple?.identityToken,
+                                                               appleNonce: apple?.nonce)
                 finishConfirmedDeletion(stillBilling: stillBilling, tearDownTunnel: tearDownTunnel)
-            } catch let refusal as DeletionRefusal {
-                // Owner item 85. Nothing was deleted; the user stays as they were.
-                deleteRequiresTwoFactor = true
-                switch refusal {
-                case .twoFactorRequired:
-                    // The first ask is not an error — the dialog explains it
-                    // beside the new field. Asked again WITH a code, say so.
-                    deleteError = twoFactorCode == nil
-                        ? nil
-                        : "Enter the 6-digit code from your authenticator app, or a backup code."
-                case .twoFactorInvalid:
-                    deleteError = "That code is not valid. Check it and try again."
-                }
-            } catch let error where AccountDeletion.outcomeIsUnknown(error) {
-                await resolveUnknownDeletionOutcome(tearDownTunnel: tearDownTunnel)
             } catch {
-                self.deleteError = Self.mapDeleteError(error)
+                // Review of #616: one pinned routing (AccountDeletion.route),
+                // a hold before the lost-answer check.
+                switch AccountDeletion.route(error) {
+                case .refusal(let refusal):
+                    // Owner item 85. Nothing was deleted; the user stays as they were.
+                    switch refusal {
+                    case .twoFactorRequired:
+                        deleteRequiresTwoFactor = true
+                        // The first ask is not an error — the dialog explains it
+                        // beside the new field. Asked again WITH a code, say so.
+                        deleteError = twoFactorCode == nil
+                            ? nil
+                            : "Enter the 6-digit code from your authenticator app, or a backup code."
+                    case .twoFactorInvalid:
+                        deleteRequiresTwoFactor = true
+                        deleteError = "That code is not valid. Check it and try again."
+                    // MR-179: the step-up. The first ask for a factor is not an
+                    // error (its field appears); a wrong one says so.
+                    case .accountNumberRequired:
+                        deleteStepUpEnforced = true
+                        deleteRequiresAccountNumber = true
+                        deleteError = accountNumber == nil
+                            ? nil
+                            : "The account number is 24 digits."
+                    case .accountNumberInvalid:
+                        deleteRequiresAccountNumber = true
+                        deleteError = "That account number is not the number of this account."
+                    case .emailCodeRequired:
+                        deleteStepUpEnforced = true
+                        deleteRequiresEmailCode = true
+                        deleteError = emailCode == nil
+                            ? nil
+                            : "Enter the code we emailed you to delete your account."
+                    case .emailCodeInvalid:
+                        deleteRequiresEmailCode = true
+                        deleteError = "That code is not valid or has expired. Request a new code."
+                    case .appleReauthRequired, .appleReauthInvalid:
+                        // Run Sign in with Apple again on the next tap, with a
+                        // NEW nonce (MR-2627), even after a cancelled sheet. The
+                        // server asked for the identity token: the nonce path
+                        // from now on (M2), whatever the preflight said.
+                        deletionApple.requireIdentityToken()
+                        deletionApple.reset()
+                        deleteError = "Sign in with Apple again to delete your account. Tap Delete My Account to continue."
+                    }
+                case .held(let pending):
+                    // MR-179: the server held this deletion instead (202). Not a
+                    // deletion: nothing is torn down; the banner shows the hold.
+                    // Not marked filed here (MR-179 hold origin): this request
+                    // did not ask for a hold, so this answer is unexpected and
+                    // the sign-out text stays the one that is true for a hold
+                    // from anywhere.
+                    if let pending {
+                        showDeletionHold(pending, filedHere: false)
+                    } else {
+                        await reloadPendingDeletion()
+                        if let listed = pendingDeletion {
+                            showDeletionHold(listed, filedHere: false)
+                        } else {
+                            // Review of #616: never a silent dialog.
+                            deleteError = Self.holdFailedMessage
+                        }
+                    }
+                case .outcomeUnknown:
+                    await resolveUnknownDeletionOutcome(tearDownTunnel: tearDownTunnel)
+                case .failed:
+                    // Review of #688, D1: after a declined sheet, a server that
+                    // cannot confirm the account without Apple gets the sheet
+                    // offered again on the next tap, and says so.
+                    if let failure = error as? DeletionStepUpFailure, deletionApple.offerAppleAgain(after: failure) {
+                        deleteNotice = nil
+                        self.deleteError = DeletionAppleCopy.appleNeeded
+                    } else {
+                        self.deleteError = Self.mapDeleteError(error)
+                    }
+                }
             }
             self.isDeleting = false
         }
@@ -1201,37 +1691,108 @@ final class AuthViewModel: ObservableObject {
         guard !isDeleting else { return }
         deleteRequiresTwoFactor = false
         deleteTwoFactorCode = ""
+        deleteRequiresAccountNumber = false
+        deleteAccountNumber = ""
+        deleteRequiresEmailCode = false
+        deleteStepUpEnforced = false
+        deleteEmailCode = ""
+        deleteEmailCodeSentTo = nil
         deleteError = nil
+        deleteHoldError = nil
         deleteNotice = nil
-        deletionAppleCode = nil
-        deletionAppleStepDone = false
+        deletionApple.clear()
     }
 
     /// Owner item 97: re-authenticate with Sign in with Apple and keep the
-    /// fresh `authorizationCode` for the deletion request.
+    /// fresh proof (`authorizationCode`, identity token, nonce) for the next
+    /// deletion request.
     ///
-    /// - Returns: true to go on and send the request now. False when the user
-    ///   cancelled Apple's sheet or Apple failed: the dialog then shows a short
-    ///   note, and the NEXT tap deletes without the code. Proceeding straight
-    ///   after a cancel would turn "cancel" into "delete".
+    /// MR-2627 (birdo-web #987): for an account whose factor is `apple_reauth`
+    /// (the preflight says so, or the server asked), the nonce is the
+    /// SERVER's. `DeletionAppleFlow` asks `POST /api/v1/gdpr/delete/apple-nonce`
+    /// for it FIRST, then shows Apple's sheet with its SHA-256. If that request
+    /// fails there is no sheet and nothing is sent: the error shows, and the
+    /// next tap asks again. A nonce made on the device is never used: the
+    /// server refuses it.
+    ///
+    /// Review of #688, M2: every other Apple account takes the code path:
+    /// Apple's sheet with NO nonce, and only the `authorizationCode` is sent, as
+    /// iOS 1.4.40 does. No nonce request can block those accounts, and no
+    /// code-path request carries a nonce.
+    ///
+    /// - Returns: true to go on and send the request now. False when the
+    ///   nonce request failed, the user cancelled Apple's sheet or Apple
+    ///   failed: the dialog then says so (`DeletionAppleCopy`). After a cancel
+    ///   or an Apple failure the NEXT tap offers the sheet again for an
+    ///   account the server asks Apple of, and goes without it for any other
+    ///   (D1). Proceeding straight after a cancel would turn "cancel" into
+    ///   "delete".
     private func runAppleReauthStepIfNeeded() async -> Bool {
-        guard offersAppleReauthForDeletion, !deletionAppleStepDone else { return true }
-        deletionAppleStepDone = true
+        // MR-179: also when the preflight says `apple_reauth`, so a refusal
+        // cannot loop on an account the device-side heuristic does not know.
+        // Review of #688, D3: and when the server asked for Apple
+        // (`apple_reauth_*`), even if neither knows the account is Apple's.
+        let needsApple = offersAppleReauthForDeletion || deletionPreflight?.stepUp?.needsAppleReauth == true
+            || deletionApple.identityTokenRequired
+        guard deletionApple.needsStep(appleWanted: needsApple) else { return true }
+        let api = self.api
+        let apple = AppleSignInService.shared
+        let preflightNeedsAppleReauth = deletionPreflight?.stepUp?.needsAppleReauth == true
+        // The server asks this account for Apple: a cancel does not decline (D1).
+        let appleRequired = deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth)
+        let outcome: DeletionAppleFlow.Outcome
         do {
-            if let code = try await AppleSignInService.shared.authorizationCodeForAccountDeletion() {
-                deletionAppleCode = code
-                deleteNotice = nil
-                return true
+            if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {
+                // The identity-token path: the server's nonce, then the sheet.
+                outcome = try await DeletionAppleFlow.run(
+                    fetchNonce: { try await api.deletionAppleNonce() },
+                    presentApple: { hashedNonce in
+                        try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
+                    }
+                )
+            } else {
+                // The code path: the sheet with no nonce, the code alone.
+                outcome = await DeletionAppleFlow.runWithoutNonce(
+                    presentApple: { try await apple.authorizationCodeForAccountDeletion() }
+                )
             }
-            deleteNotice = "Sign in with Apple was cancelled. You can still delete your account: tap "
-                + "Delete My Account again. Then remove BirdoVPN under Sign in with Apple in your "
-                + "Apple ID settings."
         } catch {
-            deleteNotice = "Sign in with Apple is unavailable right now. You can still delete your "
-                + "account: tap Delete My Account again. Then remove BirdoVPN under Sign in with "
-                + "Apple in your Apple ID settings."
+            // Review of #688, D2: the step-up is not enforced and the nonce
+            // route could not answer (no #987, or a 5xx): the code path, as
+            // iOS 1.4.40 deletes. Otherwise no server nonce means no sheet,
+            // nothing sent, and never a local nonce.
+            let enforced = deletionPreflight?.stepUp?.enforced
+            guard DeletionAppleFlow.mayFallBackWithoutNonce(after: error, enforced: enforced) else {
+                deletionApple.reset()
+                deleteNotice = nil
+                deleteError = Self.mapAppleNonceError(error)
+                return false
+            }
+            outcome = await DeletionAppleFlow.runWithoutNonce(
+                presentApple: { try await apple.authorizationCodeForAccountDeletion() }
+            )
+        }
+        deletionApple.record(outcome, appleRequired: appleRequired)
+        switch outcome {
+        case .proof:
+            deleteNotice = nil
+            return true
+        case .cancelled:
+            deleteNotice = DeletionAppleCopy.cancelled(appleRequired: appleRequired)
+        case .appleFailed:
+            deleteNotice = DeletionAppleCopy.appleFailed(appleRequired: appleRequired)
         }
         return false
+    }
+
+    /// MR-2627: why the deletion's Apple step could not start. Nothing was
+    /// deleted, and no nonce was made on the device instead.
+    private static func mapAppleNonceError(_ error: Error) -> String {
+        if let failure = error as? DeletionAppleNonceFailure { return failure.userMessage }
+        // The session renewal itself was refused (the refresh token is dead).
+        if case APIError.unauthorized = error { return DeletionAppleNonceFailure.signInAgain.userMessage }
+        if error is URLError { return "Unable to reach server. Check your connection. Nothing was deleted." }
+        return DeletionAppleNonceFailure.unavailable.userMessage
     }
 
     /// The server confirmed the erasure: NOW the tunnel goes down, then the
@@ -1320,6 +1881,11 @@ final class AuthViewModel: ObservableObject {
             error = "Could not securely store your session. Please try again."
             return false
         }
+        // MR-2581: a new session, synchronously, before the await below.
+        sessionEpoch &+= 1
+        // L1 (review of #653): a refresh wait, backoff or retry the previous
+        // session earned is not this one's, with or without a sign-out first.
+        await api.beginSession()
         switch context {
         case .anonymousLogin, .anonymousCreate:
             // #485 review: with no number for THIS account (a registration
@@ -1335,6 +1901,9 @@ final class AuthViewModel: ObservableObject {
         // replaced by any other method), so deletion knows to re-authenticate
         // with Apple. /auth/me does not say whether an account is Apple-linked.
         keychain.setSignedInWithApple(context == .apple)
+        // MR-179 (hold origin): a new session has filed nothing, whatever an
+        // earlier one left in the keychain.
+        heldDeletions.startSession()
         // Hydration — login NEVER blocks on the profile call: a failure still
         // lands on Home with `user == nil`.
         if let profile = try? await api.fetchProfile() {
@@ -1488,6 +2057,7 @@ final class AuthViewModel: ObservableObject {
         // MR-2220: the server's own sentence, with no "Login failed:" prefix and
         // no substring re-mapping.
         if let refused = error as? RegistrationRefusedError { return refused.message }
+        if let unverified = error as? EmailNotVerifiedError { return unverified.message }
         // SSOService errors already carry their exact user-facing copy.
         if let sso = error as? SSOService.SSOError {
             return sso.errorDescription ?? fallback
@@ -1607,42 +2177,55 @@ final class AuthViewModel: ObservableObject {
         return "Login failed: \(msg)"
     }
 
-    /// Deletion-dialog error mapping (spec §7).
+    /// Deletion-dialog error mapping (spec §7). Review of #688, N1: every
+    /// sentence says "Nothing was deleted" where that is certain
+    /// (`DeletionCopy`): a 4xx or 503 answer, or a request that never left.
     private static func mapDeleteError(_ error: Error) -> String {
+        // MR-2627: a 429 with its wait, a 503 `step_up_unavailable`, the
+        // handler's own 401 (M1), a stale token on a deletion that carried the
+        // nonce. Nothing was deleted.
+        if let failure = error as? DeletionStepUpFailure { return failure.userMessage }
+        if let failure = error as? DeletionAppleNonceFailure { return failure.userMessage }
         if let api = error as? APIError {
             switch api {
             case .serverMessage(let msg, let status):
                 // 429 by STATUS first: the two-factor limiter (owner item 85)
                 // answers with copy of its own, which must not fall through to
                 // the generic failure.
-                if status == 429 { return "Too many attempts. Please wait a moment." }
-                if msg.lowercased().contains("password") { return "Incorrect password" }
+                if status == 429 { return DeletionCopy.tooManyAttempts }
+                if msg.lowercased().contains("password") { return DeletionCopy.incorrectPassword }
                 if msg.contains("429") || msg.lowercased().contains("too many") {
-                    return "Too many attempts. Please wait a moment."
+                    return DeletionCopy.tooManyAttempts
                 }
-                return "Account deletion failed. Please try again."
+                return DeletionCopy.failed(status: status)
             case .serverRefusal(let msg, let status, _, _):
-                if status == 401 { return "Incorrect password" }
-                if status == 429 { return "Too many attempts. Please wait a moment." }
-                if (msg ?? "").lowercased().contains("password") { return "Incorrect password" }
-                return "Account deletion failed. Please try again."
+                if status == 401 { return DeletionCopy.incorrectPassword }
+                if status == 429 { return DeletionCopy.tooManyAttempts }
+                if (msg ?? "").lowercased().contains("password") { return DeletionCopy.incorrectPassword }
+                return DeletionCopy.failed(status: status)
             case .unauthorized:
-                return "Incorrect password"
+                return DeletionCopy.incorrectPassword
             case .httpError(let code):
-                if code == 401 { return "Incorrect password" }
-                if code == 429 { return "Too many attempts. Please wait a moment." }
-                return "Account deletion failed. Please try again."
-            case .invalidURL, .invalidResponse, .quantumKeyUnavailable, .unknownRequestField:
+                if code == 401 { return DeletionCopy.incorrectPassword }
+                if code == 429 { return DeletionCopy.tooManyAttempts }
+                return DeletionCopy.failed(status: code)
+            case .invalidURL, .quantumKeyUnavailable, .unknownRequestField:
+                // Nothing was sent, or the server refused the request (400).
                 // quantumKeyUnavailable cannot arise from account deletion — it is
                 // raised only on the VPN connect path — but the switch is
                 // exhaustive, so it is handled explicitly rather than via a
                 // `default` that would silently swallow future cases here too.
-                return "Account deletion failed. Please try again."
+                return DeletionCopy.nothingSent
+            case .invalidResponse:
+                // An answer that is not HTTP: the outcome is not known.
+                return DeletionCopy.failed(status: nil)
             }
         }
         if error is URLError {
-            return "Unable to reach server. Check your connection."
+            // Only the errors that prove the request never left get here
+            // (AccountDeletion.route sends the lost answers elsewhere).
+            return DeletionCopy.unreachable
         }
-        return "Account deletion failed. Please try again."
+        return DeletionCopy.failed(status: nil)
     }
 }

@@ -36,6 +36,17 @@ import UIKit
 /// destroy the replay protection, because the comparison then either always
 /// fails or is checking a value an attacker already holds. That is why the two
 /// directions are named explicitly below rather than left to a variable name.
+///
+/// An account DELETION is different (MR-2627, birdo-web #987): the raw nonce
+/// is never made here. For an account whose factor is `apple_reauth` the
+/// server issues it to the session, single use, and
+/// `credentialForAccountDeletion(hashedNonce:)` only puts its hash on Apple's
+/// request; every other Apple account uses `authorizationCodeForAccountDeletion()`,
+/// with no nonce at all (`DeletionAppleFlow`, DeletionAppleNonce.swift).
+///
+/// macOS (review of #688, I1): `presentationAnchor` hands Apple a bare
+/// `ASPresentationAnchor()` there, as at sign-in. Checked on a Mac TestFlight
+/// build before release; not changed here.
 @MainActor
 final class AppleSignInService: NSObject {
     static let shared = AppleSignInService()
@@ -116,11 +127,17 @@ final class AppleSignInService: NSObject {
     /// app offering both Sign in with Apple and account deletion. Nothing is
     /// sent to Birdo from here.
     ///
+    /// Review of #688, M2: this is the deletion's CODE path, for every Apple
+    /// account whose step-up factor is not `apple_reauth` (`DeletionAppleFlow
+    /// .runWithoutNonce`). The request carries NO nonce, so the id_token Apple
+    /// returns for the code carries none either, as with iOS 1.4.40.
+    ///
     /// - Returns: the code, or nil when the user cancelled Apple's sheet.
     /// - Throws: any other Apple failure (no Apple ID on the device, an Apple
     ///   outage, a credential without a code).
     func authorizationCodeForAccountDeletion() async throws -> String? {
-        // No scopes: the name and email are not wanted, only the code.
+        // No scopes: the name and email are not wanted, only the code. No
+        // nonce: the code path never carries one.
         let request = ASAuthorizationAppleIDProvider().createRequest()
 
         let controller = ASAuthorizationController(authorizationRequests: [request])
@@ -143,6 +160,44 @@ final class AppleSignInService: NSObject {
             throw AppleSignInError.noAuthorizationCode
         }
         return code
+    }
+
+    /// Like `authorizationCodeForAccountDeletion`, with the identity token too,
+    /// minted for `hashedNonce`.
+    ///
+    /// MR-2627 (birdo-web #987): `hashedNonce` is the SHA-256 (lowercase hex)
+    /// of the single-use nonce the SERVER issued to this session
+    /// (`DeletionAppleNonce.appleRequestNonce`, through `DeletionAppleFlow`,
+    /// which fetches it first). Never a nonce made here: the server refuses any
+    /// nonce it did not issue. The raw nonce goes to the backend as
+    /// `appleNonce`. Nothing is sent to Birdo from here.
+    ///
+    /// - Returns: nil when the user cancelled Apple's sheet.
+    func credentialForAccountDeletion(hashedNonce: String) async throws -> DeletionAppleCredential? {
+        let request = ASAuthorizationAppleIDProvider().createRequest()
+        // HASHED to Apple: the server's nonce, hashed by the caller.
+        request.nonce = hashedNonce
+
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        controller.delegate = self
+        controller.presentationContextProvider = self
+
+        let authorization: ASAuthorization? = try await withCheckedThrowingContinuation { cont in
+            self.continuation = cont
+            controller.performRequests()
+        }
+        guard let authorization else { return nil }
+
+        guard
+            let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+            let codeData = credential.authorizationCode,
+            let code = String(data: codeData, encoding: .utf8),
+            !code.isEmpty
+        else {
+            throw AppleSignInError.noAuthorizationCode
+        }
+        let token = credential.identityToken.flatMap { String(data: $0, encoding: .utf8) }
+        return DeletionAppleCredential(authorizationCode: code, identityToken: token)
     }
 
     // MARK: - Nonce

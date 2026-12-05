@@ -103,10 +103,10 @@ class DataplaneFaultReportingTest {
         "VpnNotificationManager.kt" to
             "builds and posts notifications; its one catch is a failed notification post, " +
             "which changes nothing about whether traffic is protected",
-        "BirdoPqKeyStore.kt" to
-            "PQ key persistence. Both catches recover locally (keep on-disk state / delete " +
-            "partial state) and the PQ VERDICT that results is reported by BirdoPqManager, " +
-            "so reporting here would double-count one outcome",
+        "BirdoPqLegacyPurge.kt" to
+            "deletes the keypair files and Keystore keys builds before per-connect PQ keys left " +
+            "(MR-703). Its catches only keep a failed delete from throwing; it decides nothing about " +
+            "protection, and the PQ VERDICT is reported by BirdoPqManager",
         "MultiHopPolicy.kt" to
             "a pure decision table: no Android, no coroutines, no I/O, and nothing to catch. " +
             "It returns what SHOULD happen; every caller reports what DID. Reporting here " +
@@ -120,6 +120,11 @@ class DataplaneFaultReportingTest {
             "A1-034's decision table (LiveRebuildPolicy) as pure functions: nothing to catch. " +
             "VpnManager and BirdoVpnService carry the directives out and report there " +
             "(live_rebuild_* codes)",
+        "RelayRetry.kt" to
+            "MR-2492's retry rule (which relay a session moves to when its server went offline, " +
+            "and whether it may move), also MR-2595's retry after no first handshake, as pure " +
+            "functions and their counts-only log lines: no Android, no I/O, nothing to catch. " +
+            "VpnManager carries the choice out and publishes the outcome",
         "TunnelRouting.kt" to
             "D-6's routing rules (who is excluded from the tunnel, the Xray carve-out, which API " +
             "client a call uses, the socket-protect verdict) as pure functions: nothing to catch. " +
@@ -673,6 +678,8 @@ class DataplaneFaultReportingTest {
                 "connect_refused_stealth_no_endpoint",
                 "connect_refused_pq_payload_missing",
                 "connect_refused_pq_exchange_failed",
+                // MR-2597: the server's key-confirmation tag does not match.
+                "connect_refused_pq_key_mismatch",
                 "connect_refused_integrity",
                 "connect_engine_unavailable",
                 "connect_establish_refused",
@@ -1053,11 +1060,18 @@ class DataplaneFaultReportingTest {
                 "pq_derive_no_result",
                 "pq_derived_psk_wrong_size",
                 "pq_generate_keypair_threw",
-                "pq_keypair_persist_failed",
-                // MR-2117 / MR-2121: a decapsulation with a pair other than
-                // the uploaded one, and a stored pair whose halves disagree.
+                // MR-2117 / MR-703: a decapsulation with no pair from this
+                // connect's upload (nothing is stored to fall back to).
                 "pq_keypair_not_the_uploaded_one",
-                "pq_stored_public_key_mismatch_rekeyed",
+                // MR-2597: a key-confirmation tag that does not match, and one
+                // that is not a tag at all.
+                "pq_key_mismatch",
+                "pq_key_confirm_not_a_tag",
+                // MR-2674 (prep): a post-quantum reply with NO tag. Not an
+                // abort: it still connects, unchecked, as before. Counted
+                // here (the soak before the held floor needs the number),
+                // and the floor will refuse it under this same code.
+                "pq_key_confirm_missing",
             ),
         )
     }

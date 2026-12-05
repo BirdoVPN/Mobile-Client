@@ -12,6 +12,8 @@ runs:
     # The runner image sets ANDROID_NDK_HOME (the ISA gate's disassembler and
     # cargo-ndk come from it). Steps that need it fall back to the versioned
     # variable themselves rather than writing GITHUB_ENV.
+    - uses: ./.github/actions/setup-android-ndk
+
     - name: Check the Android NDK
       shell: bash
       run: |
@@ -41,8 +43,8 @@ runs:
       run: |
         set -euo pipefail
         declare -A MIN_TESTS=(
-          [rosenpass-jni]=14
-          [birdo-pq-ios]=16
+          [rosenpass-jni]=24
+          [birdo-pq-ios]=24
           [birdo-pq-server]=10
         )
         rustup component add rustfmt clippy
