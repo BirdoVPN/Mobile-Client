@@ -520,6 +520,9 @@ final class APIClient: @unchecked Sendable {
             over: self,
             otherError: { failed, afterRenewal -> Error in
                 // As every other call: a 401 after the renewal is `.unauthorized`.
+                // DeletionSend has already named the guard's 401 there
+                // (`.sessionEnded`, review of #695 L1) and the handler's other
+                // 401s, so this one is the password check: "Incorrect password".
                 if afterRenewal && failed.status == 401 { return APIError.unauthorized }
                 return APIClient.error(status: failed.status, body: failed.body)
             }
@@ -1296,11 +1299,10 @@ final class APIClient: @unchecked Sendable {
         case .replaced:
             // P2: a session other than the one this refresh renewed is stored
             // (a sign-in since). Nothing was written, and the rotated pair is
-            // never revoked: the server ends that session and the device's
-            // older sign-ins; until web #960 D1 is fixed it can also end a
-            // later sign-in that shares `signedInAt` (native SSO), so nothing
-            // is revoked while a session is stored. The caller's retry uses
-            // that session.
+            // never revoked: its revoke would end that session, its sign-in's
+            // successor and the device's older sign-ins, never a later
+            // sign-in (web #960, #992); nothing is revoked while a session is
+            // stored anyway. The caller's retry uses that session.
             return
         case .ended:
             // P2, P3 (MR-2532): the session this refresh renewed has ended (a
@@ -1322,12 +1324,14 @@ final class APIClient: @unchecked Sendable {
         case .signedOut:
             // P4: nothing durable could fence the spent token, so the session
             // ends now rather than risk presenting it after a relaunch. The
-            // dropped pair is revoked with ITS OWN tokens, never the stored
-            // ones (#666's Android M1), with no refresh (MR-2532): the bearer
-            // while it is usable, its refresh token on a 401.
-            let dropped = tokens.accessToken
+            // dropped pair is revoked with ITS OWN refresh token, never the
+            // stored ones (#666's Android M1), with no refresh (MR-2532), and
+            // bearer-free (#666 review I1, MR-2683), as `.ended`'s revoke is:
+            // the refresh token ends that session, its sign-in's successor and
+            // the device's older sign-ins, never a later sign-in (web #960);
+            // the bearer would end the account's whole lineage on the device.
             Task.detached { [weak self] in
-                await self?.signOut(SignOutTokens(accessToken: dropped, refreshToken: tokens.refreshToken ?? refresh))
+                await self?.signOut(SignOutTokens(accessToken: nil, refreshToken: tokens.refreshToken ?? refresh))
             }
             throw APIError.unauthorized
         }
@@ -1724,9 +1728,19 @@ extension APIClient: DeletionTransport {
     }
 
     /// The refresh every other call runs on a 401, coalesced the same way.
+    ///
+    /// Review of #688, D4 (MR-2679): a renewal the server refused (a dead
+    /// refresh token, or none stored: `refreshTokens()`' `.unauthorized`) is
+    /// `DeletionStepUpFailure.sessionEnded`, so the dialog says to sign in
+    /// again. As `.unauthorized` it read "Incorrect password", also to an
+    /// account with no password, and no password was checked.
     func renewSessionForDeletion() async throws {
-        try await refreshActor.refresh { [weak self] in
-            try await self?.refreshTokens()
+        do {
+            try await refreshActor.refresh { [weak self] in
+                try await self?.refreshTokens()
+            }
+        } catch APIError.unauthorized {
+            throw DeletionStepUpFailure.sessionEnded
         }
     }
 }

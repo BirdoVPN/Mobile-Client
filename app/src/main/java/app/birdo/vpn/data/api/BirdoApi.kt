@@ -87,11 +87,11 @@ interface BirdoApi {
     /**
      * MR-2532: the same route, signed out with the REFRESH token, in the body
      * as /auth/refresh takes it. For a sign-out with no usable access token or
-     * with a refresh held or owed: the server ends that token's session and
-     * the device's older sign-ins, and issues nothing, so a sign-out never has
-     * to refresh first. Until web #960 D1 is fixed it can also end a later
-     * sign-in that shares `signedInAt` (native SSO), so the late-rotation
-     * revoke sends nothing while a session is stored. Never with a bearer
+     * with a refresh held or owed: the server ends that token's session, its
+     * sign-in's successor and the device's older sign-ins, never a later
+     * sign-in (web #960), and issues nothing, so a sign-out never has to
+     * refresh first. The late-rotation revoke still sends nothing while a
+     * session is stored. Never with a bearer
      * ([NO_BEARER_HEADER], review of #666 M1): the stored access token at send
      * time may be a newer session's, which the server would end instead.
      */
