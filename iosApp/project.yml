@@ -308,6 +308,10 @@ targets:
       # real decision against certificate fixtures. The pin SET stays in
       # PacketTunnelProvider.swift, which this bundle cannot compile.
       - path: PacketTunnel/HeartbeatTrust.swift
+      # ...and the beat around that exchange: launched by the liveness loop
+      # and never awaited, one at a time (MR-2831). Foundation-only, run by
+      # HeartbeatBeatTests.
+      - path: PacketTunnel/HeartbeatBeat.swift
       # D18 BirdoShield, response side. Foundation-only by design: the
       # predicates that decide which resolver the wg-quick config carries —
       # and in particular that the node's own 10.13.13.1 filtering resolver

@@ -660,36 +660,59 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let tick = DeadTunnelDetector.checkInterval
         let beatEvery = max(1, Int((Self.heartbeatInterval / tick).rounded()))
         heartbeatTask = Task { [weak self] in
-            // Fresh per start: a swapped peer or a new session starts with no
-            // previous reading, so a stale rx/tx baseline can never misjudge it.
-            var liveness = DeadTunnelDetector.Liveness()
-            var ticks = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
-                if Task.isCancelled { return }
-                guard let self else { return }
-                ticks += 1
-                // Data-plane liveness FIRST, and independently of the network
-                // heartbeat below. The heartbeat cannot detect a dead tunnel: its
-                // request goes through the tunnel (MR-953 F1), so the one condition
-                // worth detecting is exactly the condition that disables the detector.
-                // Battery: while the tunnel is idle one read every third tick
-                // (30 s) is enough; traffic flowing keeps the 10 s cadence.
-                if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
-                    if ticks % beatEvery == 0 {
-                        await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+            // MR-2831 (vpn-88 LOW-3): the beat runs beside this loop, never
+            // awaited by it, one at a time (`HeartbeatSingleFlight`). Through
+            // the tunnel, a beat on a dead tunnel runs to its 20 s deadline,
+            // and awaiting it held the liveness sample below back by those
+            // 20 s. A beat still running when the next is due is skipped. The
+            // loop's cancellation cancels the beat in flight at once, so a
+            // reply that lands later is still dropped (review F5).
+            let beats = HeartbeatSingleFlight()
+            await withTaskCancellationHandler {
+                // Fresh per start: a swapped peer or a new session starts with no
+                // previous reading, so a stale rx/tx baseline can never misjudge it.
+                var liveness = DeadTunnelDetector.Liveness()
+                var ticks = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                    if Task.isCancelled { return }
+                    guard let self else { return }
+                    ticks += 1
+                    // Data-plane liveness FIRST, and independently of the network
+                    // heartbeat below. The heartbeat cannot detect a dead tunnel: its
+                    // request goes through the tunnel (MR-953 F1), so the one condition
+                    // worth detecting is exactly the condition that disables the detector.
+                    // Battery: while the tunnel is idle one read every third tick
+                    // (30 s) is enough; traffic flowing keeps the 10 s cadence.
+                    if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
+                        if ticks % beatEvery == 0 {
+                            self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                        }
+                        continue
                     }
-                    continue
+                    await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
+                                                      clientVersion: clientVersion)
+                    if Task.isCancelled { return }
+                    if ticks % beatEvery == 0 {
+                        self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                    }
                 }
-                await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
-                                                  clientVersion: clientVersion)
-                if Task.isCancelled { return }
-                if ticks % beatEvery == 0 {
-                    await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
-                }
+            } onCancel: {
+                beats.cancel()
             }
+            // The loop also ends when the provider is gone.
+            beats.cancel()
         }
         heartbeatLock.unlock()
+    }
+
+    /// MR-2831: one beat, started beside the liveness loop in `beats`, which
+    /// skips it while the previous one is still running.
+    private func launchHeartbeat(_ beats: HeartbeatSingleFlight, keyId: String, token: String,
+                                 clientVersion: String) {
+        beats.launch { [weak self] in
+            await self?.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+        }
     }
 
     private func stopHeartbeat() {
@@ -708,43 +731,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
 
-        let data: Data
-        let response: URLResponse
+        let result: Result<(Data, URLResponse), Error>
         do {
-            (data, response) = try await heartbeatTransport.send(request)
-        } catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {
+            result = .success(try await heartbeatTransport.send(request))
+        } catch {
+            result = .failure(error)
+        }
+        // MR-2832 (vpn-88 LOW-4): what the result means is
+        // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
+        // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
+        // judged; everything else is logged and ignored.
+        switch HeartbeatBeatOutcome.of(result) {
+        case .judge(let reply):
+            // MR-2524: the host's HeartbeatResult and decoder, so the two read
+            // every reply alike: an absent `valid` is valid, and a surprise in
+            // an additive field never fails the reply.
+            actOnHeartbeat(reply, keyId: keyId)
+        case .skipped:
             // MR-953 F1: no way into the tunnel, so the beat is skipped. It is
             // never sent around the tunnel instead.
             os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
-            return
-        } catch {
+        case .transportFailed(let cause):
             // Transient transport failure — NEVER tear down over a missed beat.
             // vpn-88 LOW-1: say why, by the case's name only. The enum is
             // payload-free (CaseIterable keeps it so), and anything else is
             // "unclassified", never its own description.
-            let cause = (error as? TunnelHeartbeatTransport.TransportError).map { String(describing: $0) } ?? "unclassified"
             os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)
+        case .ignoredStatus(let status):
+            // A stale/expired token surfaces as 401 here (the extension cannot
+            // refresh tokens — it has no refresh token). Do NOT tear down: the host
+            // app passes a fresh token on the next connect, and the kernel tunnel's
+            // PersistentKeepalive keeps handshaking so the backend's handshake-age
+            // check keeps the peer alive. Only a reply that ENDS the session tears down.
+            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, status)
+        case .unreadable:
+            // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
+            // kill a live tunnel (matches the host HeartbeatResult default).
             return
         }
-        guard let http = response as? HTTPURLResponse else { return }
-        // A stale/expired token surfaces as 401 here (the extension cannot
-        // refresh tokens — it has no refresh token). Do NOT tear down: the host
-        // app passes a fresh token on the next connect, and the kernel tunnel's
-        // PersistentKeepalive keeps handshaking so the backend's handshake-age
-        // check keeps the peer alive. Only a reply that ENDS the session tears down.
-        guard (200...299).contains(http.statusCode) else {
-            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, http.statusCode)
-            return
-        }
-        // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
-        // kill a live tunnel (matches the host HeartbeatResult default).
-        // MR-2524: it IS the host's HeartbeatResult and decoder now, so the two
-        // read every reply alike: an absent `valid` is valid, and a surprise in
-        // an additive field never fails the reply.
-        guard let reply = try? JSONDecoder().decode(HeartbeatResult.self, from: data) else {
-            return
-        }
-        actOnHeartbeat(reply, keyId: keyId)
     }
 
     /// The heartbeat request, shared by the periodic beat and the MR-1623 probe
