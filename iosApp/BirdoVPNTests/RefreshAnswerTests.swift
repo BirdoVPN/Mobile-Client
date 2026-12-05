@@ -464,6 +464,106 @@ final class RefreshAnswerTests: XCTestCase {
         XCTAssertEqual(count, 2, "the new session's refresh was held")
     }
 
+    // MARK: - MR-2613 (D-2): the sign-out latch
+
+    /// Review of #475 / #666, D-2: once a sign-out has begun
+    /// (`APIClient.beginSignOut`, the first step of `disconnectForSignOut`),
+    /// no refresh is sent and none is owed. A background request's 401 throws
+    /// `CancellationError`, which `logoutIfUnauthorized` ignores, so it ends
+    /// nothing either: the session is the sign-out's to end. The next sign-in
+    /// (`APIClient.beginSession`) ends the latch.
+    func testASignOutLatchesEveryRefreshUntilTheNextSignIn() async throws {
+        let coordinator = RefreshCoordinator(heldError: { HeldRefresh(status: $0) })
+        let sent = RefreshSentCount()
+        await coordinator.hold(for: 0) // a retry owed, its wait already over
+        let owedBefore = await coordinator.retryIsDue()
+        XCTAssertTrue(owedBefore)
+
+        await coordinator.beginSignOut()
+        do {
+            try await coordinator.refresh { await sent.bump() }
+            XCTFail("a refresh ran during the sign-out")
+        } catch is CancellationError {
+            // latched: nothing sent, and never `.unauthorized`
+        }
+        let owed = await coordinator.retryIsDue()
+        XCTAssertFalse(owed, "the foreground retries a refresh during the sign-out")
+        let during = await sent.value
+        XCTAssertEqual(during, 0, "a refresh was sent during the sign-out")
+
+        await coordinator.forgetSession() // the next sign-in, as `beginSession`
+        await coordinator.endSignOut()
+        try await coordinator.refresh { await sent.bump() }
+        let after = await sent.value
+        XCTAssertEqual(after, 1, "the next session's refresh was latched")
+    }
+
+    /// D-2: a refresh already on the wire when the sign-out begins still
+    /// finishes: the server has consumed the token it presented, and the
+    /// keychain's fence decides what is kept (#671). No caller joins it once
+    /// the sign-out has begun: it is refused at once, without waiting.
+    func testARefreshOnTheWireWhenASignOutBeginsFinishesAndNoneJoinsIt() async throws {
+        let coordinator = RefreshCoordinator(heldError: { HeldRefresh(status: $0) })
+        let sent = RefreshSentCount()
+        let release = RefreshRelease()
+        let work: @Sendable () async throws -> Void = {
+            await sent.bump()
+            while !(await release.isSet) {
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+        }
+        let onTheWire = Task { try await coordinator.refresh(work) }
+        try await eventually("the refresh to be on the wire") { await sent.value == 1 }
+
+        await coordinator.beginSignOut()
+        let late = Task { try await coordinator.refresh(work) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let joined = await coordinator.joined
+        await release.set()
+        try await onTheWire.value
+        do {
+            try await late.value
+            XCTFail("a caller shared the refresh on the wire during the sign-out")
+        } catch is CancellationError {
+            // refused
+        }
+        XCTAssertEqual(joined, 0, "a caller joined the refresh on the wire during the sign-out")
+        let count = await sent.value
+        XCTAssertEqual(count, 1)
+    }
+
+    // MARK: - MR-2613 (D-3): the release's bound is a total
+
+    /// Review of #666, D-3: `URLRequest.timeoutInterval` is an idle timeout,
+    /// so a release whose bytes trickle in could hold the sign-out's server
+    /// half up to the session's 60 s resource timeout. `bounded` is the
+    /// total: the work is cancelled when it runs out.
+    func testTheBoundedReleaseGivesUpAtItsBound() async {
+        let started = Date()
+        let cancelled = RefreshRelease()
+        await SignOutRevocation.bounded(0.05) {
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+            } catch {
+                await cancelled.set()
+            }
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 1.5, "the release ran past its bound")
+        let sawCancel = await cancelled.isSet
+        XCTAssertTrue(sawCancel, "the release was not cancelled at its bound")
+    }
+
+    /// ...and a release that answers in time is not held to the bound.
+    func testABoundedReleaseThatAnswersInTimeReturnsAtOnce() async {
+        let started = Date()
+        let done = RefreshRelease()
+        await SignOutRevocation.bounded(5) { await done.set() }
+        let finished = await done.isSet
+        XCTAssertTrue(finished)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2, "a release that answered waited out the bound")
+    }
+
     /// Polls `condition` for up to five seconds.
     private func eventually(_ what: String, _ condition: () async -> Bool) async throws {
         for _ in 0..<5_000 {
