@@ -51,6 +51,10 @@
 //! └──────────────────────────────────────────────────────────┘
 //! ```
 //!
+//! Since contract 1.1.0 the response also carries `pqKeyConfirmTag`, which
+//! the client checks before step 3 derives the PSK (MR-2597): see
+//! `handshake.rs`, "Key confirmation".
+//!
 //! Both sides now hold the SAME 32-byte PSK derived from a PQ-KEM. An attacker
 //! recording today's TLS API traffic and tomorrow's `WireGuard` handshake cannot
 //! recover the PSK from THOSE recordings without first breaking ML-KEM-1024 —
@@ -84,7 +88,7 @@
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 use jni::objects::{JByteArray, JClass, JObject, JString};
-use jni::sys::{jboolean, jint, jlong, jlongArray, jobjectArray};
+use jni::sys::{jboolean, jbyte, jint, jlong, jlongArray, jobjectArray};
 use jni::JNIEnv;
 use log::LevelFilter;
 use std::sync::Once;
@@ -93,10 +97,31 @@ use zeroize::Zeroizing;
 mod errors;
 mod handshake;
 
-use errors::throw_runtime;
+use errors::{throw_runtime, JniErr};
 
 const TAG: &str = "RosenpassJNI";
 const PSK_LEN_BYTES: usize = 32;
+
+/// What `nativeDeriveSharedPsk` returns (MR-2597). `RosenpassNative.DERIVE_*`
+/// mirror these, and the iOS crate's `BirdoPqStatus` uses the same numbers
+/// for the same two outcomes (`BadNonce` -5, `KeyMismatch` -6).
+const DERIVE_OK: jint = 0;
+/// Anything else: an input the JVM could not hand over, a key or ciphertext
+/// the KEM refused, an output buffer of the wrong size.
+const DERIVE_FAILED: jint = -1;
+/// The nonce is not the 32 bytes the server mints.
+const DERIVE_BAD_NONCE: jint = -5;
+/// The server's key-confirmation tag does not match: no PSK was derived.
+const DERIVE_KEY_MISMATCH: jint = -6;
+
+/// The status `nativeDeriveSharedPsk` reports for a refused derivation.
+fn derive_status(err: &JniErr) -> jint {
+    match err {
+        JniErr::KeyMismatch => DERIVE_KEY_MISMATCH,
+        JniErr::BadNonce(_) => DERIVE_BAD_NONCE,
+        JniErr::Crypto(_) => DERIVE_FAILED,
+    }
+}
 
 static INIT_LOGGER: Once = Once::new();
 
@@ -315,7 +340,15 @@ pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativeGenerate
 }
 
 /// Decapsulate the server-supplied ML-KEM ciphertext and derive the 32-byte
-/// `WireGuard` PSK. Returns null on any failure (caller falls back gracefully).
+/// `WireGuard` PSK into `out_psk`, after checking the server's key-confirmation
+/// tag when it sent one (MR-2597). Returns `DERIVE_OK`, or why not:
+/// `DERIVE_KEY_MISMATCH` (the tag does not match, no PSK derived: the caller
+/// refuses the connect hard), `DERIVE_BAD_NONCE` or `DERIVE_FAILED`. Every
+/// refusal fails the connect closed; none is a reason to take a classical PSK.
+///
+/// `server_confirm_tag` is null when the server sent no tag (an older server):
+/// the PSK is then derived unchecked, as before. `out_psk` must be exactly 32
+/// bytes and is written only on `DERIVE_OK`.
 #[no_mangle]
 pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativeDeriveSharedPsk<'a>(
     env: JNIEnv<'a>,
@@ -323,40 +356,68 @@ pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativeDeriveSh
     client_secret_key: JByteArray<'a>,
     server_ciphertext: JByteArray<'a>,
     server_nonce: JByteArray<'a>,
-) -> JByteArray<'a> {
+    server_confirm_tag: JByteArray<'a>,
+    out_psk: JByteArray<'a>,
+) -> jint {
     init_logger_once();
 
     let sk = match env.convert_byte_array(&client_secret_key) {
         Ok(b) => Zeroizing::new(b),
         Err(e) => {
             log::warn!(target: TAG, "read client_secret_key failed: {e}");
-            return JObject::null().into();
+            return DERIVE_FAILED;
         }
     };
     let ct = match env.convert_byte_array(&server_ciphertext) {
         Ok(b) => b,
         Err(e) => {
             log::warn!(target: TAG, "read server_ciphertext failed: {e}");
-            return JObject::null().into();
+            return DERIVE_FAILED;
         }
     };
     let nonce = match env.convert_byte_array(&server_nonce) {
         Ok(b) => b,
         Err(e) => {
             log::warn!(target: TAG, "read server_nonce failed: {e}");
-            return JObject::null().into();
+            return DERIVE_FAILED;
         }
     };
+    // MR-2597: null is "no tag" (an older server), never an error.
+    let confirm_tag = if server_confirm_tag.as_raw().is_null() {
+        None
+    } else {
+        match env.convert_byte_array(&server_confirm_tag) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                log::warn!(target: TAG, "read server_confirm_tag failed: {e}");
+                return DERIVE_FAILED;
+            }
+        }
+    };
+    let out_len = env
+        .get_array_length(&out_psk)
+        .ok()
+        .and_then(|len| usize::try_from(len).ok());
+    if out_len != Some(PSK_LEN_BYTES) {
+        log::warn!(target: TAG, "out_psk is not a {PSK_LEN_BYTES}-byte array");
+        return DERIVE_FAILED;
+    }
 
-    match handshake::derive_psk(&sk, &ct, &nonce) {
+    match handshake::derive_psk(&sk, &ct, &nonce, confirm_tag.as_deref()) {
         Ok(psk) => {
             debug_assert_eq!(psk.len(), PSK_LEN_BYTES);
-            env.byte_array_from_slice(&psk)
-                .unwrap_or_else(|_| JObject::null().into())
+            let out: Zeroizing<Vec<jbyte>> =
+                Zeroizing::new(psk.iter().map(|&b| jbyte::from_ne_bytes([b])).collect());
+            if let Err(e) = env.set_byte_array_region(&out_psk, 0, &out) {
+                log::warn!(target: TAG, "write out_psk failed: {e}");
+                return DERIVE_FAILED;
+            }
+            DERIVE_OK
         }
+        // Reasons and lengths only: never the tag, the key or the PSK.
         Err(e) => {
-            log::warn!(target: TAG, "derive_psk failed: {e} — caller will fallback");
-            JObject::null().into()
+            log::warn!(target: TAG, "derive_psk refused: {e}");
+            derive_status(&e)
         }
     }
 }
@@ -461,7 +522,34 @@ pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativePskLengt
 
 #[cfg(test)]
 mod tests {
-    use super::PQ_IMPL_NAME;
+    use super::{
+        derive_status, DERIVE_BAD_NONCE, DERIVE_FAILED, DERIVE_KEY_MISMATCH, DERIVE_OK,
+        PQ_IMPL_NAME,
+    };
+    use crate::errors::JniErr;
+
+    /// MR-2597: each refusal reaches Kotlin as its own status, the numbers
+    /// `RosenpassNative.DERIVE_*` and the iOS `BirdoPqStatus` use. A key
+    /// mismatch must never read as the generic failure: the app refuses it
+    /// hard, and counts it apart.
+    #[test]
+    fn each_refusal_has_its_own_status() {
+        assert_eq!(derive_status(&JniErr::KeyMismatch), DERIVE_KEY_MISMATCH);
+        assert_eq!(derive_status(&JniErr::BadNonce(31)), DERIVE_BAD_NONCE);
+        assert_eq!(
+            derive_status(&JniErr::Crypto("refused".to_owned())),
+            DERIVE_FAILED
+        );
+        assert_eq!(
+            [
+                DERIVE_OK,
+                DERIVE_FAILED,
+                DERIVE_BAD_NONCE,
+                DERIVE_KEY_MISMATCH
+            ],
+            [0, -1, -5, -6]
+        );
+    }
 
     /// `nativeImplName` is surfaced into Sentry as `birdo.pq.impl` and is the
     /// only thing that tells a native crash report which ML-KEM implementation

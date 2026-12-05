@@ -31,6 +31,7 @@ import app.birdo.vpn.utils.InputValidator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 data class VpnUiState(
@@ -94,6 +96,8 @@ data class VpnUiState(
     val stealthChosen: Boolean = false,
     /** Asked for Stealth, connected without it for the plan (VpnManager.stealthNotice). */
     val stealthNotice: String? = null,
+    /** MR-2595: the one retry on another server after no first handshake is running (VpnManager.relayRetryNotice). */
+    val relayRetryNotice: String? = null,
     /** MR-2221: what the last refused connect said about a restricted account (VpnManager.accountRestriction). */
     val accountRestriction: AccountRestriction? = null,
     /** MR-2220: the server's notice on a successful connect (VpnManager.deviceNotice). */
@@ -136,6 +140,13 @@ data class VpnUiState(
      * treats unknown as AVAILABLE. See [nextDnsFilteringAvailable].
      */
     val dnsFilteringAvailable: Boolean? = null,
+    /**
+     * MR-2373: the fleet gate the current session was dialled under
+     * (VpnManager.sessionShieldGate), or null with no session. A gate the
+     * server flips while connected does not re-dial (owner 2026-11-20); the
+     * BirdoShield row reads this to say "Applies when you next connect".
+     */
+    val sessionShieldGate: Boolean? = null,
     /**
      * MR-1980: the free plan's monthly cap as `GET /api/client-config`
      * publishes it (`plans.RECON.bandwidthLimitGb`, birdo-web#708), or null —
@@ -334,6 +345,7 @@ class VpnViewModel @Inject constructor(
         startStateSync()
         startPrivateDnsSync()
         startQuotaSync()
+        startRelayRetrySync()
         // Pre-publish any cached subscription so Profile tab is never empty on first paint.
         repository.cachedSubscriptionOrNull()?.let {
             _uiState.value = _uiState.value.copy(subscription = it)
@@ -513,6 +525,36 @@ class VpnViewModel @Inject constructor(
         viewModelScope.launch {
             vpnManager.deviceNotice.collect { notice ->
                 _uiState.value = _uiState.value.copy(deviceNotice = notice)
+            }
+        }
+        viewModelScope.launch {
+            vpnManager.sessionShieldGate.collect { gate ->
+                _uiState.value = _uiState.value.copy(sessionShieldGate = gate)
+            }
+        }
+    }
+
+    /**
+     * MR-2595: the one retry on another server after no first handshake.
+     * Home says it is running, and once it lands the card names where the
+     * tunnel is, while who chose the location it replaced stays as it was:
+     * the client's pick stays the client's ([automaticPickId]), a location the
+     * user picked stays theirs. Desktop #470's M1 was a moved user pick
+     * relabelled as the client's, which a later retry could take abroad.
+     */
+    private fun startRelayRetrySync() {
+        viewModelScope.launch {
+            vpnManager.relayRetryNotice.collect { notice ->
+                _uiState.value = _uiState.value.copy(relayRetryNotice = notice)
+            }
+        }
+        viewModelScope.launch {
+            vpnManager.relayRetryLanded.collect { landing ->
+                automaticPickId = landing.server.id.takeIf { landing.origin == SelectionOrigin.AUTOMATIC }
+                // The listed entry when the screen has it, else the retry's own
+                // (from the fresh list), so the card never names the server that failed.
+                val server = _uiState.value.servers.firstOrNull { it.id == landing.server.id } ?: landing.server
+                _uiState.value = _uiState.value.copy(selectedServer = server, pendingSwitchServerId = null)
             }
         }
     }
@@ -777,6 +819,10 @@ class VpnViewModel @Inject constructor(
      * `false` (owner 2026-11-13): the row shows only once a fetch said the gate
      * is on. The dial reads the same last-known answer, persisted in
      * [AppPreferences.dnsFilteringGateOn].
+     *
+     * A change while connected never re-dials (owner 2026-11-20, MR-2373): the
+     * session keeps the gate it was dialled under ([VpnUiState.sessionShieldGate])
+     * and the BirdoShield row says "Applies when you next connect".
      *
      * The same response carries the free plan's cap for the paywall (MR-1980,
      * [nextFreePlanCapGb]) and the plan-gating table (MR-1517), which the
@@ -1101,8 +1147,24 @@ class VpnViewModel @Inject constructor(
      */
     fun disconnectForSignOut(thenSignOut: () -> Unit) {
         viewModelScope.launch {
-            vpnManager.disconnectForSignOut()
-            thenSignOut()
+            try {
+                vpnManager.disconnectForSignOut()
+            } finally {
+                if (isActive) {
+                    thenSignOut()
+                } else {
+                    // MR-2613 (review of #702, LOW): the activity finished
+                    // during the release, so this scope was cancelled. The
+                    // release latched the repository, and only a sign-in
+                    // clears that latch: without a logout the tokens would
+                    // stay stored and every refresh would answer "temporarily
+                    // unavailable" until the next sign-in. [thenSignOut]
+                    // cannot finish it now: it launches in AuthViewModel's
+                    // scope, cleared with the same activity. So sign out here,
+                    // once, whatever cancels it next.
+                    withContext(NonCancellable) { repository.logout() }
+                }
+            }
         }
     }
 

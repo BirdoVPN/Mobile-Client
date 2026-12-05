@@ -20,19 +20,26 @@ name: Android CI
 # branch gets the same checks as one into main. Pushes run only for main, so a
 # PR branch never runs everything twice.
 #
-# `edited` is included so that RETARGETING a pull request (changing its base)
-# re-runs everything against the new base: the change classification and the
-# required results were computed against the old one. Every edited event runs
-# the full workflow, title and body edits included, on purpose. Skipping them
-# would not be free: a job skipped by `if:` still posts a check run, a skipped
+# No `edited`. It fires on every title and body edit as well as on a base
+# change, and each one ran the full workflow (emulator, CodeQL and QEMU
+# included) at an unchanged head, cancelling a run still in flight: #675's run
+# 46974872623 (2026-12-02 21:29Z, head 8f2f603f) was a body edit that then
+# went red on two infrastructure flakes. It cannot be narrowed to base changes
+# at job level: a job skipped by `if:` still posts a check run, a skipped
 # required check counts as PASSING, and the newest check run of a name is the
-# one branch protection reads -- so an edit after a red run would turn it
-# green. Same-PR runs share one concurrency group, so an edit replaces an
-# in-flight run instead of adding one.
+# one branch protection reads, so a skipped edit run after a red run would turn
+# it green. And a base change needs no run of its own here. main merges by
+# squash only and deletes the merged branch, so a stacked PR that GitHub
+# retargets to main does not contain main's new squash commit; protection is
+# strict, so it cannot merge until it is brought up to date, and that
+# update's `synchronize` run tests it against the new base. A retarget to any
+# other branch gates nothing. The one case left is a hand retarget to main of
+# a PR whose head already contains main's tip: close and reopen it (or push)
+# to re-run the checks against main.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
@@ -261,7 +268,8 @@ jobs:
       # and the APK/AAB check that Play Billing's log uploader stays removed
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
-      # (MR-2536).
+      # (MR-2536), and the build asc-create-version.yml attaches to a version,
+      # which runs only by hand (MR-2691).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -269,7 +277,9 @@ jobs:
           bash scripts/tests/check_instrumentation_result_test.sh
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
+          python3 scripts/tests/asc_create_version_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
+          bash .github/scripts/gradlew-offline-first-test.sh
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
@@ -353,9 +363,13 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
           cache-cleanup: never
 
+      # Every Gradle step in this file (and :app:buildRustLibs in
+      # android-native-libs) runs through gradlew-offline-first.sh: --offline
+      # against the cache setup-gradle restored, so a warm job asks Maven
+      # Central nothing; online only when that cache lacks something.
       - name: Run Lint
         if: ${{ needs.changes.outputs.android != 'false' }}
-        run: ./gradlew lintDebug
+        run: bash .github/scripts/gradlew-offline-first.sh lintDebug
 
       - name: Upload Lint Report
         if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
@@ -402,7 +416,7 @@ jobs:
       # :shared:testAndroidHostTest is named explicitly: the root
       # testDebugUnitTest compiles :shared but runs no test task in it.
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest :shared:testAndroidHostTest
+        run: bash .github/scripts/gradlew-offline-first.sh testDebugUnitTest :shared:testAndroidHostTest
 
       - name: Upload Test Results
         if: ${{ !cancelled() }}
@@ -464,7 +478,7 @@ jobs:
       # silently empty for every module the cache served.
       - name: Build Android for CodeQL
         run: |
-          ./gradlew :app:compileDebugKotlin :shared:compileAndroidMain \
+          bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
             -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
@@ -787,7 +801,7 @@ jobs:
       # The androidTest APK too, for the emulator job below (MR-1410): it then
       # tests exactly the app APK this job verifies and uploads.
       - name: Build Debug APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest
+        run: bash .github/scripts/gradlew-offline-first.sh assembleDebug assembleDebugAndroidTest
 
       # Same ABI x engine contract the release job enforces, run here on the
       # artifact a PR can actually build. --native-libs-only because a debug APK
@@ -1156,7 +1170,7 @@ jobs:
 
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
-          ./gradlew :app:minifyReleaseWithR8 \
+          bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
             -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
             -PallowMissingSentryDsn=true
 

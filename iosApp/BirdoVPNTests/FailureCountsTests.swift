@@ -254,4 +254,47 @@ final class FailureCountsTests: XCTestCase {
         }
         XCTAssertTrue(codes.contains("tunnel_never_handshook"), "the A-M37 case itself is not a reason")
     }
+
+    // MARK: - MR-2674 (prep): the no-tag count
+
+    /// Counts the way `BirdoPQManager.tryDecapsulate` does, once per answer.
+    private func count(_ plan: PQDecapsulationPlan) {
+        if let noTag = DialFailure(plan: plan) { store.record(noTag) }
+    }
+
+    /// A post-quantum answer with no key-confirmation tag is counted once,
+    /// only with the user's opt-in, and Copy Diagnostics shows it as every
+    /// other count: its code and a number, nothing from the answer. A tagged
+    /// answer and a classical session add nothing; a mismatch is still
+    /// counted as `pq_key_mismatch`.
+    func testANoTagAnswerIsCountedOnceAndCopiedAsANumberOnly() throws {
+        let ct = Data(repeating: 0x5a, count: 1568)
+        let nonce = Data(repeating: 0x2a, count: 32)
+        let noTag = PQDecapsulationPlan.derive(ciphertext: ct, nonce: nonce, confirmTag: nil)
+        let tagged = PQDecapsulationPlan.derive(ciphertext: ct, nonce: nonce,
+                                                confirmTag: Data(repeating: 0x07, count: 32))
+
+        count(noTag)
+        XCTAssertNil(report(), "counted without consent")
+
+        store.setEnabled(true)
+        count(noTag)
+        count(tagged)
+        count(.classical)
+        store.record(DialFailure(PQFailure.keyMismatch))
+        XCTAssertEqual(store.counts, [.pqKeyConfirmMissing: 1, .pqKeyMismatch: 1])
+
+        let taken = try XCTUnwrap(report())
+        XCTAssertEqual(taken.counts, ["pq_key_confirm_missing": 1, "pq_key_mismatch": 1])
+        XCTAssertEqual(taken.text, """
+            BirdoVPN failure counts
+            platform: \(FailureCounts.platform)
+            app version: 1.4.99
+            pq_key_confirm_missing: 1
+            pq_key_mismatch: 1
+            """)
+        for leaked in [ct.base64EncodedString(), nonce.base64EncodedString()] {
+            XCTAssertFalse(taken.text.contains(leaked), "the answer leaked into the copy")
+        }
+    }
 }

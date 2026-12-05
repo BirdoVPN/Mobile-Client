@@ -195,19 +195,24 @@ class IosRequiredRowsGuardTest {
         )
     }
 
-    // ── MR-745: the PQ nonce is bounded like Android's ───────────────────────
+    // ── MR-745 / MR-2597: the PQ nonce is exactly Android's 32 bytes ─────────
 
     @Test
     fun `the iOS PQ nonce has Android's bound and is the only way in`() {
-        val androidMax = Regex("""MAX_NONCE_BYTES = (\d+)""")
+        // MR-2597 (MR-2417 review L1): exactly the 32 bytes the server mints,
+        // on every client, where MR-745 allowed 1..64.
+        val android = Regex("""const val NONCE_BYTES = (\d+)""")
             .find(source("app/src/main/java/app/birdo/vpn/service/BirdoPqManager.kt"))!!.groupValues[1]
+        assertEquals("32", android)
         val nonce = source("$ios/Services/PQNonce.swift")
-        assertTrue("iOS must bound the nonce to Android's $androidMax bytes", "static let maxBytes = $androidMax" in nonce)
+        assertTrue("iOS must take exactly Android's $android bytes", "static let bytes = $android" in nonce)
         val manager = source("$ios/Services/BirdoPQManager.swift")
         assertTrue("BirdoPQManager must decode the nonce through BirdoPQNonce", "BirdoPQNonce.decode(rosenpassEndpointBase64)" in manager)
         assertFalse("an unbounded decode of the nonce is back", "Data(base64Encoded: nonceB64)" in manager)
         val native = source("native/birdo-pq-ios/src/lib.rs")
-        assertTrue("the native library must bound it too", "pub const BIRDO_PQ_MAX_NONCE_LEN: usize = $androidMax;" in native)
+        assertTrue("the native library must hold it too", "pub const BIRDO_PQ_NONCE_LEN: usize = $android;" in native)
+        val jni = source("native/rosenpass-jni/src/handshake.rs")
+        assertTrue("and the Android native library", "pub const NONCE_LEN: usize = $android;" in jni)
     }
 
     // ── MR-1949: no credential-bearing Swift model prints a secret ───────────

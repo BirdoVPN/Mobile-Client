@@ -167,6 +167,18 @@ internal fun ctaModel(c: HomeConnection, multiHopArmed: Boolean, multiHopReady: 
     else -> CtaModel(R.string.connect, CtaAction.CONNECT, busy = false, showCancel = false)
 }
 
+/**
+ * MR-2595: Home's info notice while the one retry on another server runs,
+ * through its teardown and its dial (VpnManager clears it when the retry
+ * ends). Never over the session it led to, nor over the error that ended it:
+ * that Error is Home's one message banner then.
+ */
+internal fun relayRetryBanner(state: VpnUiState): String? {
+    val s = state.vpnState
+    if (s is VpnState.Connected || s is VpnState.Error) return null
+    return state.relayRetryNotice
+}
+
 /** What fixes a session Error, offered on its banner (P1-parity-040). */
 internal enum class Remedy(@param:StringRes val label: Int) {
     OPEN_SETTINGS(R.string.banner_action_open_settings),
@@ -186,6 +198,9 @@ internal enum class Remedy(@param:StringRes val label: Int) {
 internal fun remedyFor(kind: FailureKind): Remedy? = when (kind) {
     // "…turn off Quantum Protection in Settings to connect without it."
     FailureKind.QUANTUM_FAILED -> Remedy.OPEN_SETTINGS
+    // MR-2597: "…Update BirdoVPN to the latest version." Never Settings: a
+    // key mismatch is no reason to turn Quantum Protection off (Desktop: update).
+    FailureKind.PQ_KEY_MISMATCH -> Remedy.UPDATE
     // "…or turn off Stealth Mode in Settings": straight to the toggle.
     FailureKind.STEALTH_FAILED -> Remedy.OPEN_VPN_SETTINGS
     FailureKind.PLAN_REQUIRED, FailureKind.QUOTA_EXCEEDED -> Remedy.VIEW_PLANS
