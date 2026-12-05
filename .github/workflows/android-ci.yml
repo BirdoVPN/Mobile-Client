@@ -272,6 +272,37 @@ jobs:
           python3 -I "$guard" --root . || rc=1
           exit "$rc"
 
+      # MR-2812: no NEW carriage returns in Swift or Kotlin. With no
+      # .gitattributes, a file committed from a Windows checkout keeps CRLF, and
+      # every later edit to it risks a whole-file diff. The files open pull
+      # requests still touch, and the Kotlin files that were already CRLF, are
+      # allow-listed in the script; the list only shrinks. As above, the BASE
+      # commit's copy runs too, so a pull request cannot widen the allow-list,
+      # and the self-test runs first, so a guard that could never fail does not
+      # pass. This runs on every pull request (Lint Check has no paths filter),
+      # iOS-only ones included.
+      - name: No new CRLF in Swift or Kotlin
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_no_new_crlf.py
+          python3 scripts/tests/check_no_new_crlf_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-crlf-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-crlf-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no
