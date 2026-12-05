@@ -74,8 +74,20 @@ final class HeartbeatExchangeCompletion: @unchecked Sendable {
         return finished
     }
 
+    /// Where every exchange's deadline fires (MR-2830, vpn-88 LOW-2).
+    ///
+    /// Not the exchange's own queue: that one also runs the iOS 18 verify
+    /// block, whose `SecTrustEvaluateWithError` is synchronous and may block
+    /// on the network, and every connection callback. A deadline queued
+    /// behind them fired only once they let go, so a slow trust evaluation
+    /// stretched the 20 s. Ending the exchange from here is safe: `finish`
+    /// takes only this object's lock, and both exchanges' `stop` may be called
+    /// from any thread (the timeout and task cancellation always could).
+    static let deadlineQueue = DispatchQueue(label: "app.birdo.vpn.tunnel.heartbeat-deadline")
+
     /// Runs one exchange: `start` (on `queue`) opens the connection, which
-    /// ends it with `finish`; `stop` closes it, once, whatever ended it.
+    /// ends it with `finish`; `stop` closes it, once, whatever ended it. The
+    /// deadline runs on `deadlineQueue`, never on `queue`.
     func run(timeout: TimeInterval, queue: DispatchQueue,
              start: @escaping @Sendable () -> Void,
              stop: @escaping @Sendable () -> Void) async throws -> HeartbeatHTTP.Response {
@@ -90,7 +102,7 @@ final class HeartbeatExchangeCompletion: @unchecked Sendable {
                 continuation = cont
                 self.stop = stop
                 lock.unlock()
-                queue.asyncAfter(deadline: .now() + timeout) { [self] in
+                Self.deadlineQueue.asyncAfter(deadline: .now() + timeout) { [self] in
                     finish(.failure(HeartbeatTransportError.timedOut))
                 }
                 // Review of #621: an exchange that ended before this block ran
