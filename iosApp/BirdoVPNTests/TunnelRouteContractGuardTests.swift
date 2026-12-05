@@ -248,4 +248,33 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertTrue(exchange.contains("enum HeartbeatTransportError: Error, Equatable, CaseIterable {"),
                       "the transport's errors could carry a payload, which the beat's log would make public")
     }
+
+    // MARK: MR-2831 (vpn-88 LOW-3)
+
+    /// The liveness loop never awaits a beat. On a dead tunnel the beat runs
+    /// to its 20 s deadline, and an awaited beat held the 10 s liveness sample
+    /// back by that much. Each beat goes to the loop's `HeartbeatSingleFlight`
+    /// (HeartbeatBeatTests runs it), and the loop's cancellation cancels the
+    /// beat in flight, so `actOnHeartbeat` still drops a late reply.
+    func testTheLivenessLoopNeverAwaitsTheBeat() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let loop = try member("private func startHeartbeat(", in: provider)
+        XCTAssertFalse(loop.contains("await self.sendHeartbeat("), "the liveness loop waits for the beat again")
+        XCTAssertFalse(loop.contains("sendHeartbeat("), "the loop calls the beat itself instead of launching it")
+        XCTAssertTrue(loop.contains("let beats = HeartbeatSingleFlight()"))
+        let handler = try after("await withTaskCancellationHandler {", in: loop)
+        let split = try XCTUnwrap(handler.range(of: "} onCancel: {"), "the loop has no cancellation handler")
+        let operation = String(handler[..<split.lowerBound])
+        let onCancel = String(handler[split.upperBound...])
+        XCTAssertEqual(count("launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)", in: operation), 2,
+                       "both of the loop's beat points launch the beat")
+        XCTAssertTrue(operation.contains("checkDataPlaneLiveness(&liveness"), "the liveness check left the cancellable loop")
+        XCTAssertTrue(onCancel.prefix(80).contains("beats.cancel()"), "the loop's cancellation no longer reaches the beat")
+
+        let launch = try member("private func launchHeartbeat(", in: provider)
+        XCTAssertTrue(launch.contains("beats.launch { [weak self] in"))
+        XCTAssertTrue(launch.contains("await self?.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)"))
+        // The definition and the launch: no other place sends a beat.
+        XCTAssertEqual(count("sendHeartbeat(keyId:", in: provider), 2, "a beat is sent from somewhere other than the launch")
+    }
 }
