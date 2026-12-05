@@ -357,6 +357,14 @@ targets:
       # buttons). SwiftUI + BirdoTheme only, pinned by DialogLayoutTests at
       # the accessibility sizes on an iPhone SE-sized space.
       - path: iosApp/Views/Components/BirdoDialogCard.swift
+      # MR-2383: the segmented control's row and label (every segment as tall
+      # as the tallest). SwiftUI + BirdoTheme only, pinned by SegmentRowTests
+      # at XXL/XXXL; SegmentedTabs itself (haptics) stays out of this bundle.
+      - path: iosApp/Views/Components/SegmentRow.swift
+      # MR-2430: the app's button and the Subscribe button's priced title (the
+      # price never cut at AX5). SwiftUI + BirdoTheme + StoreCatalog only,
+      # pinned by PricedTitleTests at AX3/AX5.
+      - path: iosApp/Views/Components/PrimaryButton.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift
@@ -444,6 +452,8 @@ targets:
       # MR-1620/1621: the status label and VoiceOver announcement mapping
       # (Foundation-only; builds on TunnelPhase above).
       - path: iosApp/Services/ConnectionPhase.swift
+      # MR-1622/1623: dead-tunnel detector + old-key probe classification.
+      - path: iosApp/Services/DeadTunnelDetector.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled
@@ -557,6 +567,10 @@ targets:
       # memory ceiling.
       - path: iosApp/Services/TunnelCircuitBreaker.swift
       - path: iosApp/Services/TunnelBreakerStore.swift
+      # MR-1622/1623: the dead-tunnel rules (10 s tick, 20 s unanswered, 180 s
+      # backstop) and the old-key probe's classification. The extension runs
+      # them; Foundation-only so DeadTunnelDetectorTests pins them on CI.
+      - path: iosApp/Services/DeadTunnelDetector.swift
       # Owner item 96: the heartbeat sends the SAME User-Agent and
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on
       # both. Foundation-only, so it adds nothing to the extension's footprint.
