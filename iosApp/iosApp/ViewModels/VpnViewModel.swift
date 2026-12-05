@@ -1148,7 +1148,18 @@ final class VpnViewModel: ObservableObject {
         // except that here the cost is not a spin but a teardown. ContinuousClock
         // rather than Date, so an NTP step cannot shorten the window either.
         let startedAt = ContinuousClock.now
-        for _ in 0..<HandshakeArm.polls {
+        // Review of #689, I6 (MR-2680): the guard above ran at the start of
+        // the window only. A live switch or settings change tapped inside it
+        // owns the session's handshake wait and its revert, but never arms the
+        // rule: past the window the arm keeps sampling while that rebuild
+        // runs (bounded), so the rebuild's proof still arms it. The peer under
+        // the session when the window ended (`peerWhenWindowEnded`) tells the
+        // verdict whether that rebuild changed it (#696 review F1).
+        var pass = 0
+        var peerWhenWindowEnded: Int?
+        while HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: isRebuildingLive) {
+            if pass >= HandshakeArm.polls, peerWhenWindowEnded == nil { peerWhenWindowEnded = handshakeLatch.session }
+            pass += 1
             try? await Task.sleep(for: .milliseconds(HandshakeArm.pollMs))
             // The user (or a settings blip) tore it down while we waited.
             guard isConnected else { return }
@@ -1184,8 +1195,14 @@ final class VpnViewModel: ObservableObject {
             }
         }
         guard isConnected else { return }
+        // MR-2680: read HERE, with no suspension point before the verdict
+        // acts on it: a rebuild still running at the bound, or one the arm
+        // outlasted its window for that changed the peer (#696 review F1).
         switch HandshakeArm.noHandshakeOutcome(
             ruleAlreadyArmed: ruleAlreadyArmed,
+            liveRebuildInFlight: HandshakeArm.liveRebuildOwnsVerdict(runningNow: isRebuildingLive,
+                                                                     peerWhenWindowEnded: peerWhenWindowEnded,
+                                                                     peerNow: handshakeLatch.session),
             elapsed: startedAt.duration(to: ContinuousClock.now),
             window: .milliseconds(HandshakeArm.windowMs)
         ) {
@@ -1194,6 +1211,16 @@ final class VpnViewModel: ObservableObject {
             // nothing about this peer. Decide nothing: no teardown, and no
             // message claiming a verdict. Whatever cancelled it owns the state.
             debugLog("[VpnViewModel] handshake arm ended before its window — no verdict, session left alone")
+
+        case .liveRebuildInFlight:
+            // MR-2680: a live rebuild is still running at the bound, or one
+            // that ran past the window changed the peer under the session
+            // (#696 review F1), and it decides the session: its own handshake
+            // wait, its revert, and a switch's one retry. No teardown here, and
+            // no retry on another relay that would stop the tunnel under it or
+            // spend the shared budget first. A rebuild that swapped nothing
+            // does not land here: the arm's own verdict stands.
+            debugLog("[VpnViewModel] handshake arm ended during a live rebuild — the rebuild decides")
 
         case .keepSessionFailClosed:
             // #351. This is the OLD peer a revert put back on a session that
@@ -2132,6 +2159,15 @@ final class VpnViewModel: ObservableObject {
                 // MR-2624: and a relay answered, so the next one that stays
                 // silent gets its one retry again (as that arm's proof does).
                 relayRetryBudget.refill()
+                // #696 review F2: the new peer's proof arms the rule of a
+                // session whose rule is not armed yet (a fresh dial's, whose
+                // arm may have ended at its bound or missed this proof).
+                if HandshakeArm.commitArmsRule(ruleArmed: vpnManager.killSwitchState?.redialsOnDrop ?? false,
+                                               sessionUp: isConnected,
+                                               tearingDownForRedial: isTearingDownForRedial) {
+                    let killSwitch = UserDefaults.standard.object(forKey: "kill_switch") as? Bool ?? true
+                    vpnManager.applyKillSwitchFlag(killSwitch)
+                }
                 killSwitchSystem = vpnManager.killSwitchState
                 error = nil
                 // Belt-and-braces: the server retires the old key itself once
