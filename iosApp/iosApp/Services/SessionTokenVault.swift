@@ -25,8 +25,13 @@ import Foundation
 ///    relaunch that finds the fence with no newer pair signs out locally, with
 ///    no request. If the fence cannot be written either, the session is signed
 ///    out now (`.signedOut`). The fence clears only once a NEW refresh token
-///    reads back from the keychain, or a sign-out verifiably removed the spent
-///    one.
+///    reads back from the keychain, or a sign-out verifiably removed the
+///    stored one.
+/// 4. #666 review I2 (MR-2684): a sign-out whose wipe cannot verifiably remove
+///    the refresh token sets the same fence. That token is not spent, but its
+///    session has ended: fenced, no refresh presents it, a rotation answered
+///    after the sign-out reads as ended and is never stored (`.ended`), and a
+///    relaunch signs out locally instead of signing in on it.
 ///
 /// Residual, by design: a kill between the server's answer and the keychain
 /// write still leaves the spent token stored and unfenced. The server's 30 s
@@ -87,13 +92,14 @@ final class SessionTokenVault: @unchecked Sendable {
     }
 
     /// The refresh token a refresh may present: the pair kept in memory, or the
-    /// stored one unless the fence marks it spent.
+    /// stored one unless the fence marks it spent (or, MR-2684, signed out).
     func refreshToken(in store: any TokenPairStore) -> Data? {
         lock.withLock { currentRefresh(in: store).data }
     }
 
     /// A relaunch found the fence and no newer pair: the stored refresh token
-    /// is spent, and the session is signed out locally.
+    /// is spent (or its sign-out could not delete it, MR-2684), and the
+    /// session is signed out locally.
     var storedRefreshTokenIsSpent: Bool {
         lock.withLock { pending == nil && isFenced }
     }
@@ -180,15 +186,33 @@ final class SessionTokenVault: @unchecked Sendable {
         }
     }
 
-    /// Sign-out: both tokens go, and the fence with them once the spent
-    /// refresh token is verifiably gone (a keychain that will not delete it
-    /// keeps the fence).
+    /// Sign-out: both tokens go, and the fence with them once the refresh
+    /// token is verifiably gone.
+    ///
+    /// #666 review I2 (MR-2684): a refresh token the wipe could not verifiably
+    /// delete (the keychain refused the delete, or cannot be read after it)
+    /// is FENCED instead: it belongs to a session that has just ended. Left
+    /// unfenced, a refresh on the wire answered before the sign-out's
+    /// generation bump found the token it presented still stored and kept
+    /// the rotated pair, and the next launch was signed in again. Fenced, that
+    /// rotation reads as ended (`.ended`: never stored; the caller revokes
+    /// it), no refresh presents the token, and the next launch signs out
+    /// locally (`storedRefreshTokenIsSpent`). In this process the fence holds
+    /// even if its file cannot be written. After the generation bump, with
+    /// the keychain still unreadable, the fence is what says the renewed
+    /// session ended (`.ended`, not `.replaced`): a new sign-in is stored only
+    /// when its refresh token reads back, which clears the fence first.
     func clear(in store: any TokenPairStore) {
         lock.withLock {
             pending = nil
             store.deleteHostData(.accessToken)
             store.deleteHostData(.refreshToken)
-            if store.hostLookup(.refreshToken) == .notFound { unfence() }
+            if store.hostLookup(.refreshToken) == .notFound {
+                unfence()
+            } else {
+                if !fence.isSet { fence.set() }
+                fenced = true
+            }
         }
     }
 
@@ -254,7 +278,9 @@ final class SessionTokenVault: @unchecked Sendable {
 }
 
 /// #671 review: the durable mark that the stored refresh token was spent by a
-/// rotation whose new pair the keychain refused.
+/// rotation whose new pair the keychain refused, or (MR-2684) that a sign-out
+/// ended its session but could not verifiably delete it. Either way, no
+/// request presents it.
 protocol SpentRefreshFence: AnyObject {
     var isSet: Bool { get }
     /// False when the mark could not be written.

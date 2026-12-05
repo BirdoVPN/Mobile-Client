@@ -154,6 +154,101 @@ final class SessionTokenVaultTests: XCTestCase {
         XCTAssertFalse(lockedFence.isSet)
     }
 
+    // MARK: - #666 review I2 (MR-2684): a sign-out that cannot delete the refresh token
+
+    /// A sign-out whose wipe could not delete the refresh token (a keychain
+    /// error) left it stored and unfenced. A refresh on the wire, answered
+    /// before the sign-out's generation bump (`sessionEnded` still false),
+    /// then found the token it presented still stored and kept the new pair:
+    /// the next launch was signed in again. Now the wipe fences what it could
+    /// not delete: that rotation reads as ended (the caller revokes it), it
+    /// is never stored, and the next launch signs out locally.
+    func testASignOutThatCannotDeleteTheRefreshTokenFencesIt() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        keychain.deletesFail = true
+        let vault = SessionTokenVault(fence: fence)
+        vault.clear(in: keychain)
+        XCTAssertTrue(fence.isSet, "the refresh token the sign-out could not delete is not fenced")
+        XCTAssertNil(vault.refreshToken(in: keychain), "a refresh can still present the signed-out session's token")
+
+        // The refresh that presented r0 before the wipe is answered now,
+        // before the sign-out's generation bump.
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0, in: keychain),
+                       .ended, "a rotation answered after the sign-out was kept, not revoked")
+        XCTAssertTrue(keychain.writes.isEmpty, "a rotation wrote into a signed-out session")
+        XCTAssertNotEqual(keychain.pair.refresh, r1)
+
+        // The next launch.
+        let relaunched = SessionTokenVault(fence: fence)
+        XCTAssertTrue(relaunched.storedRefreshTokenIsSpent, "the next launch is signed in again")
+        XCTAssertNil(relaunched.refreshToken(in: keychain))
+
+        // Control: a wipe that deletes sets no fence.
+        let deletable = signedIn()
+        let untouched = MemoryFence()
+        SessionTokenVault(fence: untouched).clear(in: deletable)
+        XCTAssertFalse(untouched.isSet, "a sign-out that worked left a fence")
+        XCTAssertEqual(deletable.pair, .init(access: nil, refresh: nil))
+    }
+
+    /// A delete the keychain cannot confirm (it cannot be read after the
+    /// wipe) is not a verified delete: fenced the same. A later sign-in,
+    /// whose new refresh token reads back, clears the fence as before.
+    func testASignOutWhoseDeleteCannotBeVerifiedFencesTheToken() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        keychain.failLookups = true
+        let vault = SessionTokenVault(fence: fence)
+        vault.clear(in: keychain)
+        XCTAssertTrue(fence.isSet, "a delete that could not be verified left the token unfenced")
+
+        keychain.failLookups = false
+        XCTAssertTrue(vault.save(accessToken: a2, refreshToken: r2, email: nil, in: keychain))
+        XCTAssertFalse(fence.isSet, "the fence outlived the next sign-in")
+        XCTAssertEqual(vault.refreshToken(in: keychain), r2)
+    }
+
+    /// Nothing durable can be written either (a full disk): this process
+    /// still never presents the token, nor stores a rotation answered after
+    /// the sign-out.
+    func testASignOutWhoseFenceCannotBeWrittenStillFencesThisProcess() {
+        let fence = MemoryFence()
+        fence.failSets = true
+        let keychain = signedIn()
+        keychain.deletesFail = true
+        let vault = SessionTokenVault(fence: fence)
+        vault.clear(in: keychain)
+        XCTAssertNil(vault.refreshToken(in: keychain), "this process can still present the signed-out session's token")
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0, in: keychain),
+                       .ended)
+        XCTAssertTrue(keychain.writes.isEmpty)
+    }
+
+    /// #693 review N2. The sign-out's generation bump has landed
+    /// (`sessionEnded`), and the keychain still cannot be read. Unfenced, the
+    /// vault could not tell the signed-out session's token from a new
+    /// sign-in's and answered `.replaced`: the rotated pair, a live session
+    /// nobody holds, was never revoked. The wipe's fence says the session the
+    /// rotation renewed has ended, so the pair is the late revoke's. The fence
+    /// cannot hide a new sign-in: one is stored only when its refresh token
+    /// reads back (`save`), and that clears the fence.
+    func testARotationAnsweredAfterAnUnverifiedSignOutIsEndedNotReplaced() {
+        let fence = MemoryFence()
+        let keychain = signedIn()
+        keychain.failLookups = true
+        let vault = SessionTokenVault(fence: fence)
+        vault.clear(in: keychain)
+        XCTAssertEqual(vault.saveRotation(accessToken: a1, refreshToken: r1, expectingRefreshToken: r0,
+                                          sessionEnded: true, in: keychain),
+                       .ended, "a rotation of the signed-out session is kept alive on the server, never revoked")
+        XCTAssertTrue(keychain.writes.isEmpty, "a rotation wrote into a signed-out session")
+
+        // A sign-in that cannot read back is not stored, and the fence stays.
+        XCTAssertFalse(vault.save(accessToken: a2, refreshToken: r2, email: nil, in: keychain))
+        XCTAssertTrue(fence.isSet, "a sign-in that never read back cleared the fence")
+    }
+
     func testASignInReplacesAFencedSession() {
         let fence = MemoryFence()
         let keychain = signedIn()
