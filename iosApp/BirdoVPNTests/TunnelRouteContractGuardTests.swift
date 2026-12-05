@@ -221,4 +221,31 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         let modern = try XCTUnwrap(transport.components(separatedBy: "private final class InterfaceExchange").last)
         XCTAssertTrue(modern.contains("guard !stopped else { return }"))
     }
+
+    // MARK: vpn-88 review LOW-1
+
+    /// A beat the transport failed is logged with its cause: the
+    /// `HeartbeatTransportError` case by name, `%{public}`, so Console tells
+    /// `connectionFailed` from `untrusted` or `timedOut`. Only that closed
+    /// vocabulary is logged. The enum is payload-free, and `CaseIterable`
+    /// keeps it so at compile time. An error that is not one of its cases is
+    /// logged as "unclassified", never by its own description.
+    func testATransportFailureIsLoggedByItsCaseOnly() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let beat = try member("private func sendHeartbeat(", in: provider)
+        let failed = try after("catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {", in: beat)
+        let other = try after("} catch {", in: failed)
+        XCTAssertTrue(other.contains("let cause = (error as? TunnelHeartbeatTransport.TransportError)"
+                                     + ".map { String(describing: $0) } ?? \"unclassified\""),
+                      "the failure's cause is not read from its case")
+        XCTAssertTrue(other.contains(
+            "os_log(\"Heartbeat transport failure (ignored): %{public}@\", log: log, type: .info, cause)"),
+            "a failed beat is logged without its cause")
+        for leak in ["String(describing: error)", "error.localizedDescription", "\\(error)", ".info, error)"] {
+            XCTAssertFalse(beat.contains(leak), "the beat logs the error itself: \(leak)")
+        }
+        let exchange = try code("PacketTunnel/HeartbeatExchange.swift")
+        XCTAssertTrue(exchange.contains("enum HeartbeatTransportError: Error, Equatable, CaseIterable {"),
+                      "the transport's errors could carry a payload, which the beat's log would make public")
+    }
 }
