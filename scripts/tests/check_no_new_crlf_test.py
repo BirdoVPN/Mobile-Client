@@ -3,9 +3,10 @@
 
 On a pull request that adds no CRLF the guard has nothing to find, so a guard
 that could never fail would look the same. Each fixture puts a carriage return
-into a Swift or Kotlin file that is not on the allow-list and must fail; the
-fixture tree it starts from (LF Swift and Kotlin, CRLF in file types the guard
-does not cover, CRLF in allow-listed files) must pass. The fixtures are written
+into a Swift or Kotlin file (*.swift, *.kt, or a Kotlin script such as
+build.gradle.kts) that is not on the allow-list and must fail; the fixture tree
+it starts from (LF Swift and Kotlin, CRLF in file types the guard does not
+cover, CRLF in allow-listed files) must pass. The fixtures are written
 here at run time, so no CRLF file is ever committed for them.
 Run: python3 scripts/tests/check_no_new_crlf_test.py
 """
@@ -28,7 +29,8 @@ _spec.loader.exec_module(guard)
 
 SWIFT_LF = b"import Foundation\n\nstruct Fixture {\n    let value = 1\n}\n"
 KOTLIN_LF = b"package app.birdo.vpn\n\nclass Fixture {\n    val value = 1\n}\n"
-# Files the open pull requests still touch stay CRLF until they land (section a).
+KTS_LF = b"plugins {\n    id(\"com.android.application\")\n}\n"
+# Files the open pull requests still touch stay CRLF until they land.
 ALLOWED_SWIFT = "iosApp/iosApp/Services/VPNManager.swift"
 ALLOWED_KOTLIN = "app/src/main/java/app/birdo/vpn/BirdoApp.kt"
 # Normalised to LF by MR-2812 itself, so they must never be allow-listed again.
@@ -41,10 +43,12 @@ NORMALISED = (
 CLEAN = {
     "iosApp/iosApp/Fixture.swift": SWIFT_LF,
     "app/src/main/java/app/birdo/vpn/Fixture.kt": KOTLIN_LF,
+    # Kotlin scripts (the Gradle build files) are Kotlin too.
+    "settings.gradle.kts": KTS_LF,
+    "app/build.gradle.kts": KTS_LF,
     # Not Swift or Kotlin: not this guard's business, whatever the line endings.
     "gradlew.bat": b"@rem fixture\r\n@echo off\r\n",
     "docs/notes.md": b"CRLF prose\r\n",
-    "app/build.gradle.kts": b"plugins { id(\"com.android.application\") }\n",
     # On the allow-list: CRLF is tolerated until its pull requests land.
     ALLOWED_SWIFT: SWIFT_LF.replace(b"\n", b"\r\n"),
     ALLOWED_KOTLIN: KOTLIN_LF.replace(b"\n", b"\r\n"),
@@ -94,6 +98,13 @@ class GuardTest(unittest.TestCase):
         self.assert_fails({"shared/src/commonMain/kotlin/Fixture.kt": crlf(KOTLIN_LF)},
                           "::error file=shared/src/commonMain/kotlin/Fixture.kt")
 
+    def test_a_crlf_kotlin_script_fails(self):
+        # build.gradle.kts and the other Gradle scripts are Kotlin: CRLF there
+        # gives the same whole-file diffs as in a .kt file.
+        self.assert_fails({"app/build.gradle.kts": crlf(KTS_LF)},
+                          "::error file=app/build.gradle.kts", "3 of 3 lines end in CRLF")
+        self.assert_fails({"settings.gradle.kts": crlf(KTS_LF)}, "::error file=settings.gradle.kts")
+
     def test_crlf_brought_back_into_a_normalised_file_fails(self):
         self.assert_fails({NORMALISED[0]: crlf(SWIFT_LF)}, f"::error file={NORMALISED[0]}")
 
@@ -122,14 +133,16 @@ class GuardTest(unittest.TestCase):
         self.assertIn(f"::warning file={ALLOWED_SWIFT}", out)
 
     def test_the_allow_list_shape(self):
-        self.assertTrue(guard.ALLOWED_UNTIL_PRS_LAND, "section (a) is empty: drop it from the guard")
+        self.assertTrue(guard.ALLOWED_UNTIL_PRS_LAND, "ALLOWED_UNTIL_PRS_LAND is empty: drop it from the guard")
         for path, note in guard.ALLOWED_UNTIL_PRS_LAND.items():
-            self.assertTrue(path.endswith((".swift", ".kt")), path)
+            self.assertTrue(path.endswith((".swift", ".kt", ".kts")), path)
             self.assertRegex(note, r"#\d+", f"{path}: name the open pull request(s) that touch it")
-        for path in guard.ALLOWED_PRE_EXISTING_KOTLIN:
-            self.assertTrue(path.endswith(".kt"), path)
-        both = set(guard.ALLOWED_UNTIL_PRS_LAND) & set(guard.ALLOWED_PRE_EXISTING_KOTLIN)
-        self.assertEqual(both, set())
+        # MOBILE-KT-CRLF normalised the 43 pre-existing CRLF Kotlin files and
+        # deleted their allow-list section. Every entry left waits on the open
+        # pull requests its note names.
+        self.assertFalse(hasattr(guard, "ALLOWED_PRE_EXISTING_KOTLIN"),
+                         "ALLOWED_PRE_EXISTING_KOTLIN was emptied by MOBILE-KT-CRLF: delete it")
+        self.assertEqual(guard.allowed(), set(guard.ALLOWED_UNTIL_PRS_LAND))
         for path in NORMALISED:
             self.assertNotIn(path, guard.allowed(), f"{path} was normalised by MR-2812 and must stay LF")
 
