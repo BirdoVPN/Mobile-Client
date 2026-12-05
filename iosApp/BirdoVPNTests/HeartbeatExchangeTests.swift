@@ -79,6 +79,38 @@ final class HeartbeatExchangeTests: XCTestCase {
         XCTAssertEqual(calls.count("stop"), 1)
     }
 
+    /// MR-2830 (vpn-88 LOW-2): the exchange's queue also runs the iOS 18
+    /// verify block, whose `SecTrustEvaluateWithError` is synchronous and may
+    /// block on the network, and every connection callback. The deadline must
+    /// fire on time while that queue is busy: here a block the connection put
+    /// on it (as NWConnection does with the verify block) holds it for up to
+    /// 5 s, and a 0.2 s deadline still ends the exchange in about 0.2 s.
+    func testTheDeadlineFiresWhileTheExchangesQueueIsBlocked() async {
+        let completion = HeartbeatExchangeCompletion()
+        let calls = Calls()
+        let queue = DispatchQueue(label: "exchange-test")
+        let release = DispatchSemaphore(value: 0)
+        let began = Date()
+        do {
+            _ = try await completion.run(timeout: 0.2, queue: queue,
+                                         start: {
+                                             calls.hit("start")
+                                             // The slow trust evaluation, on the exchange's queue.
+                                             queue.async { _ = release.wait(timeout: .now() + 5) }
+                                         },
+                                         stop: { calls.hit("stop") })
+            XCTFail("a connection that never answers cannot succeed")
+        } catch {
+            XCTAssertEqual(error as? HeartbeatTransportError, .timedOut)
+        }
+        let waited = Date().timeIntervalSince(began)
+        release.signal()
+        queue.sync {}
+        XCTAssertLessThan(waited, 2, "the deadline waited for the blocked queue: \(waited) s")
+        XCTAssertEqual(calls.count("start"), 1)
+        XCTAssertEqual(calls.count("stop"), 1)
+    }
+
     // MARK: - Exactly once
 
     func testAResponseEndsTheExchangeAndStopsTheConnectionOnce() async throws {
