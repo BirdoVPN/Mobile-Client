@@ -15,6 +15,25 @@ import BirdoPQNative
 /// psk = HKDF-SHA-256(IKM = ss, salt = "BirdoPQ-v1-PSK", info = nonce)[..32]
 /// ```
 ///
+/// ## Key confirmation (MR-2597)
+///
+/// Since contract 1.1.0 (birdo-web #968) the server also sends
+/// `pqKeyConfirmTag` = HKDF-SHA-256(ss, salt "BirdoPQ-v1-PSK", info
+/// "BirdoPQ-v1-KeyConfirm" || nonce, 32). `birdo_pq_derive_psk` compares it
+/// with its own in constant time BEFORE the PSK exists; a tag that does not
+/// match throws `PQFailure.keyMismatch` and no PSK is derived, so the connect
+/// fails closed and never falls back to the classical PSK. Without the tag,
+/// ML-KEM's implicit rejection showed a key the two sides disagree on only as
+/// a WireGuard handshake that never completed. No tag (an older server)
+/// derives the PSK unchecked, as before. Desktop-Client #476 and Android run
+/// the same check; the nonce is exactly 32 bytes on all three (MR-2417
+/// review L1).
+///
+/// MR-2674 (prep): an answer with no tag is counted (`pq_key_confirm_missing`
+/// in the opt-in failure counts, Android's code for it too) and still derived
+/// unchecked. The floor that would refuse it is held until a live /connect
+/// is seen returning the tag and a 14-day soak shows no `pq_key_mismatch`.
+///
 /// ## Threat model: what BirdoPQ v1 protects, and what it does not
 ///
 /// Each connect derives a fresh PSK from a fresh server encapsulation, and
@@ -43,6 +62,7 @@ import BirdoPQNative
 /// Nowhere on disk and not in the Keychain. `clientPublicKeyBase64()` makes a
 /// NEW keypair for each `/connect` request and keeps the secret in a
 /// `PQSecretKey` for exactly one `tryDecapsulate`, which wipes it (MR-2123);
+/// the end of the dial that uploaded it (`discardHandOff(publicKey:)`, MR-2374),
 /// `resetPersistedKeypair()` and a later upload wipe an unconsumed one. The
 /// host-only Keychain item (`HostKeychainItem.pqKeypair`) older builds kept is
 /// deleted, once per process (`purgeLegacyKeypair()`).
@@ -74,8 +94,9 @@ final class BirdoPQManager: @unchecked Sendable {
     /// holder of an ML-KEM secret key (MR-703 / MR-1742). Guarded by `queue`.
     ///
     /// MR-2123: whoever ends a hand-off's life wipes its secret key: the
-    /// decapsulation that consumes it, the next upload that replaces it, and
-    /// `resetPersistedKeypair()`.
+    /// decapsulation that consumes it, the next upload that replaces it,
+    /// `resetPersistedKeypair()`, and (MR-2374) the dial that uploaded it when
+    /// that dial ends without decapsulating (`discardHandOff(publicKey:)`).
     ///
     /// MR-2117: with no stored copy to fall back to, a decapsulation without it
     /// fails closed. The server encapsulated to this pair's public key, and any
@@ -107,7 +128,10 @@ final class BirdoPQManager: @unchecked Sendable {
     /// nothing in Release — so this is not yet attached to crash metadata; it
     /// is read at first use, and is the value a reporter would attach when one
     /// is added. Said plainly rather than described as crash attribution it is
-    /// not yet.
+    /// not yet. What iOS does keep since MR-2287 is the REASON a PQ connect
+    /// failed: `tryDecapsulate` throws a `PQFailure`, whose code is in the
+    /// message the user sees, and which the opt-in failure counts
+    /// (`FailureCounts`, off until the owner decides) would count.
     static var implementationName: String {
         guard let name = birdo_pq_impl_name() else { return "unknown" }
         return String(cString: name)
@@ -134,77 +158,139 @@ final class BirdoPQManager: @unchecked Sendable {
         }
     }
 
-    /// Try to derive a bilateral PQ PSK from the server response. Returns
-    /// `nil` when the server didn't include a ciphertext (legacy path) or
-    /// this connect made no keypair — caller should then fall back to the
-    /// server-provided classical PSK and call `recordServerProvided()`.
+    /// Derive the bilateral PQ PSK from the server response. Returns `nil`
+    /// only when the session is not post-quantum (`quantumEnabled` false):
+    /// the caller then falls back to the server-provided classical PSK and
+    /// calls `recordServerProvided()`.
+    ///
+    /// Throws `PQFailure` when the server made the session post-quantum and
+    /// no PSK can be derived (no or malformed ciphertext, a bad nonce, no
+    /// pair from this connect, a native error, and since MR-2597 a
+    /// key-confirmation tag that does not match: `.keyMismatch`). The caller
+    /// fails closed with that reason. MR-2287: all of these used to return the
+    /// same nil as a classical session, and the reason reached only a
+    /// Debug-build log.
     ///
     /// On success, latches `currentMode == .bilateral`.
+    ///
+    /// `publicKey` is the key THIS config's /connect uploaded
+    /// (`VPNConnectionConfig.pqUploadedKey`). Only that pair is taken, so a
+    /// config never decapsulates with, or wipes, a newer dial's pair; with no
+    /// match there is nothing to decapsulate with, and a session the server
+    /// made post-quantum fails closed (MR-2374 review; Android keys its
+    /// hand-off the same way).
     func tryDecapsulate(
         quantumEnabled: Bool,
         rosenpassPublicKeyBase64: String?,
-        rosenpassEndpointBase64: String?
-    ) -> String? {
+        rosenpassEndpointBase64: String?,
+        pqKeyConfirmTag: PQKeyConfirmTagField,
+        publicKey: String?
+    ) throws -> String? {
         // MR-2117 / MR-2123: take the hand-off before anything can return, so
-        // every path out (the early nils included) wipes its secret key.
+        // every path out (the early returns and throws included) wipes its
+        // secret key.
         let handedOff = queue.sync { () -> Keypair? in
-            defer { handOff = nil }
-            return handOff
+            guard let kp = handOff, let publicKey, kp.pk.base64EncodedString() == publicKey else { return nil }
+            handOff = nil
+            return kp
         }
         defer { handedOff?.sk.wipe() }
 
-        guard quantumEnabled, let ctB64 = rosenpassPublicKeyBase64 else {
+        // The checks, in order, live in `PQDecapsulationPlan.make` (PQFailure.swift)
+        // so PQFailureTests can pin them:
+        // - the ciphertext must be present, Base64 and ML-KEM-1024's length;
+        // - PFA-M5 parity with Android BirdoPqManager: refuse to derive a PSK
+        //   against a missing/malformed per-connect nonce instead of falling
+        //   back to a constant. ML-KEM gives a fresh shared secret per
+        //   encapsulation so the old constant caused no cryptographic nonce
+        //   reuse, but it dropped per-connect domain separation and let a
+        //   misconfigured/tampered server silently weaken PQ. MR-745: and
+        //   bounded like Android, so the server can never hand the native
+        //   HKDF an empty or unbounded `info`; MR-2597: exactly 32 bytes;
+        // - MR-703: the hand-off is the only holder. The server encapsulated to
+        //   the public key THIS connect uploaded; with no pair from that upload
+        //   (consumed, or wiped by a reset) there is nothing to decapsulate
+        //   with, and any other key would derive a PSK the server does not
+        //   have (implicit rejection): refuse here, where the cause is known;
+        // - MR-2597: the key-confirmation tag, read as Desktop reads it: a
+        //   field that cannot be a tag is `.keyMismatch`, never the no-tag path.
+        let plan: PQDecapsulationPlan
+        do {
+            plan = try PQDecapsulationPlan.make(
+                quantumEnabled: quantumEnabled,
+                ciphertextBase64: rosenpassPublicKeyBase64,
+                nonce: BirdoPQNonce.decode(rosenpassEndpointBase64),
+                confirmTag: pqKeyConfirmTag,
+                ciphertextLength: Int(BIRDO_PQ_CIPHERTEXT_LEN),
+                hasKeypair: handedOff != nil
+            )
+        } catch {
+            debugLog("BirdoPQ: bilateral PQ aborted (%@)", (error as? PQFailure)?.code ?? "unknown")
+            throw error
+        }
+        guard case let .derive(ct, nonce, confirmTag) = plan else {
             return nil
         }
-        guard let ct = Data(base64Encoded: ctB64), ct.count == BIRDO_PQ_CIPHERTEXT_LEN else {
-            debugLog("BirdoPQ: malformed/missing ciphertext")
-            return nil
-        }
-        // PFA-M5 parity with Android BirdoPqManager: refuse to derive a PSK
-        // against a missing/malformed per-connect nonce instead of falling back
-        // to a constant. ML-KEM gives a fresh shared secret per encapsulation so
-        // the old constant caused no cryptographic nonce reuse, but it dropped
-        // per-connect domain separation and let a misconfigured/tampered server
-        // silently weaken PQ. Returning nil fails closed — VPNManager.connect
-        // throws quantumHandshakeFailed when quantum protection is enabled.
-        // MR-745: and bounded to 1...64 bytes like Android, so the server can
-        // never hand the native HKDF an empty or unbounded `info`.
-        guard let nonce = BirdoPQNonce.decode(rosenpassEndpointBase64) else {
-            debugLog("BirdoPQ: server omitted/malformed/out-of-bounds per-connect nonce — bilateral PQ aborted (PFA-M5)")
-            return nil
-        }
-        // MR-703: the hand-off is the only holder. The server encapsulated to
-        // the public key THIS connect uploaded; with no pair from that upload
-        // (consumed, or wiped by a reset) there is nothing to decapsulate with,
-        // and any other key would derive a PSK the server does not have
-        // (implicit rejection): refuse here, where the cause is known.
+        // Unreachable (the plan checked `hasKeypair`), and never the
+        // classical nil: a post-quantum session with no pair fails closed.
         guard let kp = handedOff else {
-            debugLog("BirdoPQ: no keypair from this connect's upload is available — bilateral PQ aborted")
-            return nil
+            throw PQFailure.keypairUnavailable
+        }
+        // MR-2682 (review of #686, I3): only no tag reaches the native call as
+        // (NULL, 0); a tag of any length but BIRDO_PQ_CONFIRM_TAG_LEN is a
+        // mismatch here. Unreachable today (the plan decodes exactly 32 bytes).
+        // Logged as the plan's refusals are (#697 review N2).
+        let checkedTag: Data?
+        do {
+            checkedTag = try BirdoPQKeyConfirmTag.forDerivation(confirmTag)
+        } catch {
+            debugLog("BirdoPQ: bilateral PQ aborted (%@)", (error as? PQFailure)?.code ?? "unknown")
+            throw error
+        }
+
+        // MR-2674 (prep): an answer with no key-confirmation tag is derived
+        // without the check, exactly as before, and only counted, so the soak
+        // before the key-confirm floor (held) has data. A no-op unless the user
+        // opted in (`FailureCounts`); a code and a number, nothing from the
+        // answer. Android reports the same answer under the same code.
+        if let noTag = DialFailure(plan: plan) {
+            FailureCounts.shared.record(noTag)
         }
 
         var psk = [UInt8](repeating: 0, count: Int(BIRDO_PQ_PSK_LEN))
         let rc = kp.sk.withUnsafeBytes { skPtr -> Int32 in
             ct.withUnsafeBytes { ctPtr -> Int32 in
                 nonce.withUnsafeBytes { noncePtr -> Int32 in
-                    birdo_pq_derive_psk(
-                        skPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        skPtr.count,
-                        ctPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        ct.count,
-                        noncePtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                        nonce.count,
-                        &psk,
-                        psk.count
-                    )
+                    Self.withTagBytes(checkedTag) { (tagPtr, tagCount) -> Int32 in
+                        birdo_pq_derive_psk(
+                            skPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            skPtr.count,
+                            ctPtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            ct.count,
+                            noncePtr.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                            nonce.count,
+                            tagPtr,
+                            tagCount,
+                            &psk,
+                            psk.count
+                        )
+                    }
                 }
             }
+        }
+        if rc == BIRDO_PQ_ERR_KEY_MISMATCH {
+            // MR-2597: the server's tag is not the one this client derives.
+            // The native side derived no PSK; the buffer is wiped anyway.
+            // Neither tag is logged.
+            debugLog("BirdoPQ: key confirmation FAILED — no PSK derived, connect aborted (MR-2597)")
+            psk.withUnsafeMutableBufferPointer { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
+            throw PQFailure.keyMismatch
         }
         if rc != BIRDO_PQ_OK {
             debugLog("BirdoPQ: derive_psk failed rc=\(rc)")
             // Wipe partial output before bailing.
             psk.withUnsafeMutableBufferPointer { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) }
-            return nil
+            throw PQFailure.deriveFailed
         }
         let pskData = Data(psk)
         // Wipe the local copy now that we've encoded it.
@@ -212,6 +298,45 @@ final class BirdoPQManager: @unchecked Sendable {
         queue.sync { currentMode = .bilateral }
         debugLog("BirdoPQ v1 BILATERAL — quantum-resistant PSK derived (32 B, mode=bilateral)")
         return pskData.base64EncodedString()
+    }
+
+    /// MR-2597: `body` with the key-confirmation tag's bytes, or (NULL, 0)
+    /// when the server sent none (`birdo_pq_derive_psk` then derives
+    /// unchecked, as before).
+    ///
+    /// MR-2682 (review of #686, I3): only nil is "none". A tag arrives here
+    /// exactly BIRDO_PQ_CONFIRM_TAG_LEN bytes long
+    /// (`BirdoPQKeyConfirmTag.forDerivation`), so its bytes have an address;
+    /// an empty `Data`, whose base address can be nil, would have gone out as
+    /// (NULL, count), the unchecked path. Anything else stops here.
+    ///
+    /// `precondition`, not `assert` (#697 review N1): it traps in Release
+    /// builds too, in the app's process. It is unreachable: `forDerivation`
+    /// is the only way in (PQFailureTests pins the call site), and it throws
+    /// `.keyMismatch` first. If it were ever reached, stopping is the
+    /// fail-closed answer: an empty tag would go out as (NULL, 0), the
+    /// unchecked derivation.
+    private static func withTagBytes<R>(_ tag: Data?, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
+        guard let tag else { return body(nil, 0) }
+        precondition(tag.count == Int(BIRDO_PQ_CONFIRM_TAG_LEN), "a key-confirmation tag of the wrong length")
+        return tag.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { preconditionFailure("a key-confirmation tag without bytes") }
+            return body(base.assumingMemoryBound(to: UInt8.self), raw.count)
+        }
+    }
+
+    /// MR-2374: the dial (or rebuild) whose /connect uploaded `publicKey` has
+    /// ended: refused, failed, abandoned, or connected (when its decapsulation
+    /// already took the pair). Its pair is wiped now instead of lingering until
+    /// the next upload or sign-out. Only that pair: a newer dial's hand-off,
+    /// under another key, is left alone, and nil or a consumed pair is a no-op.
+    func discardHandOff(publicKey: String?) {
+        guard let publicKey else { return }
+        queue.sync {
+            guard let kp = handOff, kp.pk.base64EncodedString() == publicKey else { return }
+            kp.sk.wipe()
+            handOff = nil
+        }
     }
 
     /// Latch mode for telemetry when we end up using the server's classical

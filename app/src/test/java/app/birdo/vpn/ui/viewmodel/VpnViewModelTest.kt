@@ -1,5 +1,6 @@
 package app.birdo.vpn.ui.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import app.birdo.vpn.data.auth.TokenManager
 import app.birdo.vpn.data.model.ClientConfigResponse
 import app.birdo.vpn.data.model.SubscriptionStatus
@@ -8,6 +9,8 @@ import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.data.repository.ApiResult
 import app.birdo.vpn.data.repository.BirdoRepository
 import app.birdo.vpn.service.BirdoVpnService
+import app.birdo.vpn.service.RelayRetryLanding
+import app.birdo.vpn.service.SelectionOrigin
 import app.birdo.vpn.service.SessionCopy
 import app.birdo.vpn.service.VpnManager
 import app.birdo.vpn.service.VpnState
@@ -18,10 +21,13 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -45,6 +51,11 @@ class VpnViewModelTest {
     private val switching = MutableStateFlow(false)
     private val sessionExpired = MutableStateFlow(false)
     private val connectedId = MutableStateFlow<String?>(null)
+    private val sessionGate = MutableStateFlow<Boolean?>(null)
+
+    /** MR-2595: the retry's notice and where it landed, as VpnManager publishes them. */
+    private val relayRetryNotice = MutableStateFlow<String?>(null)
+    private val relayRetryLanded = MutableSharedFlow<RelayRetryLanding>(extraBufferCapacity = 1)
 
     private lateinit var vpnManager: VpnManager
     private lateinit var repository: BirdoRepository
@@ -68,9 +79,12 @@ class VpnViewModelTest {
         every { vpnManager.sessionExpired } returns sessionExpired
         every { vpnManager.connectedServer } returns MutableStateFlow(null)
         every { vpnManager.connectedServerId } returns connectedId
+        every { vpnManager.sessionShieldGate } returns sessionGate
         every { vpnManager.dialActive } returns MutableStateFlow(false)
         every { vpnManager.quotaGrace } returns MutableStateFlow(null)
         every { vpnManager.stealthNotice } returns MutableStateFlow(null)
+        every { vpnManager.relayRetryNotice } returns relayRetryNotice
+        every { vpnManager.relayRetryLanded } returns relayRetryLanded
         every { vpnManager.accountRestriction } returns MutableStateFlow(null)
         every { vpnManager.deviceNotice } returns MutableStateFlow(null)
         every { vpnManager.connectedSince } returns MutableStateFlow(0L)
@@ -151,6 +165,95 @@ class VpnViewModelTest {
         coVerify(exactly = 0) { vpnManager.connectMultiHop(any(), any()) }
     }
 
+    // ── MR-2373: a BirdoShield gate flipped while connected ───────────────
+
+    /**
+     * Owner 2026-11-20: when the server turns the gate on during a CONNECTED
+     * session the app does not reconnect; the next dial reads the new gate, and
+     * the BirdoShield row says "Applies when you next connect".
+     */
+    @Test
+    fun `MR-2373 a gate the server turns on while connected never re-dials, and the row says it applies next time`() = runTest {
+        state.value = VpnState.Connected
+        sessionGate.value = false
+        coEvery { repository.getClientConfig() } returns ApiResult.Success(ClientConfigResponse(dnsFilteringAvailable = true))
+        val vm = viewModel()
+        try {
+            vm.fetchClientConfig()
+
+            val ui = vm.uiState.value
+            assertEquals(true, ui.dnsFilteringAvailable)
+            assertEquals("the session's own gate reaches the UI", false, ui.sessionShieldGate)
+            verify { prefs.dnsFilteringGateOn = true }
+            verify(exactly = 0) { vpnManager.requestSettingsReapply() }
+            coVerify(exactly = 0) { vpnManager.connect(any()) }
+            coVerify(exactly = 0) { vpnManager.connectMultiHop(any(), any()) }
+            coVerify(exactly = 0) { vpnManager.disconnect() }
+            val row = app.birdo.vpn.ui.screen.birdoShieldRowState(
+                dnsFilteringEnabled = true,
+                dnsFilteringAvailable = ui.dnsFilteringAvailable,
+                sessionShieldGate = app.birdo.vpn.ui.screen.liveSessionShieldGate(ui.vpnState, ui.sessionShieldGate),
+            )
+            assertTrue(row.appliesWhenNextConnected)
+
+            // A dial under the new gate (the user's next connect): nothing left to apply.
+            sessionGate.value = true
+            assertFalse(
+                app.birdo.vpn.ui.screen.birdoShieldRowState(
+                    true, vm.uiState.value.dnsFilteringAvailable, false,
+                    app.birdo.vpn.ui.screen.liveSessionShieldGate(vm.uiState.value.vpnState, vm.uiState.value.sessionShieldGate),
+                ).appliesWhenNextConnected,
+            )
+        } finally {
+            endSession()
+        }
+    }
+
+    /**
+     * Owner 2026-11-25: the other direction, while connected. Owner L1
+     * (2026-12-02): the row reads OFF and greyed, the next connect's state,
+     * and the session keeps filtering until it ends.
+     */
+    @Test
+    fun `MR-2373 a gate the server turns off while connected never re-dials, and the row stays OFF and greyed with the note until the session ends`() = runTest {
+        state.value = VpnState.Connected
+        sessionGate.value = true
+        every { prefs.dnsFilteringGateOn } returns true
+        coEvery { repository.getClientConfig() } returns ApiResult.Success(ClientConfigResponse(dnsFilteringAvailable = false))
+        val vm = viewModel()
+        try {
+            vm.fetchClientConfig()
+
+            val ui = vm.uiState.value
+            assertEquals(false, ui.dnsFilteringAvailable)
+            verify { prefs.dnsFilteringGateOn = false }
+            verify(exactly = 0) { vpnManager.requestSettingsReapply() }
+            coVerify(exactly = 0) { vpnManager.connect(any()) }
+            coVerify(exactly = 0) { vpnManager.connectMultiHop(any(), any()) }
+            coVerify(exactly = 0) { vpnManager.disconnect() }
+            val row = app.birdo.vpn.ui.screen.birdoShieldRowState(
+                dnsFilteringEnabled = true,
+                dnsFilteringAvailable = ui.dnsFilteringAvailable,
+                sessionShieldGate = app.birdo.vpn.ui.screen.liveSessionShieldGate(ui.vpnState, ui.sessionShieldGate),
+            )
+            assertTrue(row.visible)
+            assertFalse("reads OFF: what the next connect gets (owner L1)", row.checked)
+            assertFalse("greyed", row.enabled)
+            assertTrue(row.appliesWhenNextConnected)
+
+            // The session ends: the row goes, as the 2026-11-13 rule says.
+            endSession()
+            assertFalse(
+                app.birdo.vpn.ui.screen.birdoShieldRowState(
+                    true, vm.uiState.value.dnsFilteringAvailable, false,
+                    app.birdo.vpn.ui.screen.liveSessionShieldGate(vm.uiState.value.vpnState, vm.uiState.value.sessionShieldGate),
+                ).visible,
+            )
+        } finally {
+            endSession()
+        }
+    }
+
     // ── A1-007: the permission grant replays the exact dial ───────────────
 
     @Test
@@ -202,13 +305,14 @@ class VpnViewModelTest {
     @Test
     fun `a connect failure is not copied into a second banner`() = runTest {
         coEvery { repository.getServers(any()) } returns ApiResult.Success(listOf(server("s1", "DE", 10)))
-        coEvery { vpnManager.connect(any()) } returns ApiResult.Error("Upgrade required", 426)
+        coEvery { vpnManager.connect(any(), any(), any()) } returns ApiResult.Error("Upgrade required", 426)
         val vm = viewModel()
         vm.loadServers()
 
         vm.connect()
 
-        coVerify(exactly = 1) { vpnManager.connect("s1") }
+        // Whoever chose it (MR-2492's tests below pin that).
+        coVerify(exactly = 1) { vpnManager.connect("s1", any(), any()) }
         // VpnManager publishes the failure as the session's Error; the screen
         // draws that one banner.
         assertNull(vm.uiState.value.connectError)
@@ -333,6 +437,152 @@ class VpnViewModelTest {
         val vm = viewModel()
         vm.loadServers()
         assertEquals("ca-1", vm.uiState.value.selectedServer?.id)
+    }
+
+    // ── MR-2492: who chose the server Connect dials ───────────────────────
+    //
+    // A server the client chose may move to another country once if it goes
+    // offline; a location the user picked never leaves its country. VpnManager
+    // keeps the rule; the ViewModel says which kind of pick Connect dials.
+
+    private fun twoServers() {
+        coEvery { repository.getServers(any()) } returns ApiResult.Success(
+            listOf(server("a", "Austria", load = 90), server("z", "Zambia", load = 5)),
+        )
+    }
+
+    @Test
+    fun `MR-2492 Connect dials the pre-selected best server as the client's pick`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+
+        vm.connect()
+
+        coVerify(exactly = 1) { vpnManager.connect("z", null, SelectionOrigin.AUTOMATIC) }
+    }
+
+    @Test
+    fun `MR-2492 a location the user tapped is dialled as the user's, the pre-selected one included`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+
+        vm.pick("a")
+        vm.connect()
+        coVerify(exactly = 1) { vpnManager.connect("a", null, SelectionOrigin.USER) }
+
+        // Tapping the server the client had pre-selected makes it the user's too.
+        vm.pick("z")
+        vm.connect()
+        coVerify(exactly = 1) { vpnManager.connect("z", null, SelectionOrigin.USER) }
+        coVerify(exactly = 0) { vpnManager.connect(any(), any(), SelectionOrigin.AUTOMATIC) }
+    }
+
+    @Test
+    fun `MR-2492 a fresh process dials the last server as the client's pick when the client chose it`() = runTest {
+        every { prefs.lastServerId } returns "br-1"
+        every { prefs.lastServerAutoPicked } returns true
+        coEvery { repository.getServers(any()) } returns ApiResult.Success(
+            listOf(server("ca-1", "Canada", load = 5), server("br-1", "Brazil", load = 60)),
+        )
+        val vm = viewModel()
+        vm.loadServers()
+
+        vm.connect()
+
+        coVerify(exactly = 1) { vpnManager.connect("br-1", null, SelectionOrigin.AUTOMATIC) }
+    }
+
+    @Test
+    fun `MR-2492 a fresh process dials the last server as the user's when the user picked it`() = runTest {
+        every { prefs.lastServerId } returns "br-1"
+        every { prefs.lastServerAutoPicked } returns false
+        coEvery { repository.getServers(any()) } returns ApiResult.Success(
+            listOf(server("ca-1", "Canada", load = 5), server("br-1", "Brazil", load = 60)),
+        )
+        val vm = viewModel()
+        vm.loadServers()
+
+        vm.connect()
+
+        coVerify(exactly = 1) { vpnManager.connect("br-1", null, SelectionOrigin.USER) }
+    }
+
+    @Test
+    fun `MR-2492 Auto-Connect dials the last server as whoever chose it`() = runTest {
+        autoConnectReady()
+        every { prefs.lastServerAutoPicked } returns true
+        coEvery { vpnManager.connect(any(), any(), any()) } returns
+            ApiResult.Success(app.birdo.vpn.data.model.ConnectResponse(success = true))
+        viewModel()
+        testScheduler.advanceTimeBy(2_000)
+        testScheduler.runCurrent()
+
+        coVerify(exactly = 1) { vpnManager.connect("srv-1", null, SelectionOrigin.AUTOMATIC) }
+    }
+
+    // ── MR-2595: Home follows the one retry after no first handshake ──────
+    //
+    // The card names the server the tunnel landed on, and the next Connect
+    // dials it as whoever chose the location it replaced: Desktop #470's M1
+    // was a moved user pick relabelled as automatic, which then left its
+    // country on the next retry.
+
+    @Test
+    fun `MR-2595 the retry's notice reaches Home while it runs`() = runTest {
+        val vm = viewModel()
+
+        relayRetryNotice.value = SessionCopy.RELAY_RETRY_SAME_COUNTRY
+        assertEquals(SessionCopy.RELAY_RETRY_SAME_COUNTRY, vm.uiState.value.relayRetryNotice)
+
+        relayRetryNotice.value = null
+        assertNull(vm.uiState.value.relayRetryNotice)
+    }
+
+    @Test
+    fun `MR-2595 the card follows the retry of the client's pick, and Connect dials it as the client's`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+        // The pre-selected best server (z) did not answer; the retry landed on a.
+        assertEquals("z", vm.uiState.value.selectedServer?.id)
+
+        relayRetryLanded.tryEmit(RelayRetryLanding(server("a", "Austria", load = 90), SelectionOrigin.AUTOMATIC))
+        runCurrent()
+
+        assertEquals("a", vm.uiState.value.selectedServer?.id)
+        vm.connect()
+        coVerify(exactly = 1) { vpnManager.connect("a", null, SelectionOrigin.AUTOMATIC) }
+    }
+
+    @Test
+    fun `MR-2595 a user's pick the retry moved stays the user's`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+        // The user tapped z (the pre-selected one too), which did not answer.
+        vm.pick("z")
+
+        relayRetryLanded.tryEmit(RelayRetryLanding(server("a", "Austria", load = 90), SelectionOrigin.USER))
+        runCurrent()
+
+        assertEquals("a", vm.uiState.value.selectedServer?.id)
+        vm.connect()
+        coVerify(exactly = 1) { vpnManager.connect("a", null, SelectionOrigin.USER) }
+        coVerify(exactly = 0) { vpnManager.connect(any(), any(), SelectionOrigin.AUTOMATIC) }
+    }
+
+    @Test
+    fun `MR-2595 the card follows a retry that landed on a server the screen's list does not have yet`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+
+        relayRetryLanded.tryEmit(RelayRetryLanding(server("new-1", "Norway", load = 1), SelectionOrigin.USER))
+        runCurrent()
+
+        assertEquals("new-1", vm.uiState.value.selectedServer?.id)
     }
 
     // ── Round 7, item 4: a switch the network cut short ───────────────────
@@ -465,6 +715,31 @@ class VpnViewModelTest {
         io.mockk.verify { prefs.lastKnownPlan = null }
     }
 
+    /**
+     * MR-2492 round 3 (review of #652, L2): the next account starts from the
+     * safe default, the user's: no stored "the client chose it", and no
+     * pre-select of the last account marked as the client's pick.
+     */
+    @Test
+    fun `MR-2492 sign-out forgets who chose the last server`() = runTest {
+        twoServers()
+        val vm = viewModel()
+        vm.loadServers()
+        assertEquals("z", vm.uiState.value.selectedServer?.id)
+
+        vm.resetForSignOut()
+
+        io.mockk.verify { prefs.lastServerAutoPicked = false }
+        // The next account loads a list in which "z" is no longer the best:
+        // its own pre-select is the client's pick, the old one is not.
+        coEvery { repository.getServers(any()) } returns ApiResult.Success(
+            listOf(server("a", "Austria", load = 1), server("z", "Zambia", load = 5)),
+        )
+        vm.loadServers()
+        vm.connect()
+        coVerify(exactly = 1) { vpnManager.connect("a", null, SelectionOrigin.AUTOMATIC) }
+    }
+
     // ── A1-045 / A2-005: sign-out ordering ────────────────────────────────
 
     @Test
@@ -479,6 +754,46 @@ class VpnViewModelTest {
 
         released.complete(Unit)
         assertTrue(signedOut)
+    }
+
+    /**
+     * MR-2613 (review of #702, LOW): the sign-out latches the repository at
+     * its first step (VpnManager.disconnectForSignOut), and only a sign-in
+     * clears the latch. If the activity finishes during the release (up to
+     * 10 s), this view model's scope is cancelled, and with it AuthViewModel's:
+     * both are the same activity's. The logout must still follow, or the
+     * tokens stay stored behind a latch that answers every refresh "temporarily
+     * unavailable" until the next sign-in. The callback cannot do it then (it
+     * launches in AuthViewModel's cleared scope), so the view model signs out
+     * itself, once.
+     */
+    @Test
+    fun `a sign-out cancelled during the release still signs out`() = runTest {
+        val released = CompletableDeferred<Unit>()
+        coEvery { vpnManager.disconnectForSignOut() } coAnswers { released.await() }
+        val vm = viewModel()
+        var callbackRan = false
+
+        vm.disconnectForSignOut { callbackRan = true }
+        coVerify(exactly = 0) { repository.logout() }
+
+        // The activity finishes mid-release: its view models are cleared.
+        vm.viewModelScope.cancel()
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.logout() }
+        assertFalse("the callback's own scope is gone with this one", callbackRan)
+    }
+
+    @Test
+    fun `a sign-out that finishes its release leaves the logout to the callback`() = runTest {
+        val vm = viewModel()
+        var callbacks = 0
+
+        vm.disconnectForSignOut { callbacks++ }
+
+        assertEquals(1, callbacks)
+        coVerify(exactly = 0) { repository.logout() }
     }
 
     // ── P2-2: a kill switch that could not be armed stays on Home ────────

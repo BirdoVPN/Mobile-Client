@@ -134,6 +134,149 @@ class BirdoVpnServiceTest {
         assertNotEquals(a, b)
     }
 
+    // ── MR-2595: only the probe's no-answer verdict marks an Error ────────
+    //
+    // The retry on another relay is spent only by a TRUE no-answer (Desktop
+    // #470, review L2): never by the adapter, the kill switch, a rate limit,
+    // the Stealth helper or Quantum Protection. The service is where that is
+    // decided, and its verdicts need an Android runtime, so the places that
+    // mark an Error are pinned in its source, and nothing else may: the
+    // probe's two on a connect, and (L2, owner 2026-12-02) its verdict on a
+    // live switch's new server.
+
+    @Test
+    fun `MR-2595 an Error is not unanswered unless the service says so`() {
+        assertFalse(VpnState.Error("fail").unanswered)
+        assertFalse(VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED).unanswered)
+        assertNotEquals(
+            VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED),
+            VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED, unanswered = true),
+        )
+    }
+
+    private val serviceSource: String by lazy {
+        var dir = java.io.File("").absoluteFile
+        while (!java.io.File(dir, "settings.gradle.kts").isFile) {
+            dir = dir.parentFile ?: error("settings.gradle.kts not found above ${java.io.File("").absolutePath}")
+        }
+        java.io.File(dir, "app/src/main/java/app/birdo/vpn/service/BirdoVpnService.kt").readText()
+    }
+
+    private fun section(start: String, end: String): String {
+        assertTrue("BirdoVpnService.kt has no `$start`", serviceSource.contains(start))
+        return serviceSource.substringAfter(start).substringBefore(end)
+    }
+
+    @Test
+    fun `MR-2595 the probe's no-answer on the last transport is the Error marked unanswered`() {
+        val verdict = section("private fun onProbeVerdict(", "    // ── A1-034")
+        // Over Stealth there is no transport left: the Error says the server never answered.
+        val stealth = verdict.substringAfter("no handshake over stealth").substringBefore("TransportProbe.Result.ABORTED")
+        assertTrue(
+            "the probe's BLOCKED verdict over Stealth must publish its Error with `unanswered = true`",
+            stealth.contains("unanswered = true"),
+        )
+        // Direct, the verdict is remembered for this setup...
+        val direct = verdict.substringAfter("TransportProbe.Result.BLOCKED").substringBefore("no handshake over stealth")
+        assertTrue("the direct BLOCKED verdict must be remembered for its setup", direct.contains("unansweredGen = gen"))
+        // ...so the timeout that ends it, when VpnManager makes no fallback, says the same.
+        val timeout = section("private val connectTimeoutRunnable = Runnable {", "\n    }\n")
+        assertTrue(
+            "the connect timeout of a setup the probe found unanswered must mark its Error",
+            timeout.contains("unanswered = unansweredGen == gen"),
+        )
+    }
+
+    /**
+     * MR-2595 L2 (owner 2026-12-02, "Retry once, same country"): a live
+     * in-place switch whose NEW server never answers after the swap fails
+     * closed with an Error that says so, which may spend the one retry. The
+     * swap's own failures (wg-go refusing the config, a socket it could not
+     * protect) are this device's, and never carry the mark.
+     */
+    @Test
+    fun `MR-2595 L2 a live switch's new server that never answers is the Error marked unanswered, and only that`() {
+        val verdict = section("private fun onLiveRebuildVerdict(", "\n    /**")
+        val blocked = verdict.substringAfter("TransportProbe.Result.BLOCKED").substringBefore("TransportProbe.Result.ABORTED")
+        assertTrue(
+            "the live rebuild's BLOCKED verdict must fail closed with an Error marked `unanswered = true`",
+            blocked.contains("unanswered = true"),
+        )
+        val swap = section("private fun handleLiveRebuild(", "private fun prepareLiveRebuild(")
+        assertEquals(
+            "the swap's own failures must fail closed unmarked",
+            listOf("failLiveRebuildClosed(gen, id)", "failLiveRebuildClosed(gen, id)"),
+            Regex("""failLiveRebuildClosed\([^)]*\)""").findAll(swap).map { it.value }.toList(),
+        )
+    }
+
+    /**
+     * Review of #675, I2: the count below sees only a NAMED mark. A third
+     * positional argument (`VpnState.Error(m, k, true)`) would slip past it,
+     * so every Error the service builds is read argument by argument: a third
+     * one must be named `unanswered`.
+     */
+    @Test
+    fun `MR-2595 no Error in the service is marked by position`() {
+        val open = "VpnState.Error("
+        var from = 0
+        var seen = 0
+        while (true) {
+            val at = serviceSource.indexOf(open, from)
+            if (at < 0) break
+            seen++
+            val args = mutableListOf(StringBuilder())
+            var i = at + open.length
+            var depth = 1
+            var inString = false
+            while (i < serviceSource.length && depth > 0) {
+                val c = serviceSource[i]
+                if (inString) {
+                    if (c == '\\') {
+                        args.last().append(c).append(serviceSource[i + 1])
+                        i += 2
+                        continue
+                    }
+                    if (c == '"') inString = false
+                } else {
+                    when (c) {
+                        '"' -> inString = true
+                        '(' -> depth++
+                        ')' -> depth--
+                        ',' -> if (depth == 1) {
+                            args += StringBuilder()
+                            i++
+                            continue
+                        }
+                    }
+                }
+                if (depth > 0) args.last().append(c)
+                i++
+            }
+            val list = args.map { it.toString().trim() }.filter { it.isNotEmpty() }
+            if (list.size >= 3) {
+                assertTrue(
+                    "an Error in BirdoVpnService.kt has a third argument that is not named unanswered: $list",
+                    list[2].startsWith("unanswered"),
+                )
+            }
+            from = i
+        }
+        assertTrue("no VpnState.Error found in BirdoVpnService.kt: the scan is vacuous", seen >= 8)
+    }
+
+    @Test
+    fun `MR-2595 nothing else in the service marks an Error unanswered`() {
+        val marks = Regex("""\bunanswered\s*=(?!=)""").findAll(serviceSource).count()
+        assertEquals(
+            "BirdoVpnService.kt marks an Error unanswered in $marks places. Only the probe's three no-answer " +
+                "verdicts may (two on a connect, one on a live switch): a failure of this device's own must " +
+                "never spend the retry on another relay",
+            3,
+            marks,
+        )
+    }
+
     @Test
     fun `VpnState subtypes are distinguishable via when`() {
         val states = listOf(
