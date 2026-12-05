@@ -249,11 +249,37 @@ class BirdoRepository @Inject constructor(
         synchronized(sessionLock) {
             tokenManager.setTokens(accessToken, refreshToken)
             forgetRefreshState()
+            // MR-2613 (D-2): the next sign-in is what ends a sign-out's latch.
+            signingOut = false
         }
     }
 
-    /** MR-2613 (D-2), spec: the sign-out latch. Does nothing yet. */
-    fun beginSignOut() {}
+    /**
+     * MR-2613 (D-2, review of #475 / #666): set from the sign-out's first
+     * step ([beginSignOut]) until the next sign-in ([storeSignInTokens]).
+     * The sign-out window is up to the peer release's 10 s and the server
+     * half's 15 s, and a dial's /vpn/connect, a heartbeat or a superseded
+     * release still out in it got a 401 and refreshed: a session the user had
+     * just ended was renewed, or a token the server half was about to present
+     * was spent. While it is set, [refreshToken] sends nothing and answers
+     * TRANSIENT, so a 401 reaches its caller as "temporarily unavailable"
+     * (503), never as a sign-out of its own, which would clear the tokens
+     * before the server half read them. A refresh already on the wire still
+     * lands its pair: the server has consumed the token it presented, and
+     * [endServerSession] waits for it and signs out with what it landed
+     * (MR-2532).
+     */
+    @Volatile private var signingOut = false
+
+    /**
+     * MR-2613 (D-2): the sign-out has begun. Called by
+     * VpnManager.disconnectForSignOut, before the teardown and the peer
+     * release, and by [logout]. Nothing calls a sign-out off: only the next
+     * sign-in ends the latch.
+     */
+    fun beginSignOut() {
+        signingOut = true
+    }
 
     // ── Server cache ─────────────────────────────────────────────
 
@@ -485,10 +511,16 @@ class BirdoRepository @Inject constructor(
         // not in it, so cancelling it stops the WAITING at once while a round
         // trip already on the wire still finishes and is saved (round 7).
         val caller = currentCoroutineContext()[Job]
+        // MR-2613 (D-2): during a sign-out nothing refreshes, and a 401 does
+        // not wait on the lock behind a refresh on the wire either.
+        if (signingOut) return RefreshOutcome.TRANSIENT
         return refreshScope.async { lockedRefresh(staleAccessToken, caller) }.await()
     }
 
     private suspend fun lockedRefresh(staleAccessToken: String?, caller: Job?): RefreshOutcome = refreshMutex.withLock {
+        // MR-2613 (D-2): read again under the lock, for a caller that asked
+        // before the sign-out began and queued here.
+        if (signingOut) return@withLock RefreshOutcome.TRANSIENT
         if (staleAccessToken != null) {
             val current = tokenManager.getAccessToken()
             if (current != null && current != staleAccessToken) return@withLock RefreshOutcome.SUCCESS
@@ -823,6 +855,10 @@ class BirdoRepository @Inject constructor(
      * timeout the local clear still runs.
      */
     suspend fun logout() {
+        // MR-2613 (D-2): latched first, before endServerSession waits for a
+        // refresh on the wire, so nothing queues a refresh behind it.
+        // VpnManager.disconnectForSignOut has normally set it already.
+        beginSignOut()
         // The session generation is bumped AFTER the server call, with the clear
         // (as deleteAccount does), never before it. A refresh still in flight
         // when the user signs out (one the sign-out disconnect's 10 s bound gave

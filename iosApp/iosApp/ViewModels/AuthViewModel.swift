@@ -1404,18 +1404,27 @@ final class AuthViewModel: ObservableObject {
     // MARK: - Logout / Session Expiry
 
     /// Sign out. ORDER IS LOAD-BEARING for callers: run
-    /// `VpnViewModel.disconnect()` BEFORE this — logout wipes the shared
-    /// keychain the tunnel extension reads. Server-side revocation is
-    /// best-effort and never blocks the local wipe.
+    /// `VpnViewModel.disconnectForSignOut()` (or `disconnect()`) BEFORE this
+    /// — logout wipes the shared keychain the tunnel extension reads.
+    /// Server-side revocation is best-effort and never blocks the local wipe.
     ///
     /// MR-2532: both tokens are read before the wipe, and the server half
     /// (`APIClient.signOut`) presents the refresh token whenever the access
     /// token cannot end the session. It never refreshes.
-    func logout() {
+    ///
+    /// MR-2613 (D-3, review of #666): `release` is the peer release
+    /// `disconnectForSignOut` returned. It is sent FIRST, in the same detached
+    /// task as the server half and bounded at
+    /// `SignOutRevocation.peerReleaseTimeout`, so the bearer sign-out cannot
+    /// revoke the session the release presents. Neither holds the wipe up.
+    func logout(releasing release: SignOutRelease? = nil) {
         let tokens = SignOutTokens(accessToken: keychain.accessToken, refreshToken: keychain.refreshToken)
-        if tokens.accessToken != nil || tokens.refreshToken != nil {
+        if release != nil || tokens.accessToken != nil || tokens.refreshToken != nil {
             let api = self.api
             Task.detached {
+                if let release {
+                    await api.releasePeerForSignOut(keyId: release.keyId, bearer: release.bearer)
+                }
                 await api.signOut(tokens)
             }
         }

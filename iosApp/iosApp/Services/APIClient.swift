@@ -934,7 +934,10 @@ final class APIClient: @unchecked Sendable {
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
     /// sign-out's peer release. ONE `DELETE /vpn/connections/{keyId}` with
     /// `bearer`, never a refresh on its 401, at most
-    /// `SignOutRevocation.peerReleaseTimeout`. Nothing is sent when `bearer`
+    /// `SignOutRevocation.peerReleaseTimeout` in all (MR-2613, D-3:
+    /// `timeoutInterval` alone is URLSession's idle timeout, not a total, so
+    /// `SignOutRevocation.bounded` cancels it). `AuthViewModel.logout` awaits
+    /// it before the server half, in one task. Nothing is sent when `bearer`
     /// is already unusable (expired, or none): the server's stale-connection
     /// sweep frees the slot in about 5-10 minutes. A refresh here could
     /// replay a token a lost refresh already consumed, which the server reads
@@ -949,7 +952,11 @@ final class APIClient: @unchecked Sendable {
         request.httpMethod = "DELETE"
         request.timeoutInterval = SignOutRevocation.peerReleaseTimeout
         request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
-        _ = try? await session.data(for: request)
+        let release = request
+        let session = self.session
+        await SignOutRevocation.bounded(SignOutRevocation.peerReleaseTimeout) {
+            _ = try? await session.data(for: release)
+        }
     }
 
     /// Release the server-side WireGuard peer for a connection. The backend keeps
@@ -1150,8 +1157,21 @@ final class APIClient: @unchecked Sendable {
     /// nothing to a refresh wait, a backoff or a retry the last session earned,
     /// with or without a sign-out first. AuthViewModel calls this right after
     /// each sign-in's keychain save, before the session's first request.
+    /// MR-2613 (D-2): it is also what ends a sign-out's latch.
     func beginSession() async {
         await refreshActor.forgetSession()
+        await refreshActor.endSignOut()
+    }
+
+    /// MR-2613 (D-2, review of #475 / #666): the sign-out has begun.
+    /// `VpnViewModel.disconnectForSignOut` calls this first, before the
+    /// teardown. From now until the next sign-in (`beginSession`), nothing
+    /// refreshes: a dial's `/vpn/connect` or a heartbeat still out gets no
+    /// refresh on its 401 (`RefreshCoordinator.refresh` throws
+    /// `CancellationError`, which ends nothing), and the foreground owes no
+    /// retry. The sign-out's own requests never refresh anyway.
+    func beginSignOut() async {
+        await refreshActor.beginSignOut()
     }
 
     // MARK: - Token Refresh

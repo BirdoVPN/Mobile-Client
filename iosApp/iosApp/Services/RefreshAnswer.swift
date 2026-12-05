@@ -240,12 +240,23 @@ actor RefreshCoordinator {
     private(set) var joined = 0
     /// The error a held refresh throws, given the status it reports.
     private let heldError: @Sendable (Int) -> any Error
+    /// MR-2613 (D-2, review of #475 / #666): a sign-out has begun
+    /// (`beginSignOut`), and no sign-in since (`endSignOut`). While it is set
+    /// no refresh is sent, joined or owed.
+    private(set) var signingOut = false
 
     init(heldError: @escaping @Sendable (Int) -> any Error) {
         self.heldError = heldError
     }
 
     func refresh(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        // MR-2613 (D-2): during a sign-out nothing refreshes, and nobody waits
+        // on a refresh already on the wire either: the session is the
+        // sign-out's to end. `CancellationError` is transient, so
+        // `logoutIfUnauthorized` ignores it and the caller ends nothing.
+        if signingOut {
+            throw CancellationError()
+        }
         if let task = inFlight {
             joined += 1
             try await task.value
@@ -305,14 +316,22 @@ actor RefreshCoordinator {
     /// MR-1771 / MR-2500: whether the app coming to the foreground should
     /// retry: a refresh is owed, none is in flight, and the wait is over.
     func retryIsDue() -> Bool {
-        inFlight == nil && holdOff.retryIsDue(now: Date())
+        !signingOut && inFlight == nil && holdOff.retryIsDue(now: Date())
     }
 
-    /// MR-2613 (D-2), spec: the sign-out latch. Does nothing yet.
-    func beginSignOut() {}
+    /// MR-2613 (D-2): the sign-out has begun (`APIClient.beginSignOut`, the
+    /// first step of `VpnViewModel.disconnectForSignOut`). A refresh already
+    /// on the wire still finishes: the server has consumed the token it
+    /// presented, and the keychain's fence decides what is kept (#671).
+    func beginSignOut() {
+        signingOut = true
+    }
 
-    /// MR-2613 (D-2), spec: the next sign-in ends the latch. Does nothing yet.
-    func endSignOut() {}
+    /// MR-2613 (D-2): a sign-in stored a new session (`APIClient.beginSession`).
+    /// Nothing else ends the latch: nothing calls a sign-out off.
+    func endSignOut() {
+        signingOut = false
+    }
 }
 
 // MARK: - MR-2532: a sign-out never refreshes
@@ -323,8 +342,12 @@ struct SignOutTokens: Sendable {
     let refreshToken: String?
 }
 
-/// MR-2613 (D-3), spec: the sign-out's peer release, handed from
-/// `VpnViewModel.disconnectForSignOut` to `AuthViewModel.logout(releasing:)`.
+/// MR-2613 (D-3, review of #666): the sign-out's peer release, as
+/// `VpnViewModel.disconnectForSignOut` hands it to
+/// `AuthViewModel.logout(releasing:)`: the session's key id and the access
+/// token read before the wipe. The logout sends it and then the server half
+/// in ONE task, so the bearer sign-out cannot revoke the session under the
+/// release. Its bearer never prints (CredentialRedactingModels.swift).
 struct SignOutRelease: Sendable, Equatable {
     let keyId: String
     let bearer: String?
@@ -401,8 +424,21 @@ enum SignOutRevocation {
     /// (review of #666, M3; Android `SIGN_OUT_RELEASE_TIMEOUT_MS`).
     static let peerReleaseTimeout: TimeInterval = 10
 
-    /// MR-2613 (D-3), spec: runs `work` with no bound yet.
+    /// MR-2613 (D-3, review of #666): runs `work` for at most `seconds` in
+    /// all, then cancels it and returns. `URLRequest.timeoutInterval` is an
+    /// idle timeout (the longest gap between bytes), so a release whose bytes
+    /// trickle in, or one stuck connecting, could run to the session's 60 s
+    /// resource timeout; this is the total. `work` must stop when cancelled,
+    /// as `URLSession.data(for:)` does: the group waits for it to end.
     static func bounded(_ seconds: TimeInterval, _ work: @escaping @Sendable () async -> Void) async {
-        await work()
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                _ = try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
+            }
+            // Whichever ends first: the work, or the bound.
+            _ = await group.next()
+            group.cancelAll()
+        }
     }
 }
