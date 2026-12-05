@@ -717,43 +717,44 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
 
-        let data: Data
-        let response: URLResponse
+        let result: Result<(Data, URLResponse), Error>
         do {
-            (data, response) = try await heartbeatTransport.send(request)
-        } catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {
+            result = .success(try await heartbeatTransport.send(request))
+        } catch {
+            result = .failure(error)
+        }
+        // MR-2832 (vpn-88 LOW-4): what the result means is
+        // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
+        // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
+        // judged; everything else is logged and ignored.
+        switch HeartbeatBeatOutcome.of(result) {
+        case .judge(let reply):
+            // MR-2524: the host's HeartbeatResult and decoder, so the two read
+            // every reply alike: an absent `valid` is valid, and a surprise in
+            // an additive field never fails the reply.
+            actOnHeartbeat(reply, keyId: keyId)
+        case .skipped:
             // MR-953 F1: no way into the tunnel, so the beat is skipped. It is
             // never sent around the tunnel instead.
             os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
-            return
-        } catch {
+        case .transportFailed(let cause):
             // Transient transport failure — NEVER tear down over a missed beat.
             // vpn-88 LOW-1: say why, by the case's name only. The enum is
             // payload-free (CaseIterable keeps it so), and anything else is
             // "unclassified", never its own description.
-            let cause = (error as? TunnelHeartbeatTransport.TransportError).map { String(describing: $0) } ?? "unclassified"
             os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)
+        case .ignoredStatus(let status):
+            // A stale/expired token surfaces as 401 here (the extension cannot
+            // refresh tokens — it has no refresh token). Do NOT tear down: the host
+            // app passes a fresh token on the next connect, and the kernel tunnel's
+            // PersistentKeepalive keeps handshaking so the backend's handshake-age
+            // check keeps the peer alive. Only a reply that ENDS the session tears down.
+            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, status)
+        case .unreadable:
+            // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
+            // kill a live tunnel (matches the host HeartbeatResult default).
             return
         }
-        guard let http = response as? HTTPURLResponse else { return }
-        // A stale/expired token surfaces as 401 here (the extension cannot
-        // refresh tokens — it has no refresh token). Do NOT tear down: the host
-        // app passes a fresh token on the next connect, and the kernel tunnel's
-        // PersistentKeepalive keeps handshaking so the backend's handshake-age
-        // check keeps the peer alive. Only a reply that ENDS the session tears down.
-        guard (200...299).contains(http.statusCode) else {
-            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, http.statusCode)
-            return
-        }
-        // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
-        // kill a live tunnel (matches the host HeartbeatResult default).
-        // MR-2524: it IS the host's HeartbeatResult and decoder now, so the two
-        // read every reply alike: an absent `valid` is valid, and a surprise in
-        // an additive field never fails the reply.
-        guard let reply = try? JSONDecoder().decode(HeartbeatResult.self, from: data) else {
-            return
-        }
-        actOnHeartbeat(reply, keyId: keyId)
     }
 
     /// The heartbeat request, shared by the periodic beat and the MR-1623 probe

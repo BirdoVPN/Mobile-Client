@@ -72,3 +72,42 @@ final class HeartbeatSingleFlight: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+/// MR-2832 (vpn-88 LOW-4): what one beat's result means.
+///
+/// Only a 2xx whose body decodes as the host's `HeartbeatResult` (the host's
+/// decoder too, MR-2524) is judged by `actOnHeartbeat`. Everything else is
+/// ignored, so a missed beat never ends a live tunnel: a transport failure,
+/// a stale-token 401, a 5xx, a body that is not a reply. That rule used to
+/// live inline in `PacketTunnelProvider.sendHeartbeat`, which BirdoVPNTests
+/// cannot compile; here HeartbeatBeatTests runs it once per class.
+enum HeartbeatBeatOutcome: Equatable, Sendable {
+    /// A 2xx `HeartbeatResult`: the provider judges it.
+    case judge(HeartbeatResult)
+    /// No way into the tunnel (`.tunnelUnavailable`): the beat was sent
+    /// nowhere, and never around the tunnel.
+    case skipped
+    /// The transport failed; ignored. `cause` is the `HeartbeatTransportError`
+    /// case's name, or "unclassified" for any other error, never the error's
+    /// own description (vpn-88 LOW-1): the provider logs it `%{public}`.
+    case transportFailed(cause: String)
+    /// Not a 2xx (a stale-token 401, a 5xx); ignored whatever the body says.
+    case ignoredStatus(Int)
+    /// A 2xx whose body is not a `HeartbeatResult`, or an answer that is not
+    /// HTTP; ignored (fail OPEN).
+    case unreadable
+
+    /// The outcome of one `TunnelHeartbeatTransport.send`.
+    static func of(_ result: Result<(Data, URLResponse), Error>) -> HeartbeatBeatOutcome {
+        switch result {
+        case .failure(let error):
+            if (error as? HeartbeatTransportError) == .tunnelUnavailable { return .skipped }
+            return .transportFailed(cause: (error as? HeartbeatTransportError).map { String(describing: $0) } ?? "unclassified")
+        case .success(let (data, response)):
+            guard let http = response as? HTTPURLResponse else { return .unreadable }
+            guard (200...299).contains(http.statusCode) else { return .ignoredStatus(http.statusCode) }
+            guard let reply = try? JSONDecoder().decode(HeartbeatResult.self, from: data) else { return .unreadable }
+            return .judge(reply)
+        }
+    }
+}

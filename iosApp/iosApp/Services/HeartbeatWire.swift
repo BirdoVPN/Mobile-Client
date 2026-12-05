@@ -45,7 +45,9 @@ enum HeartbeatReason: String, CaseIterable, Sendable {
 ///
 /// The host acts on the whole reply through `HeartbeatPolicy` below
 /// (MR-2343). It never shows `message`: the outcome carries the sentence.
-struct HeartbeatResult: Sendable {
+/// Equatable for the extension's `HeartbeatBeatOutcome` (MR-2832), whose
+/// tests compare outcomes.
+struct HeartbeatResult: Sendable, Equatable {
     let valid: Bool
     let serverOnline: Bool?
     let message: String?
