@@ -1,6 +1,6 @@
 [package]
 name = "rosenpass-jni"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 # ml-kem and its chain (kem, sha3, keccak, hybrid-array, module-lattice) are
 # edition 2024 with rust-version = "1.85"; ctutils (under module-lattice and

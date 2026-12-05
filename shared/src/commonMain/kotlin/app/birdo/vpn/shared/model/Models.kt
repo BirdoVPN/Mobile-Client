@@ -888,6 +888,21 @@ data class ConnectResponse(
     val rosenpassPublicKey: String? = null,
     val rosenpassEndpoint: String? = null,
     /**
+     * MR-2597 (contract 1.1.0, birdo-web #968): the BirdoPQ key-confirmation
+     * tag, Base64 of 32 bytes, sent with the two fields above on a
+     * post-quantum connect. The app derives the same value from its own
+     * shared secret and refuses the connect when they differ, before the PSK
+     * exists (`BirdoPqManager`, `BirdoPqWire.confirmTag`).
+     *
+     * Kept as a raw [JsonElement], as [ClientConfigResponse.plans] is, so that
+     * NO value of it can fail the decode of the whole reply (Desktop-Client
+     * #476, review L2): JSON `null` is read as no tag, any other value that is
+     * not a tag is a mismatch, never the no-tag path and never a parse error.
+     * Absent from an older server: the PSK is then derived without the check,
+     * as before. Never printed.
+     */
+    val pqKeyConfirmTag: JsonElement? = null,
+    /**
      * A1-034: echoes [ConnectRequest.currentKeyId] when — and only when — the
      * server deferred that key's eviction for a rebuild. Anything else means
      * the old peer was, or may have been, evicted inline.
@@ -944,6 +959,7 @@ data class ConnectResponse(
             "xrayUuid=${redacted(xrayUuid)}, xrayPublicKey=$xrayPublicKey, xrayShortId=${redacted(xrayShortId)}, " +
             "xraySni=$xraySni, xrayFlow=$xrayFlow, quantumEnabled=$quantumEnabled, " +
             "rosenpassPublicKey=${redacted(rosenpassPublicKey)}, rosenpassEndpoint=$rosenpassEndpoint, " +
+            "pqKeyConfirmTag=${redacted(pqKeyConfirmTag?.toString())}, " +
             "deferredKeyId=$deferredKeyId, rebuildRefused=$rebuildRefused, quotaExceeded=$quotaExceeded, " +
             "refusalReason=$refusalReason)"
 }
@@ -1063,6 +1079,12 @@ data class MultiHopConnectResponse(
     val quantumEnabled: Boolean = false,
     val rosenpassPublicKey: String? = null,
     val rosenpassEndpoint: String? = null,
+    /**
+     * MR-2597 — see [ConnectResponse.pqKeyConfirmTag]. The multi-hop reply is
+     * the ENTRY connect's (birdo-web multi-hop.service.ts), so this is the tag
+     * for the ciphertext this app decapsulates.
+     */
+    val pqKeyConfirmTag: JsonElement? = null,
     /** A1-034 — see [ConnectResponse.deferredKeyId]. */
     val deferredKeyId: String? = null,
     /** A1-034 — see [ConnectResponse.rebuildRefused]. */
@@ -1083,6 +1105,7 @@ data class MultiHopConnectResponse(
             "xrayUuid=${redacted(xrayUuid)}, xrayPublicKey=$xrayPublicKey, xrayShortId=${redacted(xrayShortId)}, " +
             "xraySni=$xraySni, xrayFlow=$xrayFlow, quantumEnabled=$quantumEnabled, " +
             "rosenpassPublicKey=${redacted(rosenpassPublicKey)}, rosenpassEndpoint=$rosenpassEndpoint, " +
+            "pqKeyConfirmTag=${redacted(pqKeyConfirmTag?.toString())}, " +
             "deferredKeyId=$deferredKeyId, rebuildRefused=$rebuildRefused, quotaExceeded=$quotaExceeded, " +
             "refusalReason=$refusalReason)"
 }

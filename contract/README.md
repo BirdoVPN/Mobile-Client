@@ -7,13 +7,24 @@ the Free allowance's `quotaExceeded` refusal and `quota_check_unavailable` 503
 in #590, for the heartbeat `reason` field made optional in #599, for the
 retryable `tunnel_address_unavailable` 503 in #711, and for the shared error
 envelope (`ErrorEnvelope`, `RetryableDetails`, MR-1637) and the connect
-refusal's typed `refusalReason` (`$defs.ConnectRefusal`, MR-139) in #739 —
-birdo-web ccb459be, blob 6df1d62ea9efe1afaa03a7c094db6daa50f621ff). It is
+refusal's typed `refusalReason` (`$defs.ConnectRefusal`, MR-139) in #739, for
+the contract version stamp (`x-contractVersion`, MR-197) in #875, and for the
+BirdoPQ key-confirmation tag `pqKeyConfirmTag` (contract 1.1.0, MR-2417) in
+#968 — birdo-web 551b1d9d, blob e4eccbcf6341811801d1f0a4572b74bd3b5f30d8). It is
 GENERATED there (`cd backend && npm run contract:generate`)
 from the code that enforces the wire contract — class-validator on
 `ConnectDto` for `POST /vpn/connect`, the `.strict()` zod schema for
 `POST /vpn/multi-hop/connect` — and pinned by `protocol-schema.spec.ts`, so a
 backend contract change cannot merge without regenerating it.
+
+**Version (MR-197 / MR-1754).** The schema carries `x-contractVersion` (also
+`_status.contractVersion`), and `contract/CONTRACT_VERSION` repeats it. The app
+sends it as `X-Birdo-Contract` on every request (`data/api/ContractVersion.kt`,
+`AuthInterceptor`; iOS `ClientIdentity.contractVersion`, `APIClient`), and
+`ContractVersionTest` fails when the schema, the file and both constants
+disagree. When you re-vendor, update the pin (`CONTRACT.sha256`), the version
+file and both constants together. The weekly drift job that compares against
+birdo-web needs a read token the owner has not created yet and is not in place.
 
 **Never edit this copy.** Refresh it from birdo-web `main`:
 
