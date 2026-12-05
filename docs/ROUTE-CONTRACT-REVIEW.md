@@ -103,6 +103,44 @@ arrives only while the node still carries the peer. A node that has already
 dropped the peer carries nothing; the dead-tunnel check (MR-1622) and the
 dead-key probe find that instead.
 
+#### Bounds and accepted costs (MR-2833, vpn-88's #710 NITs)
+
+- **How often the probe leaves the tunnel.** Only after a dead-tunnel verdict.
+  When the answer hands the session to the host and the verdict was the fast
+  20 s rule, the provider keeps watching (`DeadTunnelProbe.decision`,
+  `.keepWatching`). That resets the rule's clock, so the next verdict, and the
+  next probe, comes about 30 s later: one 10 s tick for the clock to start,
+  then 20 s of unanswered sends. Once the last handshake is 180 s old, the
+  stall backstop fires on the first tick after a reset, and its verdict
+  re-dials or charges the breaker without another wait. So one dead episode
+  sends at most about 7 probes outside the tunnel, each bounded by
+  `DeadTunnelProbe.timeout` (5 s). A healthy tunnel sends none.
+- **No virtual interface, no beat.** On iOS 18 / macOS 15,
+  `virtualInterface` is nil until the tunnel's settings are applied and after
+  it stops. The beat is then skipped ("Heartbeat skipped: no route into the
+  tunnel") and the next one tries again 30 s later. It does not fall back to
+  `createTCPConnectionThroughTunnel`: that is deprecated there, and with no
+  interface up there is no tunnel to go through.
+- **A full TLS handshake every beat.** Each beat is a new connection with
+  `Connection: close`, and the iOS 18 path turns session resumption off, so
+  every beat is a full handshake, two a minute. Accepted. Resumption would
+  skip the verify block, and with it the pin check, on a resumed connection. A
+  connection kept open between beats would need its own liveness handling
+  inside the extension's memory ceiling.
+- **The iOS 17 / macOS 14 path's TLS settings.** Its TLS is configured through
+  `NWTLSParameters`, deprecated since iOS 18 / macOS 15. It sets the TLS 1.2
+  floor, but it does not narrow the cipher suites to ATS's or turn resumption
+  off explicitly, as the iOS 18 path does. Accepted for now:
+  - the pin check runs in `evaluateTrust` on the chain the connection
+    presents;
+  - nothing is written until that check approved THIS connection
+    (`PinnedWriteGate`), so a connection that skipped it fails closed;
+  - the path runs only on the deployment floors;
+  - a change to it cannot be tested on CI. The unit bundle cannot link
+    NetworkExtension, so only a device session on iOS 17 would show it.
+
+  Narrowing the suites through `SSLCipherSuites` is a decision for the lead.
+
 Device checks (the owner's, and they gate the merge): during a healthy session
 a capture on the physical interface shows no TLS to api.birdo.app from the
 extension (the probe fires only after a dead-tunnel verdict), and the server's
