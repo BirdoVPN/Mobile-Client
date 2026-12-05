@@ -547,7 +547,7 @@ final class HeartbeatPolicyTests: XCTestCase {
     /// installs nothing once the session is gone.
     func testASignOutOrADeletionStopsTheInPlaceAttempt() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        for start in ["func disconnectForSignOut() async {", "func tearDownForAccountDeletion() -> Bool {"] {
+        for start in ["func disconnectForSignOut() async -> SignOutRelease? {", "func tearDownForAccountDeletion() -> Bool {"] {
             let body = slice(vm, from: start, to: "\n    }\n")
             let bump = try XCTUnwrap(body.range(of: "relayRetryGeneration &+= 1"), start)
             let stop = try XCTUnwrap(body.range(of: "vpnManager.disconnect()"), start)

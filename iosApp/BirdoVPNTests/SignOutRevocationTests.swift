@@ -88,6 +88,15 @@ final class SignOutRevocationTests: XCTestCase {
         }
     }
 
+    /// MR-2613 (D-3): nor does the peer release's bearer, now that it is
+    /// handed from `disconnectForSignOut` to `logout(releasing:)`.
+    func testTheSignOutReleasePrintsNoToken() {
+        let release = SignOutRelease(keyId: "key-1", bearer: "access-secret-xyz")
+        for printed in ["\(release)", String(describing: release), String(reflecting: release)] {
+            XCTAssertFalse(printed.contains("access-secret-xyz"), printed)
+        }
+    }
+
     // MARK: - Source pins (APIClient and AuthViewModel cannot be compiled here)
 
     private func source(_ path: String) throws -> String {
@@ -115,7 +124,7 @@ final class SignOutRevocationTests: XCTestCase {
     /// APIClient.signOut; the bearer-only `logout(bearerToken:)` is gone.
     func testTheSignOutReadsBothTokensBeforeTheWipe() throws {
         let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
-        let logout = slice(vm, from: "    func logout() {", to: "\n    }\n")
+        let logout = slice(vm, from: "    func logout(releasing release: SignOutRelease? = nil) {", to: "\n    }\n")
         let read = try XCTUnwrap(logout.range(of:
             "SignOutTokens(accessToken: keychain.accessToken, refreshToken: keychain.refreshToken)"))
         let send = try XCTUnwrap(logout.range(of: "await api.signOut(tokens)"))
@@ -190,26 +199,35 @@ final class SignOutRevocationTests: XCTestCase {
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"), the
     /// WHOLE sign-out with the tunnel up and the access token expired:
-    /// `disconnectForSignOut` (the peer release) and then `logout` (the
-    /// session). Every request on the way is sent once with what is on file
-    /// and never through a refresh, and the release does not hold the local
-    /// wipe up (review of #666, H1 and M3). Before, the release was
-    /// `api.disconnect(keyId:)`, an authenticated `performRequest` whose 401
-    /// refreshed and retried, awaited before the wipe.
+    /// `disconnectForSignOut` (the teardown, and the peer release it hands
+    /// back) and then `logout(releasing:)` (the release, then the session).
+    /// Every request on the way is sent once with what is on file and never
+    /// through a refresh, and neither holds the local wipe up (review of
+    /// #666, H1 and M3). Before, the release was `api.disconnect(keyId:)`, an
+    /// authenticated `performRequest` whose 401 refreshed and retried, awaited
+    /// before the wipe.
+    ///
+    /// MR-2613 (D-3): the release and the server half are ONE detached task,
+    /// the release first. As two detached tasks they raced: a bearer sign-out
+    /// that won revoked the session the release's DELETE presented, which
+    /// then got a 401 and left the slot to the sweep. The release's bound is
+    /// a total (`SignOutRevocation.bounded`), not URLSession's idle timeout.
     func testTheWholeSignOutNeverRefreshes() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        let release = slice(vm, from: "    func disconnectForSignOut() async {", to: "\n    }\n")
+        let release = slice(vm, from: "    func disconnectForSignOut() async -> SignOutRelease? {", to: "\n    }\n")
         XCTAssertFalse(release.contains("api.disconnect(keyId:"), "the release refreshes on a 401")
-        XCTAssertTrue(release.contains("let bearer = api.storedAccessToken"), "the bearer must be read before the wipe")
-        XCTAssertTrue(release.contains(
-            "Task.detached { await api.releasePeerForSignOut(keyId: keyId, bearer: bearer) }"),
-            "the release must not hold the local wipe up")
+        XCTAssertTrue(release.contains("return SignOutRelease(keyId: keyId, bearer: api.storedAccessToken)"),
+                      "the bearer must be read before the wipe and the release handed to the logout")
+        XCTAssertFalse(release.contains("Task.detached"), "the release races the server half again")
+        XCTAssertFalse(release.contains("releasePeerForSignOut"), "the release is sent apart from the server half")
         XCTAssertFalse(release.contains("try? await api."), "nothing in the release is awaited")
 
         let api = try source("iosApp/Services/APIClient.swift")
         let peer = slice(api, from: "func releasePeerForSignOut(keyId: String, bearer: String?) async {", to: "\n    }\n")
         XCTAssertTrue(peer.contains("guard SignOutRevocation.releasesPeer(bearer: bearer, now: Date()), let bearer else { return }"))
         XCTAssertTrue(peer.contains("request.timeoutInterval = SignOutRevocation.peerReleaseTimeout"))
+        XCTAssertTrue(peer.contains("await SignOutRevocation.bounded(SignOutRevocation.peerReleaseTimeout) {"),
+                      "the release is bounded only by URLSession's idle timeout")
         let signOut = slice(api, from: "func signOut(_ tokens: SignOutTokens) async {", to: "\n    }\n")
         let post = slice(api, from: "private func postLogout(bearer: String?, refreshToken: String?) async -> Int? {",
                          to: "\n    }\n")
@@ -218,10 +236,65 @@ final class SignOutRevocationTests: XCTestCase {
                 XCTAssertFalse(body.contains(refreshing), "\(name) reaches \(refreshing)")
             }
         }
-        // ...and the sign-out itself hands both tokens, read before the wipe,
-        // to that one server half (testTheSignOutReadsBothTokensBeforeTheWipe).
+        // ...and the sign-out itself sends the release, then hands both
+        // tokens, read before the wipe, to that one server half
+        // (testTheSignOutReadsBothTokensBeforeTheWipe), in one task.
         let auth = try source("iosApp/ViewModels/AuthViewModel.swift")
-        let logout = slice(auth, from: "    func logout() {", to: "\n    }\n")
-        XCTAssertEqual(logout.components(separatedBy: "await api.").count - 1, 1, "one server call in logout()")
+        let logout = slice(auth, from: "    func logout(releasing release: SignOutRelease? = nil) {", to: "\n    }\n")
+        XCTAssertEqual(logout.components(separatedBy: "Task.detached").count - 1, 1,
+                       "one task for the release and the server half")
+        let sendRelease = try XCTUnwrap(logout.range(of:
+            "await api.releasePeerForSignOut(keyId: release.keyId, bearer: release.bearer)"))
+        let endSession = try XCTUnwrap(logout.range(of: "await api.signOut(tokens)"))
+        XCTAssertLessThan(sendRelease.lowerBound, endSession.lowerBound, "the server half goes before the release")
+        XCTAssertEqual(logout.components(separatedBy: "await api.").count - 1, 2,
+                       "the release and one server half in logout()")
+    }
+
+    /// MR-2613 (D-2, review of #475 / #666): the sign-out latch. It is set at
+    /// the sign-out's first step, before the teardown, so a dial or a
+    /// heartbeat still out refreshes nothing; every refresh goes through the
+    /// coordinator that holds it (RefreshAnswerTests); and only a sign-in
+    /// ends it. APIClient cannot be compiled here.
+    func testTheSignOutLatchIsSetFirstAndOnlyASignInEndsIt() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let release = slice(vm, from: "    func disconnectForSignOut() async -> SignOutRelease? {", to: "\n    }\n")
+        let latch = try XCTUnwrap(release.range(of: "await api.beginSignOut()"))
+        let teardown = try XCTUnwrap(release.range(of: "vpnManager.disconnect()"))
+        XCTAssertLessThan(latch.lowerBound, teardown.lowerBound, "the teardown runs before the latch")
+
+        let api = try source("iosApp/Services/APIClient.swift")
+        let begin = slice(api, from: "func beginSignOut() async {", to: "\n    }\n")
+        XCTAssertTrue(begin.contains("await refreshActor.beginSignOut()"))
+        let session = slice(api, from: "func beginSession() async {", to: "\n    }\n")
+        XCTAssertTrue(session.contains("await refreshActor.endSignOut()"), "a sign-in leaves the latch set")
+        let invalidate = slice(api, from: "func invalidateSession() async {", to: "\n    }\n")
+        XCTAssertFalse(invalidate.contains("endSignOut"), "the sign-out's own wipe ends the latch")
+        XCTAssertEqual(api.components(separatedBy: "refreshActor.endSignOut()").count - 1, 1)
+        // Every refresh is the coordinator's, where the latch is read.
+        XCTAssertEqual(api.components(separatedBy: "refreshActor.refresh {").count - 1,
+                       api.components(separatedBy: "self?.refreshTokens()").count - 1,
+                       "a refresh that does not go through the coordinator")
+    }
+
+    /// MR-2613 (D-3): every sign-out that tears down with
+    /// `disconnectForSignOut` hands the release it returns to
+    /// `logout(releasing:)`. A call site that dropped it would never release
+    /// the peer (the slot would wait for the server's sweep).
+    func testEverySignOutHandsItsReleaseToTheLogout() throws {
+        var sites = 0
+        for path in ["iosApp/Views/HomeView.swift", "iosApp/Views/ProfileView.swift",
+                     "iosApp/Views/ReplaceNumberSheet.swift"] {
+            let view = try source(path)
+            let calls = view.components(separatedBy: "await vpnVM.disconnectForSignOut()").count - 1
+            let handed = view.components(separatedBy:
+                "let release = await vpnVM.disconnectForSignOut()").count - 1
+            let logouts = view.components(separatedBy: "authVM.logout(releasing: release)").count - 1
+            XCTAssertGreaterThan(calls, 0, path)
+            XCTAssertEqual(handed, calls, "\(path): a release is dropped")
+            XCTAssertEqual(logouts, calls, "\(path): a logout without its release")
+            sites += calls
+        }
+        XCTAssertEqual(sites, 4, "Home, Profile's confirmation, Profile's one tap, Replace number's sign in again")
     }
 }

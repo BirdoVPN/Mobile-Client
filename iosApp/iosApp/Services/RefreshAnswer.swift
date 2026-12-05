@@ -307,6 +307,12 @@ actor RefreshCoordinator {
     func retryIsDue() -> Bool {
         inFlight == nil && holdOff.retryIsDue(now: Date())
     }
+
+    /// MR-2613 (D-2), spec: the sign-out latch. Does nothing yet.
+    func beginSignOut() {}
+
+    /// MR-2613 (D-2), spec: the next sign-in ends the latch. Does nothing yet.
+    func endSignOut() {}
 }
 
 // MARK: - MR-2532: a sign-out never refreshes
@@ -315,6 +321,13 @@ actor RefreshCoordinator {
 struct SignOutTokens: Sendable {
     let accessToken: String?
     let refreshToken: String?
+}
+
+/// MR-2613 (D-3), spec: the sign-out's peer release, handed from
+/// `VpnViewModel.disconnectForSignOut` to `AuthViewModel.logout(releasing:)`.
+struct SignOutRelease: Sendable, Equatable {
+    let keyId: String
+    let bearer: String?
 }
 
 /// MR-2532 [SIGNOUT-DURING-REFRESH-HOLD], owner decision 2026-11-20 (option
@@ -387,4 +400,9 @@ enum SignOutRevocation {
     /// The sign-out's peer release never holds the sign-out longer than this
     /// (review of #666, M3; Android `SIGN_OUT_RELEASE_TIMEOUT_MS`).
     static let peerReleaseTimeout: TimeInterval = 10
+
+    /// MR-2613 (D-3), spec: runs `work` with no bound yet.
+    static func bounded(_ seconds: TimeInterval, _ work: @escaping @Sendable () async -> Void) async {
+        await work()
+    }
 }

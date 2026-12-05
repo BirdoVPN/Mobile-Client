@@ -252,6 +252,9 @@ class BirdoRepository @Inject constructor(
         }
     }
 
+    /** MR-2613 (D-2), spec: the sign-out latch. Does nothing yet. */
+    fun beginSignOut() {}
+
     // ── Server cache ─────────────────────────────────────────────
 
     @Volatile private var cachedServers: List<VpnServer>? = null

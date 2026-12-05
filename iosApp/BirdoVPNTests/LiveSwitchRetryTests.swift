@@ -498,7 +498,7 @@ final class LiveSwitchRetryTests: XCTestCase {
     /// every wait: it then neither dials nor says anything, and is not counted.
     func testANewerDialASignOutOrADeletionEndsTheRetry() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        for start in ["func disconnect() {", "func disconnectForSignOut() async {",
+        for start in ["func disconnect() {", "func disconnectForSignOut() async -> SignOutRelease? {",
                       "func tearDownForAccountDeletion() -> Bool {", "func selectServerLive(_ server: ServerInfo) {"] {
             XCTAssertTrue(slice(vm, from: start, to: "\n    }\n").contains("relayRetryGeneration &+= 1"), start)
         }

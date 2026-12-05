@@ -5822,6 +5822,25 @@ class VpnManagerTest {
         coVerify(exactly = 0) { repository.disconnectVpn(any()) }
     }
 
+    /**
+     * MR-2613 (D-2, review of #475 / #666): the sign-out latches the
+     * repository at its first step, before the teardown and the peer release,
+     * so a dial or a heartbeat still out refreshes nothing during the
+     * release's 10 s (BirdoRepository.beginSignOut).
+     */
+    @Test
+    fun `a sign-out latches the repository before it releases the peer`() = runTest {
+        connectAndEstablish()
+
+        vpnManager.disconnectForSignOut()
+        runCurrent()
+
+        coVerifyOrder {
+            repository.beginSignOut()
+            repository.releasePeerForSignOut("key-123")
+        }
+    }
+
     @Test
     fun `a plain Disconnect still releases through disconnectVpn`() = runTest {
         connectAndEstablish()
