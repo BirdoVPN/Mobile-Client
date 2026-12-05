@@ -86,4 +86,37 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
         XCTAssertTrue(handler.contains("self?.handleDataPlaneFailure(.diedAfterHandshake"),
                       "a tunnel that cannot resume must go through the circuit breaker")
     }
+
+    /// One dead tunnel is charged to the breaker ONCE. A resume that ran out of
+    /// retries now reaches the same entry as the liveness check (Mobile #605's
+    /// stalled tunnel too), and the breaker HOLDS a tunnel it charged when
+    /// on-demand is armed: a later network change whose resume then fails would
+    /// charge that held tunnel a second time. The first charge of a session
+    /// decides; a later one is dropped. TunnelChargeLatchTests runs the latch.
+    func testOneDeadTunnelIsChargedOnce() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        // The breaker is charged in exactly one place...
+        XCTAssertEqual(provider.components(separatedBy: ".recordFailure(kind").count - 1, 1,
+                       "the breaker is charged outside handleDataPlaneFailure")
+        // ...and that place claims the session's one charge before anything else.
+        let entry = try XCTUnwrap(
+            provider.components(separatedBy: "private func handleDataPlaneFailure(").dropFirst().first,
+            "handleDataPlaneFailure is gone")
+        let claim = try XCTUnwrap(entry.range(of: "guard chargeLatch.claim() else {"),
+                                  "a second charge of one dead tunnel is not dropped")
+        let charge = try XCTUnwrap(entry.range(of: ".recordFailure(kind"))
+        XCTAssertLessThan(claim.lowerBound, charge.lowerBound, "the claim must come before the charge")
+        // Every session start opens a new one: the start, and a reconfigure to a
+        // new peer. Both stamp tunnelStartedAt, and the reset follows at once.
+        let starts = provider.components(separatedBy: "tunnelStartedAt = Date()")
+        XCTAssertEqual(starts.count - 1, 2, "a new session start: decide whether it resets the latch")
+        for next in starts.dropFirst() {
+            let line = next.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { !$0.isEmpty }
+            XCTAssertEqual(line, "self.chargeLatch.reset()", "a session start keeps the last session's charge")
+        }
+        XCTAssertEqual(provider.components(separatedBy: "chargeLatch.reset()").count - 1, 2,
+                       "the latch is reset outside a session start")
+    }
 }
