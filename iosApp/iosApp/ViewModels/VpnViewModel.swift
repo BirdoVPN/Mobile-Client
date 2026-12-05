@@ -1501,6 +1501,18 @@ final class VpnViewModel: ObservableObject {
     /// data-plane check trips on the very key the server released, and a fresh
     /// key is the recovery that trip waits for (`TunnelFailureKind.revoked`).
     /// The rebuild budget still bounds it, as it bounds the host's own beat.
+    ///
+    /// MR-2575: this is iOS's reap handler. A reap is recorded only after the
+    /// node has dropped the peer, so no beat that rides the tunnel can read
+    /// it. The chain that does:
+    /// 1. the extension's liveness check (MR-1622) judges the tunnel dead;
+    /// 2. its dead-key probe, sent outside the tunnel (MR-1623, the owner's
+    ///    decision (a) on MR-2339), reads `reaped`;
+    /// 3. the beat's path hands `.rebuild` over and leaves the tunnel up;
+    /// 4. this function carries it into `rebuildAfterReap`, first thing in
+    ///    each place `checkCircuitBreaker` runs.
+    ///
+    /// ReapChainGuardTests pins every link.
     private func actOnTunnelHeartbeat() {
         let store = TunnelBreakerStore.shared
         guard let handOff = store.heartbeatHandOff else { return }
@@ -2932,6 +2944,11 @@ final class VpnViewModel: ObservableObject {
                 debugLog("[VpnViewModel] heartbeat: current server reports offline")
             }
         case .rebuild:
+            // MR-2575: kept, but this branch only fires if this beat ever
+            // travels outside the tunnel. It rides the tunnel, and a reap is
+            // recorded only after the node has dropped the peer. A reap on a
+            // dead tunnel reaches `rebuildAfterReap` through the extension's
+            // dead-key probe and the hand-off instead (`actOnTunnelHeartbeat`).
             rebuildAfterReap()
         case .moveServer:
             moveOffDrainedServer()
