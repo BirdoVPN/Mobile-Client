@@ -9,19 +9,15 @@ fails if any tracked *.swift or *.kt file contains a carriage return, unless the
 file is on the allow-list below. A CRLF line anywhere, a whole CRLF file and a
 lone carriage return all count.
 
-The allow-list only shrinks:
-
-  (a) ALLOWED_UNTIL_PRS_LAND: files that open pull requests still touch.
-      Normalising them now would make those pull requests conflict on every
-      line. Once the pull requests named against a file have landed (or
-      closed), normalise it to LF and delete its entry. When the section is
-      empty, delete it.
-  (b) ALLOWED_PRE_EXISTING_KOTLIN: Kotlin files that were CRLF on 2026-12-05
-      and that no open pull request touched. The follow-up row MOBILE-KT-CRLF
-      normalises them and deletes this section.
+The allow-list only shrinks. ALLOWED_UNTIL_PRS_LAND holds the files that open
+pull requests still touch: normalising them now would make those pull requests
+conflict on every line. Once the pull requests named against a file have landed
+(or closed), normalise it to LF and delete its entry. When the list is empty,
+delete it. (Its second section, the 43 Kotlin files that were CRLF on 2026-12-05
+and that no open pull request touched, went when MOBILE-KT-CRLF normalised them.)
 
 There is deliberately no repo-wide `* text=auto` in .gitattributes while
-section (a) is not empty: renormalising files that open pull requests edit
+ALLOWED_UNTIL_PRS_LAND is not empty: renormalising files that open pull requests edit
 would conflict with every one of them.
 
 Git's index is read, not the working tree, so a local core.autocrlf=true
@@ -45,7 +41,7 @@ import sys
 
 EXTENSIONS = (".swift", ".kt")
 
-# (a) Open pull requests touch these (2026-12-05). Normalise each one to LF and
+# Open pull requests touch these (2026-12-05). Normalise each one to LF and
 # delete its entry once the pull requests named here have landed or closed.
 ALLOWED_UNTIL_PRS_LAND: dict[str, str] = {
     "app/src/main/java/app/birdo/vpn/BirdoApp.kt": "#622",
@@ -58,57 +54,10 @@ ALLOWED_UNTIL_PRS_LAND: dict[str, str] = {
     "iosApp/iosApp/Services/VPNManager.swift": "#621, #658, #664",
 }
 
-# (b) CRLF on 2026-12-05 and touched by no open pull request. The follow-up
-# row MOBILE-KT-CRLF normalises them and deletes this section.
-ALLOWED_PRE_EXISTING_KOTLIN: frozenset[str] = frozenset({
-    "app/src/androidTest/java/app/birdo/vpn/service/VpnServiceInstrumentedTest.kt",
-    "app/src/main/java/app/birdo/vpn/MainActivity.kt",
-    "app/src/main/java/app/birdo/vpn/data/api/BirdoApi.kt",
-    "app/src/main/java/app/birdo/vpn/data/model/Models.kt",
-    "app/src/main/java/app/birdo/vpn/data/repository/AnonNumberRotation.kt",
-    "app/src/main/java/app/birdo/vpn/di/NetworkModule.kt",
-    "app/src/main/java/app/birdo/vpn/service/RosenpassNative.kt",
-    "app/src/main/java/app/birdo/vpn/service/TunnelMonitor.kt",
-    "app/src/main/java/app/birdo/vpn/service/VpnNotificationManager.kt",
-    "app/src/main/java/app/birdo/vpn/service/WireGuardConfigBuilder.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/AdaptiveContainer.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/AppIconMark.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoBadge.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoButton.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoCard.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoEmptyState.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoTextField.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/BirdoTopBar.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/GlobeGeometry.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/PixelCanvas.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/ServerSelectorSheet.kt",
-    "app/src/main/java/app/birdo/vpn/ui/components/WorldGlobe.kt",
-    "app/src/main/java/app/birdo/vpn/ui/navigation/Screen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/screen/ConsentScreen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/screen/ServerListScreen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/screen/SettingsScreen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/screen/SubscriptionScreen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/screen/VpnSettingsScreen.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Brand.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Color.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Motion.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Shapes.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Theme.kt",
-    "app/src/main/java/app/birdo/vpn/ui/theme/Type.kt",
-    "app/src/main/java/app/birdo/vpn/utils/CountryCoords.kt",
-    "app/src/test/java/app/birdo/vpn/data/network/DohResolverTest.kt",
-    "app/src/test/java/app/birdo/vpn/data/repository/BirdoRepositoryGooglePlayTest.kt",
-    "app/src/test/java/app/birdo/vpn/service/BirdoVpnServiceTest.kt",
-    "app/src/test/java/app/birdo/vpn/ui/components/GlobeGeometryTest.kt",
-    "app/src/test/java/app/birdo/vpn/widget/WidgetLocationPrivacyTest.kt",
-    "shared/src/appleMain/kotlin/app/birdo/vpn/shared/Platform.ios.kt",
-    "shared/src/commonMain/kotlin/app/birdo/vpn/shared/util/FlagUtils.kt",
-    "shared/src/commonMain/kotlin/app/birdo/vpn/shared/util/FormatUtils.kt",
-})
 
 
 def allowed() -> set[str]:
-    return set(ALLOWED_UNTIL_PRS_LAND) | set(ALLOWED_PRE_EXISTING_KOTLIN)
+    return set(ALLOWED_UNTIL_PRS_LAND)
 
 
 def _git(root: str, *args: str, data: bytes | None = None) -> bytes:
@@ -190,8 +139,7 @@ def main(argv: list[str]) -> int:
     if errors:
         return 1
     print(f"ok: none of {read} tracked Swift/Kotlin files has a carriage return outside the allow-list "
-          f"({len(ALLOWED_UNTIL_PRS_LAND)} waiting on open pull requests, "
-          f"{len(ALLOWED_PRE_EXISTING_KOTLIN)} pre-existing Kotlin files for MOBILE-KT-CRLF).")
+          f"({len(ALLOWED_UNTIL_PRS_LAND)} waiting on open pull requests).")
     return 0
 
 

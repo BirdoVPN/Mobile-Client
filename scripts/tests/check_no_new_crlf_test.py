@@ -28,7 +28,7 @@ _spec.loader.exec_module(guard)
 
 SWIFT_LF = b"import Foundation\n\nstruct Fixture {\n    let value = 1\n}\n"
 KOTLIN_LF = b"package app.birdo.vpn\n\nclass Fixture {\n    val value = 1\n}\n"
-# Files the open pull requests still touch stay CRLF until they land (section a).
+# Files the open pull requests still touch stay CRLF until they land.
 ALLOWED_SWIFT = "iosApp/iosApp/Services/VPNManager.swift"
 ALLOWED_KOTLIN = "app/src/main/java/app/birdo/vpn/BirdoApp.kt"
 # Normalised to LF by MR-2812 itself, so they must never be allow-listed again.
@@ -122,15 +122,15 @@ class GuardTest(unittest.TestCase):
         self.assertIn(f"::warning file={ALLOWED_SWIFT}", out)
 
     def test_the_allow_list_shape(self):
-        self.assertTrue(guard.ALLOWED_UNTIL_PRS_LAND, "section (a) is empty: drop it from the guard")
+        self.assertTrue(guard.ALLOWED_UNTIL_PRS_LAND, "ALLOWED_UNTIL_PRS_LAND is empty: drop it from the guard")
         for path, note in guard.ALLOWED_UNTIL_PRS_LAND.items():
             self.assertTrue(path.endswith((".swift", ".kt")), path)
             self.assertRegex(note, r"#\d+", f"{path}: name the open pull request(s) that touch it")
-        # MOBILE-KT-CRLF normalised the 43 pre-existing CRLF Kotlin files, so the
-        # allow-list's section (b) is gone. Every entry left waits on an open
-        # pull request, which section (a)'s notes name.
+        # MOBILE-KT-CRLF normalised the 43 pre-existing CRLF Kotlin files and
+        # deleted their allow-list section. Every entry left waits on the open
+        # pull requests its note names.
         self.assertFalse(hasattr(guard, "ALLOWED_PRE_EXISTING_KOTLIN"),
-                         "section (b) (pre-existing Kotlin CRLF) was emptied by MOBILE-KT-CRLF: delete it")
+                         "ALLOWED_PRE_EXISTING_KOTLIN was emptied by MOBILE-KT-CRLF: delete it")
         self.assertEqual(guard.allowed(), set(guard.ALLOWED_UNTIL_PRS_LAND))
         for path in NORMALISED:
             self.assertNotIn(path, guard.allowed(), f"{path} was normalised by MR-2812 and must stay LF")
