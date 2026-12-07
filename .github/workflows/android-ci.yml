@@ -1233,6 +1233,10 @@ jobs:
             native/rosenpass-jni/target
           key: rosenpass-jni-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'native/ndk-version.txt', 'native/build.sh', 'native/rosenpass-jni/Cargo.toml', 'native/rosenpass-jni/Cargo.lock', 'native/rosenpass-jni/.cargo/config.toml', '.github/actions/install-cargo-ndk/action.yml') }}
 
+      # MR-2359: as android.yml's release job.
+      - name: SOURCE_DATE_EPOCH (the commit's committer time)
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" | tee -a "$GITHUB_ENV"
+
       # The native payload is needed here too: the release BuildConfig carries
       # the NATIVE_HASH_* constants of the stripped .so files, and the hash
       # check below compares them against those files.
@@ -1265,6 +1269,38 @@ jobs:
       # BuildConfig, so both artifacts this script reads already exist.
       - name: Verify native integrity hashes match the shipped .so files
         run: python3 scripts/check_native_hashes.py
+
+      # MR-2359: the REFERENCE lines a third-party rebuild is compared with.
+      # Nothing here is secret (no signing material, no Sentry DSN reaches the
+      # native code), so these .so files are what a rebuild of native/build.sh
+      # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
+      # produce from the same commit (label reference-android). android.yml
+      # publishes the release's own lines in UNSIGNED-SHA256SUMS.txt.
+      - name: Unsigned-payload checksums (reference build) and their self-test
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/unsigned_payload_sums_test.py
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          args=()
+          for so in app/src/main/jniLibs/*/*.so; do
+            args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
+          done
+          for so in app/build/intermediates/stripped_native_libs/release/*/out/lib/*/*.so; do
+            rel=${so#app/build/intermediates/stripped_native_libs/release/*/out/lib/}
+            args+=("stripped/$rel=$so")
+          done
+          python3 scripts/unsigned_payload_sums.py sums reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "${args[@]}"
+          python3 scripts/unsigned_payload_sums.py buildinfo reference-android "$out/BUILDINFO-reference-android.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt"
+
+      - name: Upload the unsigned-payload checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-reference-android
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
 
       # seeds.txt / usage.txt / configuration.txt are written by AGP next to
       # mapping.txt on every minified build: configuration.txt is the merged

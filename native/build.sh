@@ -47,16 +47,36 @@ cd "$CRATE_DIR"
 PROFILE_FLAG=""
 [[ "$PROFILE" == "release" ]] && PROFILE_FLAG="--release"
 
+# MR-2359: rustc embeds absolute source paths (registry crates under
+# CARGO_HOME, generated code under target/), so the .so depended on where the
+# tree and the cargo home are. Remap both to fixed names. Passed as --config,
+# NOT as RUSTFLAGS: RUSTFLAGS would replace the per-target rustflags in
+# rosenpass-jni/.cargo/config.toml (16 KB pages, the soft Keccak/SHA-2
+# backends the ISA gate below relies on), while a --config array is appended
+# to them (cargo merges config arrays). A path holding a quote, a backslash or
+# '=' cannot be written into the flag, so it stops the build.
+REMAP_ROOT="$(cd "$ROOT" && pwd -P)"
+REMAP_CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+for p in "$REMAP_ROOT" "$REMAP_CARGO_HOME"; do
+  case "$p" in
+    *'"'* | *'\'* | *=*) echo "ERROR: cannot remap a path holding a quote, a backslash or '=': $p" >&2; exit 1 ;;
+  esac
+done
+REMAP_CONFIG=()
+for triple in aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android; do
+  REMAP_CONFIG+=(--config "target.$triple.rustflags=[\"--remap-path-prefix=$REMAP_CARGO_HOME=/cargo\", \"--remap-path-prefix=$REMAP_ROOT=/birdo\"]")
+done
+
 # All four live Android ABIs. cargo-ndk names its targets exactly as the
 # jniLibs subdirectories are named, so the output lands where AGP expects it.
-echo ">>> cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 build --locked $PROFILE_FLAG"
+echo ">>> cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 build --locked $PROFILE_FLAG ${REMAP_CONFIG[*]}"
 cargo ndk \
   -t arm64-v8a \
   -t armeabi-v7a \
   -t x86_64 \
   -t x86 \
   -o "$JNI_LIBS_DIR" \
-  build --locked $PROFILE_FLAG
+  build --locked $PROFILE_FLAG "${REMAP_CONFIG[@]}"
 
 echo ">>> built .so files:"
 find "$JNI_LIBS_DIR" -name "librosenpass_jni.so" -exec ls -lh {} \;

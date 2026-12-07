@@ -277,6 +277,13 @@ jobs:
           bash scripts/check_pq_rng_panics.sh
           bash scripts/check_pq_ios_wiring.sh
 
+      # MR-2359: the released commit's time, for every tool that honours
+      # SOURCE_DATE_EPOCH. (The Rust path remapping is in native/build.sh, so
+      # a rebuild by hand gets it too; Gradle 9 archives are reproducible by
+      # default; the Go engines already build with -trimpath -buildid=.)
+      - name: SOURCE_DATE_EPOCH (the released commit's committer time)
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" | tee -a "$GITHUB_ENV"
+
       # librosenpass_jni.so (ISA-gated inside native/build.sh) and libxray.so
       # for all four ABIs. No cache: see the header.
       - uses: ./.github/actions/android-native-libs
@@ -500,6 +507,30 @@ jobs:
           fi
           python3 scripts/check_r8_keeps.py "${aabs[0]}"
 
+      # MR-2359: SHA256SUMS.txt lists the SIGNED APK and AAB, which no rebuild
+      # can hit. UNSIGNED-SHA256SUMS.txt lists what one can: the APK with its
+      # signing block cut out, every APK and AAB entry, and the jniLibs .so
+      # files cargo-ndk and the Xray provisioning wrote (label android).
+      # BUILDINFO.txt records the runner image and toolchain. Both go into
+      # SHA256SUMS.txt below, so its Sigstore bundle covers them. Additive:
+      # this never fails the release (continue-on-error), and nothing else
+      # reads these files.
+      - name: Unsigned-payload checksums and build info
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 scripts/tests/unsigned_payload_sums_test.py
+          mkdir -p app/build/release-artifacts
+          args=()
+          for so in app/src/main/jniLibs/*/*.so; do
+            args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
+          done
+          python3 scripts/unsigned_payload_sums.py sums android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt \
+            app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab "${args[@]}"
+          python3 scripts/unsigned_payload_sums.py buildinfo android app/build/release-artifacts/BUILDINFO.txt
+          grep -E '  android/(app-release\.apk|jniLibs/)' app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt
+          cat app/build/release-artifacts/BUILDINFO.txt
+
       - name: Clean up keystore
         if: ${{ always() }}
         run: rm -f "$RUNNER_TEMP/birdo-release.jks"
@@ -527,6 +558,13 @@ jobs:
           # The Xray corresponding-source asset (L1), by its bare name like the rest.
           ( cd "$RUNNER_TEMP/xray-source" && sha256sum xray-core-*-corresponding-source.tar.gz ) \
             >> app/build/release-artifacts/SHA256SUMS.txt
+          # MR-2359: the unsigned-payload checksums and build info, when the
+          # step above wrote them.
+          for f in UNSIGNED-SHA256SUMS.txt BUILDINFO.txt; do
+            if [ -s "app/build/release-artifacts/$f" ]; then
+              ( cd app/build/release-artifacts && sha256sum "$f" ) >> app/build/release-artifacts/SHA256SUMS.txt
+            fi
+          done
           cat app/build/release-artifacts/SHA256SUMS.txt
 
       - name: Sign checksums with Sigstore
@@ -704,6 +742,8 @@ jobs:
             release-apk/SHA256SUMS.txt
             release-apk/SHA256SUMS.txt.sigstore
             release-apk/xray-core-*-corresponding-source.tar.gz
+            release-apk/UNSIGNED-SHA256SUMS.txt
+            release-apk/BUILDINFO.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
