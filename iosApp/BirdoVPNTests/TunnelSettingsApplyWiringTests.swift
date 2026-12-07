@@ -87,25 +87,43 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
                       "a tunnel that cannot resume must go through the circuit breaker")
     }
 
+    /// The body of the provider method declared by `declaration`, up to its
+    /// closing brace (a line holding only `}` at the method's indent).
+    private func method(_ declaration: String, in provider: String) throws -> String {
+        try XCTUnwrap(
+            provider.components(separatedBy: declaration).dropFirst().first?
+                .components(separatedBy: "\n    }\n").first,
+            "\(declaration) is gone")
+    }
+
     /// One dead tunnel is charged to the breaker ONCE. A resume that ran out of
     /// retries now reaches the same entry as the liveness check (Mobile #605's
     /// stalled tunnel too), and the breaker HOLDS a tunnel it charged when
     /// on-demand is armed: a later network change whose resume then fails would
     /// charge that held tunnel a second time. The first charge of a session
     /// decides; a later one is dropped. TunnelChargeLatchTests runs the latch.
+    ///
+    /// MR-2829: a start the system never applied is charged too, so the charge
+    /// is one helper, `chargeBreaker`, with two callers.
     func testOneDeadTunnelIsChargedOnce() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         // The breaker is charged in exactly one place...
         XCTAssertEqual(provider.components(separatedBy: ".recordFailure(kind").count - 1, 1,
-                       "the breaker is charged outside handleDataPlaneFailure")
+                       "the breaker is charged outside chargeBreaker")
         // ...and that place claims the session's one charge before anything else.
-        let entry = try XCTUnwrap(
-            provider.components(separatedBy: "private func handleDataPlaneFailure(").dropFirst().first,
-            "handleDataPlaneFailure is gone")
-        let claim = try XCTUnwrap(entry.range(of: "guard chargeLatch.claim() else {"),
+        let helper = try method("private func chargeBreaker(", in: provider)
+        let claim = try XCTUnwrap(helper.range(of: "guard chargeLatch.claim() else {"),
                                   "a second charge of one dead tunnel is not dropped")
-        let charge = try XCTUnwrap(entry.range(of: ".recordFailure(kind"))
+        let charge = try XCTUnwrap(helper.range(of: "TunnelBreakerStore.shared.recordFailure(kind, nodeId: nodeId)"),
+                                   "chargeBreaker no longer charges the breaker")
         XCTAssertLessThan(claim.lowerBound, charge.lowerBound, "the claim must come before the charge")
+        // Its callers, and no others: a dead tunnel, whichever detector saw it,
+        // and a start whose settings the system never applied (MR-2829).
+        XCTAssertEqual(provider.components(separatedBy: "chargeBreaker(").count - 1, 3,
+                       "chargeBreaker has a caller other than a dead tunnel and a failed start")
+        let entry = try method("private func handleDataPlaneFailure(", in: provider)
+        XCTAssertTrue(entry.contains("guard let record = chargeBreaker(kind, nodeId: breakerNodeId) else { return }"),
+                      "a dead tunnel is no longer charged through chargeBreaker")
         // Every session opens a new one, and nothing else does: the start,
         // before the adapter starts (no detector runs before that), and a
         // reconfigure to a new peer, as it stamps the new peer's tunnelStartedAt.
@@ -129,5 +147,51 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty }
         XCTAssertEqual(next, "self.chargeLatch.reset()", "a new peer keeps the last peer's charge")
+    }
+
+    /// MR-2829: a START whose network settings the system never applied (two
+    /// unanswered requests of 5 s, then `.setNetworkSettings(
+    /// TunnelSettingsApplyTimedOut)`) is a dead tunnel too. It was not charged,
+    /// so under on-demand iOS re-dialled it at its own cadence, one attempt per
+    /// 10 s or more, and the breaker never tripped. Now it is charged through
+    /// the one charge site, as `TunnelStartCharge.settingsTimedOut`, to the
+    /// node the start dialled, and a start that trips the breaker says so.
+    /// TunnelStartChargeTests runs the count.
+    func testAStartWhoseSettingsWereNeverAppliedIsChargedToTheBreaker() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let start = try XCTUnwrap(
+            provider.components(separatedBy: "override func startTunnel(").dropFirst().first?
+                .components(separatedBy: "override func stopTunnel(").first,
+            "startTunnel is gone")
+        let onError = try XCTUnwrap(
+            start.components(separatedBy: "if let adapterError {").dropFirst().first?
+                .components(separatedBy: "guard let self else {").first,
+            "the start's error path is gone")
+        // breakerNodeId is only set once the tunnel is up: the start's own node.
+        let charged = try XCTUnwrap(
+            onError.range(of: "if self?.chargeStartFailure(adapterError, nodeId: breakerNode) == true {"),
+            "a start that failed is not offered to the breaker")
+        let tripped = try XCTUnwrap(onError.range(of: "completionHandler(TunnelError.circuitBreakerTripped)"),
+                                    "a start that tripped the breaker does not end with the breaker's error")
+        let failed = try XCTUnwrap(onError.range(of: "completionHandler(TunnelError.adapterFailed("),
+                                   "a start that did not trip the breaker no longer fails as before")
+        XCTAssertLessThan(charged.lowerBound, tripped.lowerBound)
+        XCTAssertLessThan(tripped.lowerBound, failed.lowerBound)
+
+        // Only the timeout: the system's refusal, an endpoint that does not
+        // resolve or a backend that does not start is not charged here.
+        let helper = try method("private func chargeStartFailure(", in: provider)
+        let timedOut = try XCTUnwrap(
+            helper.range(of: "guard case .setNetworkSettings(let failure) = error, failure is TunnelSettingsApplyTimedOut,"),
+            "a start failure other than the settings timeout is charged, or the timeout is not")
+        let charge = try XCTUnwrap(
+            helper.range(of: "let record = chargeBreaker(TunnelStartCharge.settingsTimedOut, nodeId: nodeId) else {"),
+            "the settings timeout at start is not charged through the one charge site")
+        XCTAssertLessThan(timedOut.lowerBound, charge.lowerBound, "anything but the timeout is charged")
+        XCTAssertTrue(helper.contains("return TunnelCircuitBreaker.isTripped(record, now: Date())"))
+
+        // WireGuardKit exports the timeout, or the provider cannot tell it from a refusal.
+        let apply = try code("Vendor/wireguard-apple/Sources/WireGuardKit/TunnelSettingsApply.swift")
+        XCTAssertTrue(apply.contains("public struct TunnelSettingsApplyTimedOut: Error"))
     }
 }
