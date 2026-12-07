@@ -12,20 +12,29 @@ rule is shown on synthetic archives:
   - NAME=PATH names a file; lines are sorted and verify with sha256sum's format
   - a bad label, a missing file, two inputs with one name, an absolute name and
     no inputs all fail; buildinfo writes its header
+  - buildinfo names the published lines a rebuild is NOT expected to match yet
+    (the APK, its entries, the AAB entries, the source-built libxray.so), and
+    leaves the rebuild targets (librosenpass_jni.so) unflagged
+  - buildinfo takes the build-tools and platform it records from
+    app/build.gradle.kts (buildToolsVersion, compileSdk, compileSdkMinor), the
+    one source of truth, never from a copy in the script
 Run: python3 scripts/tests/unsigned_payload_sums_test.py
 """
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import importlib.util
 import io
 import os
+import re
 import struct
 import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _spec = importlib.util.spec_from_file_location("ups", os.path.join(ROOT, "scripts", "unsigned_payload_sums.py"))
@@ -44,6 +53,12 @@ def make_zip(path: str, entries: dict[str, bytes]) -> bytes:
 def read_text(path: str) -> str:
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+def write_text(path: str, text: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
 
 
 def splice_signing_block(unsigned: bytes, payload: bytes = b"\x01" * 100) -> bytes:
@@ -157,6 +172,60 @@ class Test(unittest.TestCase):
         self.assertTrue(any(l.startswith("source_date_epoch=") for l in lines))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(ups.main(["x", "buildinfo", "a b", out]), 1)
+
+    def buildinfo_in(self, root: str, env: dict[str, str], label: str = "android") -> list[str]:
+        """buildinfo run from root (CI runs it from the repository root)."""
+        out = self.p("bi.txt")
+        cwd = os.getcwd()
+        os.chdir(root)
+        try:
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ups.main(["x", "buildinfo", label, out]), 0)
+        finally:
+            os.chdir(cwd)
+        return read_text(out).splitlines()
+
+    def test_buildinfo_names_lines_not_expected_to_match_yet(self):
+        for label in ("android", "reference-android"):
+            with self.subTest(label):
+                fields = dict(l.split("=", 1) for l in self.buildinfo_in(self.d, {}, label) if "=" in l)
+                patterns = fields["not_expected_to_match_yet"].split()
+                self.assertTrue(fields.get("not_expected_to_match_yet_why"))
+
+                def flagged(name: str) -> bool:
+                    return any(fnmatch.fnmatchcase(f"{label}/{name}", p) for p in patterns)
+
+                for name in ("app-release.apk", "apk/classes.dex", "apk/lib/x86/libxray.so",
+                             "aab/base/dex/classes.dex", "jniLibs/armeabi-v7a/libxray.so",
+                             "jniLibs/x86/libxray.so", "stripped/armeabi-v7a/libxray.so",
+                             "stripped/x86/libxray.so"):
+                    self.assertTrue(flagged(name), name)
+                for name in ("jniLibs/arm64-v8a/librosenpass_jni.so", "jniLibs/x86_64/librosenpass_jni.so",
+                             "stripped/arm64-v8a/librosenpass_jni.so", "jniLibs/arm64-v8a/libxray.so",
+                             "jniLibs/x86_64/libxray.so"):
+                    self.assertFalse(flagged(name), name)
+
+    def test_sdk_pins_come_from_app_build_gradle(self):
+        root, sdk = self.p("repo"), self.p("sdk")
+        write_text(os.path.join(sdk, "build-tools", "35.0.1", "source.properties"), "Pkg.Revision=35.0.1\n")
+        write_text(os.path.join(sdk, "platforms", "android-36", "source.properties"), "Pkg.Revision=3\n")
+        gradle = os.path.join(root, "app", "build.gradle.kts")
+        write_text(gradle, "android {\n    // buildToolsVersion = \"1.0.0\" and compileSdk = 99 in a comment\n"
+                           "    buildToolsVersion = \"35.0.1\"\n    compileSdk = 36\n}\n")
+        lines = self.buildinfo_in(root, {"ANDROID_HOME": sdk})
+        self.assertIn("build_tools=35.0.1 Pkg.Revision=35.0.1", lines)
+        self.assertIn("platform=android-36 Pkg.Revision=3", lines)
+        self.assertFalse([l for l in lines if re.match(r"(build_tools|platform)_", l)], "no key holds a copied version")
+
+        write_text(gradle, "    buildToolsVersion = \"35.0.1\"\n    compileSdk = 37\n    compileSdkMinor = 2\n")
+        self.assertEqual(ups.gradle_sdk_pins(gradle), ("35.0.1", "android-37.2"))
+        write_text(gradle, "    buildToolsVersion = \"35.0.1\"\n    buildToolsVersion = \"36.0.0\"\n")
+        self.assertEqual(ups.gradle_sdk_pins(gradle), ("unknown", "unknown"))  # two answers: neither
+        self.assertEqual(ups.gradle_sdk_pins(self.p("missing.kts")), ("unknown", "unknown"))
+
+        build_tools, platform = ups.gradle_sdk_pins(os.path.join(ROOT, "app", "build.gradle.kts"))
+        self.assertRegex(build_tools, r"^\d+\.\d+\.\d+$")
+        self.assertRegex(platform, r"^android-\d+(\.\d+)?$")
 
 
 if __name__ == "__main__":
