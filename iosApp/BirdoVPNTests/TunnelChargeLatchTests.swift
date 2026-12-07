@@ -2,8 +2,8 @@ import XCTest
 
 /// MR-2342 (MR-953 F4): one dead tunnel is charged to the breaker once
 /// (`TunnelChargeLatch`, TunnelCircuitBreaker.swift). The provider claims the
-/// charge at the top of `handleDataPlaneFailure` and resets it at each session
-/// start; TunnelSettingsApplyWiringTests pins those call sites.
+/// charge in `chargeBreaker`, its one charge site, and resets it at each
+/// session start; TunnelSettingsApplyWiringTests pins those call sites.
 final class TunnelChargeLatchTests: XCTestCase {
 
     private let node = "de1.birdo.app"

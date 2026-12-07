@@ -254,6 +254,8 @@ enum TunnelCircuitBreaker {
 /// held with its heartbeat stopped. A later charge in the same session is the
 /// same dead tunnel reported again (a held tunnel whose resume then fails, say)
 /// and would spend a re-dial that never happened, tripping the breaker early.
+/// A start whose network settings the system never applied claims it too
+/// (MR-2829, `TunnelStartCharge`).
 ///
 /// `claim()` is the one test-and-set; `reset()` opens a new session (the start
 /// and a reconfigure to a new peer). Locked, because the detectors run on
@@ -278,4 +280,37 @@ final class TunnelChargeLatch: @unchecked Sendable {
         defer { lock.unlock() }
         charged = false
     }
+}
+
+// MARK: - A start the system never applied (MR-2829)
+
+/// MR-2829: a START whose network settings the system never applied is a dead
+/// tunnel, charged to the breaker as one.
+///
+/// Local WireGuardKit patch 5 fails such a start after two unanswered
+/// `setTunnelNetworkSettings` requests of 5 s each
+/// (`.setNetworkSettings(TunnelSettingsApplyTimedOut)`). Nothing charged it,
+/// so with on-demand armed iOS re-dialled it at its own cadence, one attempt
+/// per 10 s or more, for as long as the system did not answer, and the breaker
+/// that bounds every other dead tunnel never tripped.
+///
+/// It is charged as `.diedAfterHandshake`, the kind the provider gives a
+/// resume that cannot apply the settings (`handleResumeExhausted`): the same
+/// failure, the system's rather than the node's, which a later fresh start can
+/// genuinely fix, so it gets the largest budget. `.neverEstablished` is for a
+/// node the tunnel cannot reach, and its message sends the user to another
+/// location. One kind also keeps a resume that ran out and the on-demand
+/// starts that follow it on one streak and one budget.
+///
+/// A start has no tunnel to hold, so a start that trips the breaker ends with
+/// `TunnelError.circuitBreakerTripped` whether or not on-demand is armed. The
+/// host's fail-open (`VpnViewModel.checkCircuitBreaker()`, the next time the
+/// app runs) then disarms on-demand, which is what stops the re-dials, and the
+/// trip lapses after `tripCooldown` regardless. Completing the start without
+/// its settings instead would report the tunnel up without its routes, which
+/// is what patch 5 exists to prevent. Other start failures (the system's
+/// refusal, an endpoint that does not resolve) are not charged.
+enum TunnelStartCharge {
+    /// The kind a start that timed out applying its settings is charged as.
+    static let settingsTimedOut: TunnelFailureKind = .diedAfterHandshake
 }

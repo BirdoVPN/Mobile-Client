@@ -310,6 +310,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                        String(describing: adapterError))
                 // Case name only — `.dnsResolution` carries the server endpoint.
                 self?.recordFailure("adapter start failed: \(Self.errorDiscriminant(adapterError))")
+                // MR-2829: settings the system never applied make a dead
+                // tunnel, charged to the breaker. No tunnel is up to hold, so
+                // a trip ends the start with the breaker's error.
+                if self?.chargeStartFailure(adapterError, nodeId: breakerNode) == true {
+                    completionHandler(TunnelError.circuitBreakerTripped)
+                    return
+                }
                 completionHandler(TunnelError.adapterFailed(String(describing: adapterError)))
                 return
             }
@@ -810,13 +817,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // hold with the heartbeat stopped). A later one is the same dead tunnel
         // reported again, e.g. a held tunnel whose resume then ran out of
         // retries, and must not spend a re-dial that never happened.
-        guard chargeLatch.claim() else {
-            os_log("Data-plane failure (%{public}@) after this session was charged; not charged again",
-                   log: log, type: .info, kind.rawValue)
-            return
-        }
+        guard let record = chargeBreaker(kind, nodeId: breakerNodeId) else { return }
         let store = TunnelBreakerStore.shared
-        let record = store.recordFailure(kind, nodeId: breakerNodeId)
         let tripped = TunnelCircuitBreaker.isTripped(record, now: Date())
 
         os_log("Data-plane failure (%{public}@) #%{public}ld — tripped=%{public}@ onDemandArmed=%{public}@",
@@ -842,6 +844,37 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                    log: log, type: .error)
             cancelTunnelWithError(TunnelError.circuitBreakerTripped)
         }
+    }
+
+    /// The breaker's one charge site (MR-2342; MR-2829 adds the start).
+    /// Claims the session's one charge first: a later report of the same dead
+    /// tunnel returns nil and spends nothing. Otherwise charges `kind` to
+    /// `nodeId` and returns the record that leaves.
+    private func chargeBreaker(_ kind: TunnelFailureKind, nodeId: String) -> TunnelBreakerRecord? {
+        guard chargeLatch.claim() else {
+            os_log("Data-plane failure (%{public}@) after this session was charged; not charged again",
+                   log: log, type: .info, kind.rawValue)
+            return nil
+        }
+        return TunnelBreakerStore.shared.recordFailure(kind, nodeId: nodeId)
+    }
+
+    /// MR-2829: a start that failed because the system never answered the
+    /// tunnel's network settings (local WireGuardKit patch 5: two requests of
+    /// 5 s) is charged to the breaker like a dead tunnel, as
+    /// `TunnelStartCharge.settingsTimedOut`, to `nodeId`, the node the start
+    /// dialled (`breakerNodeId` is only set once a tunnel is up). Returns
+    /// whether that charge tripped the breaker. Any other start failure is not
+    /// charged and returns false. See `TunnelStartCharge` for the kind and for
+    /// why a start that trips is not held.
+    private func chargeStartFailure(_ error: WireGuardAdapterError, nodeId: String) -> Bool {
+        guard case .setNetworkSettings(let failure) = error, failure is TunnelSettingsApplyTimedOut,
+              let record = chargeBreaker(TunnelStartCharge.settingsTimedOut, nodeId: nodeId) else {
+            return false
+        }
+        os_log("Start failed: the system did not apply the tunnel's settings — charged #%{public}ld",
+               log: log, type: .error, record.consecutiveFailures)
+        return TunnelCircuitBreaker.isTripped(record, now: Date())
     }
 
     /// MR-953 F4: the adapter could not resume after a network change.
@@ -1187,8 +1220,9 @@ enum TunnelError: Error, LocalizedError {
     /// blackholing all traffic under the kill switch.
     case connectionRevoked
     /// The re-dial circuit breaker ran out of budget for this node
-    /// (P1-ios-redial-loop-blackhole). Only used on the path where no on-demand
-    /// rule is armed, i.e. where stopping actually restores traffic.
+    /// (P1-ios-redial-loop-blackhole). Used where stopping actually restores
+    /// traffic: a dead tunnel with no on-demand rule armed, and a start that
+    /// tripped the breaker (MR-2829), which has no tunnel to hold.
     case circuitBreakerTripped
 
     var errorDescription: String? {
