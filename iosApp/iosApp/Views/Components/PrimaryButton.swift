@@ -70,7 +70,7 @@ struct PrimaryButton: View {
                         .birdoFont(18, weight: .semibold)
                 }
                 if !isLoading, let price {
-                    PricedTitle(title: title, price: price, size: fontSize)
+                    PricedTitle(title: title, price: price, size: fontSize, weight: .semibold)
                         .birdoFont(fontSize, weight: .semibold)
                 } else {
                     Text(isLoading ? (loadingTitle ?? title) : title)
