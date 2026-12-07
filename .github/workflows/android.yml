@@ -514,12 +514,12 @@ jobs:
       # BUILDINFO.txt records the runner image and toolchain. Both go into
       # SHA256SUMS.txt below, so its Sigstore bundle covers them. Additive:
       # this never fails the release (continue-on-error), and nothing else
-      # reads these files.
+      # reads these files. The script's self-test runs in android-ci.yml's r8
+      # job only, never here: this job holds the signing credentials.
       - name: Unsigned-payload checksums and build info
         continue-on-error: true
         run: |
           set -euo pipefail
-          python3 scripts/tests/unsigned_payload_sums_test.py
           mkdir -p app/build/release-artifacts
           args=()
           for so in app/src/main/jniLibs/*/*.so; do
