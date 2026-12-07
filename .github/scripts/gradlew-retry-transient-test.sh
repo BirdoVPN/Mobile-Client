@@ -91,7 +91,10 @@ run() { # [GRADLE_RETRY_WAITS value; unset when absent]
   calls=$(wc -l <"$work/calls.log" | tr -d ' ')
   waits=$(tr '\n' ' ' <"$work/waits.log" | sed 's/ $//')
 }
-ARGS=(--write-verification-metadata sha256 help testDebugUnitTest)
+# The stub ignores its arguments; only the quoting case at the end checks
+# them. Not the writing flag: scripts/check_dependency_verification_on.py
+# allows that in gradle-verification-metadata.yml alone.
+ARGS=(--console=plain help testDebugUnitTest)
 
 new_case; answer 1 0 "BUILD SUCCESSFUL"
 run
