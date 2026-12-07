@@ -331,9 +331,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // the tunnel is up. Only when the host passed a keyId + token.
             // Stamp the start time before the heartbeat begins, so the liveness
             // grace window is measured from when the tunnel actually came up.
-            self.tunnelStartedAt = Date()
+            let startedAt = Date()
+            self.tunnelStartedAt = startedAt
             self.startPathMonitor()
             self.breakerNodeId = breakerNode
+            // MR-2829 review: a handshake on this session spends a trip an
+            // earlier start left, so the host leaves this tunnel up.
+            self.spendAnEarlierTripOnHandshake(sessionStartedAt: startedAt)
             if let keyId = heartbeatKeyId, !keyId.isEmpty,
                let token = heartbeatToken, !token.isEmpty {
                 self.startHeartbeat(keyId: keyId, token: token, clientVersion: heartbeatClientVersion)
@@ -875,6 +879,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         os_log("Start failed: the system did not apply the tunnel's settings — charged #%{public}ld",
                log: log, type: .error, record.consecutiveFailures)
         return TunnelCircuitBreaker.isTripped(record, now: Date())
+    }
+
+    /// MR-2829 review (BLOCKER): spend a trip an earlier session left, once
+    /// this session proves a handshake.
+    ///
+    /// A start that trips the breaker is not held, so on-demand keeps
+    /// re-dialling, and a later re-dial can come up and work. The host fails
+    /// open on ANY record that carries a trip, current or lapsed
+    /// (`VpnViewModel.checkCircuitBreaker`, on launch, on foreground, on every
+    /// status change and on its tick): it would stop this working tunnel and
+    /// turn the kill switch off. So while the stored record carries a trip,
+    /// this session reads its own runtime every 2 s, for as long as the
+    /// liveness check gives a first handshake (`maxHandshakeAge`), and on the
+    /// first handshake clears the record if
+    /// `TunnelCircuitBreaker.handshakeSpendsTrip` says the trip is spent. The
+    /// runtime is this session's own (a start brings up a fresh backend), so
+    /// any handshake it reports is this session's. Stops when the session stops
+    /// or a reconfigure starts a new one. No trip stored, nothing runs.
+    private func spendAnEarlierTripOnHandshake(sessionStartedAt: Date) {
+        guard TunnelBreakerStore.shared.record?.trippedAt != nil else { return }
+        Task { [weak self] in
+            let deadline = sessionStartedAt.addingTimeInterval(Self.maxHandshakeAge)
+            while Date() < deadline {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }
+                let uapi: String? = await withCheckedContinuation { continuation in
+                    self.adapter.getRuntimeConfiguration { config in
+                        continuation.resume(returning: config)
+                    }
+                }
+                guard let uapi,
+                      DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970).handshakeAge != nil else {
+                    continue
+                }
+                if TunnelBreakerStore.shared.clearTripSpent(sessionStartedAt: sessionStartedAt) {
+                    os_log("A handshake on this session spent the breaker's earlier trip; record cleared",
+                           log: self.log, type: .info)
+                }
+                return
+            }
+        }
     }
 
     /// MR-953 F4: the adapter could not resume after a network change.

@@ -69,7 +69,12 @@ spend a second re-dial. A start whose settings were never applied is charged
 the same way (MR-2829): before, on-demand re-dialled it every 10 s or so and
 the breaker never counted it. There is no tunnel to hold at a start, so a start
 that trips the breaker fails with the breaker's error, and the app's fail-open
-turns on-demand off the next time the app runs.
+turns on-demand off the next time the app runs. Nothing gates a start on the
+trip, so while the app stays suspended on-demand keeps re-dialling, each attempt
+still waiting out the settings. A re-dial that comes up and proves a handshake
+spends the trip: the extension clears it, so the app does not stop that working
+tunnel (`TunnelCircuitBreaker.handshakeSpendsTrip`). A trip whose cooldown has
+lapsed is spent too, and the next failure starts a fresh streak.
 
 ### Excluded routes
 
