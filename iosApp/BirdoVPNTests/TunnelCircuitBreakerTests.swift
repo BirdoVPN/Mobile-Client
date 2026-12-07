@@ -248,4 +248,59 @@ final class TunnelCircuitBreakerTests: XCTestCase {
         let record = run(.diedAfterHandshake, count: 4)
         XCTAssertTrue(TunnelCircuitBreaker.userMessage(for: record).contains("4 attempts"))
     }
+
+    /// MR-2829: a start the system never applied the settings for is charged
+    /// as `.diedAfterHandshake` too (`TunnelStartCharge`), and that is the
+    /// system's failure, not the server's. The message must not blame the
+    /// server.
+    func testTheDroppingMessageDoesNotBlameTheServer() {
+        let message = TunnelCircuitBreaker.userMessage(for: run(.diedAfterHandshake, count: 4))
+        XCTAssertFalse(message.contains("this server"), message)
+        XCTAssertTrue(message.contains("Tap Connect to retry"), message)
+    }
+
+    // MARK: - A lapsed trip is spent (MR-2829 review F2)
+
+    /// Failures can keep coming after a trip: a start that times out is not
+    /// held, so on-demand re-dials it about every 10 s, and each one is
+    /// charged. Before, a failure inside `failureWindow` of the last one always
+    /// continued the streak and carried the old `trippedAt` forward, so once the
+    /// cooldown lapsed the record could never trip again while the failures
+    /// kept coming. A lapsed trip is spent history (`remainingRedials`): the
+    /// next failure starts a fresh streak, which trips again at the budget.
+    func testATripThatLapsedIsSpentAndTheNextFailureStartsAFreshStreak() throws {
+        var record = TunnelCircuitBreaker.recordFailure(.diedAfterHandshake, nodeId: node, now: t0, into: nil)
+        for i in 1..<4 {
+            record = TunnelCircuitBreaker.recordFailure(.diedAfterHandshake, nodeId: node,
+                                                       now: t0.addingTimeInterval(Double(i) * 10), into: record)
+        }
+        let trippedAt = try XCTUnwrap(record.trippedAt)
+        // The failures go on, one a minute, until one lands after the cooldown.
+        var now = Date(timeIntervalSince1970: trippedAt)
+        repeat {
+            now = now.addingTimeInterval(60)
+            record = TunnelCircuitBreaker.recordFailure(.diedAfterHandshake, nodeId: node, now: now, into: record)
+        } while now.timeIntervalSince1970 - trippedAt < TunnelCircuitBreaker.tripCooldown
+        XCTAssertEqual(record.consecutiveFailures, 1, "the failure after a lapsed trip continued the old streak")
+        XCTAssertNil(record.trippedAt, "the lapsed trip was carried forward")
+        // The fresh streak trips again at the budget, with a fresh trip time.
+        for i in 1..<4 {
+            record = TunnelCircuitBreaker.recordFailure(.diedAfterHandshake, nodeId: node,
+                                                       now: now.addingTimeInterval(Double(i) * 10), into: record)
+        }
+        XCTAssertEqual(record.trippedAt, now.addingTimeInterval(30).timeIntervalSince1970)
+        XCTAssertTrue(TunnelCircuitBreaker.isTripped(record, now: now.addingTimeInterval(30)))
+    }
+
+    /// Inside the cooldown nothing changes: the trip time is carried forward
+    /// (`testTrippedAtIsStampedOnceAndDoesNotSlideForward`), so the cooldown
+    /// still measures from the first trip.
+    func testAFailureInsideTheCooldownStillCarriesTheTrip() {
+        let tripped = run(.revoked, count: 1)
+        let later = TunnelCircuitBreaker.recordFailure(
+            .revoked, nodeId: node, now: t0.addingTimeInterval(TunnelCircuitBreaker.tripCooldown - 1), into:
+                TunnelCircuitBreaker.recordFailure(.revoked, nodeId: node, now: t0.addingTimeInterval(500), into: tripped))
+        XCTAssertEqual(later.trippedAt, tripped.trippedAt)
+        XCTAssertEqual(later.consecutiveFailures, 3)
+    }
 }

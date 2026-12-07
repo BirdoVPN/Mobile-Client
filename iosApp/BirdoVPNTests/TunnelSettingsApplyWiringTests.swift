@@ -193,5 +193,71 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
         // WireGuardKit exports the timeout, or the provider cannot tell it from a refusal.
         let apply = try code("Vendor/wireguard-apple/Sources/WireGuardKit/TunnelSettingsApply.swift")
         XCTAssertTrue(apply.contains("public struct TunnelSettingsApplyTimedOut: Error"))
+        // ...and the vendoring record says so (review NIT).
+        let patches = try source("project.yml")
+        XCTAssertTrue(patches.contains("TunnelSettingsApplyTimedOut is public"),
+                      "project.yml's record of local patch 5 does not mention the public export")
+    }
+
+    /// MR-2829 review BLOCKER: a start that trips the breaker is not held, so
+    /// on-demand keeps re-dialling, and a later re-dial can come up and work.
+    /// The host fails open on ANY record that carries a trip, current or
+    /// lapsed, whatever the session is doing: it would stop that working tunnel
+    /// and turn the kill switch off the next time the app runs. So a session
+    /// that proves a handshake spends a trip recorded before it started: the
+    /// extension clears the record, and the host, finding none, does nothing.
+    /// TunnelStartChargeTests runs the decision.
+    func testAStartTripIsSpentByALaterSessionsHandshake() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        // Every session that starts watches for its handshake...
+        let start = try XCTUnwrap(
+            provider.components(separatedBy: "override func startTunnel(").dropFirst().first?
+                .components(separatedBy: "override func stopTunnel(").first,
+            "startTunnel is gone")
+        let up = try XCTUnwrap(start.range(of: "self.breakerNodeId = breakerNode"))
+        let watch = try XCTUnwrap(
+            start.range(of: "self.spendAnEarlierTripOnHandshake(sessionStartedAt: startedAt)"),
+            "a session that comes up does not look for the handshake that spends an earlier trip")
+        XCTAssertLessThan(up.lowerBound, watch.lowerBound)
+        XCTAssertTrue(start.contains("let startedAt = Date()") && start.contains("self.tunnelStartedAt = startedAt"),
+                      "the watch must key on the session's own start time")
+        // ...only while the stored record carries a trip, on this session's own
+        // runtime, and it stops when the session does.
+        let watcher = try method("private func spendAnEarlierTripOnHandshake(", in: provider)
+        let gate = try XCTUnwrap(watcher.range(of: "guard TunnelBreakerStore.shared.record?.trippedAt != nil else { return }"))
+        let read = try XCTUnwrap(watcher.range(of: "self.adapter.getRuntimeConfiguration"))
+        let proof = try XCTUnwrap(
+            watcher.range(of: "DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970).handshakeAge != nil"),
+            "the trip is spent without a handshake on this session")
+        let clear = try XCTUnwrap(
+            watcher.range(of: "TunnelBreakerStore.shared.clearTripSpent(sessionStartedAt: sessionStartedAt)"),
+            "a proven handshake does not clear the earlier trip")
+        XCTAssertLessThan(gate.lowerBound, read.lowerBound)
+        XCTAssertLessThan(read.lowerBound, proof.lowerBound)
+        XCTAssertLessThan(proof.lowerBound, clear.lowerBound)
+        XCTAssertTrue(watcher.contains("guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }"),
+                      "the watch outlives its session")
+        // The store clears only what the decision says, under its lock.
+        let store = try code("iosApp/Services/TunnelBreakerStore.swift")
+        let clearing = try method("func clearTripSpent(", in: store)
+        let decide = try XCTUnwrap(
+            clearing.range(of: "TunnelCircuitBreaker.handshakeSpendsTrip(record, sessionStartedAt: sessionStartedAt)"))
+        let delete = try XCTUnwrap(clearing.range(of: "delete(account: Self.recordAccount)"))
+        XCTAssertTrue(clearing.contains("lock.lock()"))
+        XCTAssertLessThan(decide.lowerBound, delete.lowerBound)
+
+        // The host: a missing record returns before any fail-open, so a spent
+        // trip stops nothing. A record still tripped (no later session proved a
+        // handshake) still reaches the fail-open.
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let check = try method("func checkCircuitBreaker() {", in: vm)
+        let none = try XCTUnwrap(check.range(of: "guard let record = store.record else {"))
+        let noneBody = try XCTUnwrap(check[none.upperBound...].components(separatedBy: "\n        }").first)
+        XCTAssertTrue(noneBody.contains("return"))
+        XCTAssertFalse(noneBody.contains("failOpenAndStop"))
+        let firstFailOpen = try XCTUnwrap(check.range(of: "failOpenAndStop()"))
+        XCTAssertLessThan(none.lowerBound, firstFailOpen.lowerBound)
+        XCTAssertTrue(check.contains("guard vpnManager.failOpenAndStop() else { return }   "),
+                      "a trip no session spent no longer fails open")
     }
 }
