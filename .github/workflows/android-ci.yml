@@ -315,6 +315,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/check-action-pins.sh
 
+      # The composite actions under .github/actions pin their own actions, and
+      # Dependabot bumps them in pull requests of their own (#714 came three
+      # days after #690), so a batch of the workflow bumps (#704) left
+      # android-native-libs on an older setup-go than every workflow. One pin per
+      # action repository, everywhere; offline, with its self-test (MR-2857).
+      - name: Every action has one pin, in workflows and composite actions
+        run: |
+          python3 scripts/tests/check_action_pins_agree_test.py
+          python3 -I scripts/check_action_pins_agree.py --root .
+
       # ios.yml, macos.yml and apple-ci.yml run scripts under Apple's /bin/bash
       # 3.2. android-v1.4.29's iOS build died on `mapfile: command not found`
       # after every ubuntu PR run of the same script had passed. This reads every
