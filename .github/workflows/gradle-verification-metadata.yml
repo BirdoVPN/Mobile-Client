@@ -241,7 +241,8 @@ jobs:
       # gave up on, the script waits 5 minutes, then 10, and runs the same write
       # again in the same Gradle user home. Gradle writes the file even when the
       # build fails, so the next try only adds what the failed one never
-      # downloaded, and the compare below still checks the result byte for byte.
+      # downloaded (run on 9.9.3 against a local 429, MR-2880; the script says
+      # how), and the compare below still checks the result byte for byte.
       # Any other failure is not run again.
       - name: Write the metadata (every CI and release task)
         run: |

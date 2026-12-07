@@ -30,6 +30,12 @@
 # Gradle user home, adds what it then downloads. "The committed file is what
 # the build resolves" still compares the finished file byte for byte, so a
 # write that came out different would fail there, not pass quietly.
+# Run, not only read (MR-2880): this repository's wrapper (9.9.3) against a
+# local repository that answered one module with HTTP 429. The build failed
+# on the 429 and still wrote the file, with the configuration that had
+# resolved. The same command again, in the same Gradle user home, downloaded
+# only the refused module and added it. A build that failed in a task wrote
+# the file too.
 #
 # WHEN IT RUNS AGAIN. Only when the build failed AND one of its "* What went
 # wrong:" sections says "Received status code 408|429|5xx from server",
