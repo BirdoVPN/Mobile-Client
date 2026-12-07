@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+#
+# Runs ./gradlew <args>, and runs it again after a wait when it failed only
+# because a repository refused it for a while: HTTP 429 (Too Many Requests),
+# 408 or 5xx. Used by gradle-verification-metadata.yml's writes (MR-2856).
+#
+# WHY. Those writes download every dependency from Maven Central with no
+# Gradle cache, on purpose: each checksum is computed from a fresh download.
+# That is a lot of requests from one runner, and Maven Central's rate limit
+# refused one: run 47579960345 (attempt 1, #704 @2c63451f), Write (Linux),
+#   :app:syncRobolectricAndroidAll FAILED
+#   > Could not GET 'https://repo.maven.apache.org/maven2/org/robolectric/
+#     android-all-instrumented/14-robolectric-10818077-i7/...-i7.jar'.
+#      > Received status code 429 from server: Too Many Requests
+# Gradle had already retried it: gradle.properties gives every request 8
+# tries over up to 254 s, and Gradle counts 408, 429 and 5xx as transient.
+# A refusal that outlives that is a runner held off for minutes, so this
+# waits minutes (GRADLE_RETRY_WAITS, default 300 then 600 seconds) and runs
+# the whole command again. Attempt 2 of the same run, minutes later, passed.
+#
+# WHY A RE-RUN IS SAFE FOR --write-verification-metadata. Gradle writes the
+# file even when the build fails: Gradle 9.9.3 calls
+# WriteDependencyVerificationFile.buildFinished from
+# BuildModelLifecycleListener.beforeModelDiscarded(model, buildFailed)
+# without looking at buildFailed (DependencyManagementBuildScopeServices.
+# registerBuildFinishedHooks), and buildFinished catches each configuration
+# that fails to resolve (resolveAllConfigurationsAndForceDownload) before it
+# merges into the existing file (maybeReadExistingFile) and writes it. So
+# the failed try's entries are in the file, and the next try, in the same
+# Gradle user home, adds what it then downloads. "The committed file is what
+# the build resolves" still compares the finished file byte for byte, so a
+# write that came out different would fail there, not pass quietly.
+#
+# WHEN IT RUNS AGAIN. Only when the build failed AND one of its "* What went
+# wrong:" sections says "Received status code 408|429|5xx from server",
+# which is how Gradle reports an HTTP refusal it gave up on. Any other
+# failure (a compile error, a 404 "Could not find", a verification failure,
+# a test) is returned as it is, with no second run. A 429 that Gradle logged
+# and then got past is outside those sections and buys nothing.
+#
+# Dependency verification is untouched: this only repeats the command.
+#
+# Usage: bash .github/scripts/gradlew-retry-transient.sh <gradle arguments>
+#        (from the repository root, where ./gradlew is)
+#   GRADLE_RETRY_WAITS  seconds to wait before each further try, in order
+#                       (default "300 600": 3 tries; "" means 1 try)
+#   GRADLE_RETRY_SLEEP  the wait command (default sleep; the self-test
+#                       records the waits instead)
+# Self-test: .github/scripts/gradlew-retry-transient-test.sh
+set -uo pipefail
+
+read -r -a waits <<<"${GRADLE_RETRY_WAITS-300 600}"
+for w in ${waits[@]+"${waits[@]}"}; do
+  case "$w" in
+    ''|*[!0-9]*) echo "::error::gradlew-retry-transient: GRADLE_RETRY_WAITS must be whole seconds, got '$w'"; exit 2 ;;
+  esac
+done
+sleep_cmd="${GRADLE_RETRY_SLEEP:-sleep}"
+tries=$(( ${#waits[@]} + 1 ))
+
+log=$(mktemp "${TMPDIR:-/tmp}/gradlew-retry.XXXXXX") || {
+  echo "gradlew-retry-transient: cannot create a log file: running once, without retries"
+  exec ./gradlew "$@"
+}
+trap 'rm -f "$log"' EXIT
+
+try=1
+while :; do
+  ./gradlew "$@" 2>&1 | tee "$log"
+  status=${PIPESTATUS[0]}
+  if [ "$status" -eq 0 ]; then
+    exit 0
+  fi
+
+  # Every "* What went wrong:" section, up to its "* Try:".
+  wrong=$(awk '/^\* What went wrong:/ { on = 1 } /^\* Try:/ { on = 0 } on' "$log")
+  code=$(grep -oE 'Received status code (408|429|5[0-9][0-9]) from server' <<<"$wrong" | head -n 1 | grep -oE '[0-9]{3}')
+  if [ -z "$code" ]; then
+    echo "gradlew-retry-transient: the build failed for a reason other than an HTTP refusal (exit $status); not running it again"
+    exit "$status"
+  fi
+  if [ "$try" -ge "$tries" ]; then
+    echo "::error::gradlew-retry-transient: a repository still answered HTTP $code after $tries tries; giving up (exit $status)"
+    exit "$status"
+  fi
+  wait_s="${waits[$((try - 1))]}"
+  try=$((try + 1))
+  echo "::warning::gradlew-retry-transient: a repository answered HTTP $code after Gradle's own retries; waiting ${wait_s}s, then try $try of $tries"
+  "$sleep_cmd" "$wait_s"
+done
