@@ -53,7 +53,8 @@ name: Gradle verification metadata
 # the Gradle Plugin Portal is not listed.
 #
 # WHEN. On a pull request that changes what Gradle resolves (build scripts,
-# lockfiles, properties, the wrapper, the native-libs action, this file, the
+# lockfiles, properties, the wrapper, the native-libs action, the writes'
+# retry script, this file, the
 # guard or the metadata), so a Dependabot bump fails HERE with the regenerated
 # file attached; and by hand on any branch. It STARTS on every pull request
 # (MR-2437), so "The committed file is what the build resolves" can be a
@@ -125,6 +126,7 @@ jobs:
             pattern='(^|/)[^/]*\.gradle\.kts$|(^|/)gradle\.lockfile$|^gradle\.properties$'
             pattern+='|^gradle/wrapper/gradle-wrapper\.properties$|^gradle/verification-metadata\.xml$'
             pattern+='|^\.github/actions/android-native-libs/|^\.github/workflows/gradle-verification-metadata\.yml$'
+            pattern+='|^\.github/scripts/gradlew-retry-transient\.sh$'
             pattern+='|^scripts/check_verification_metadata\.py$|^scripts/tests/check_verification_metadata_test\.py$'
             if ! grep -Eq "$pattern" <<< "$files"; then
               gradle=false
@@ -162,6 +164,8 @@ jobs:
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
       # No Gradle cache: every checksum is computed from a fresh download.
+      # A rate-limit refusal is waited out and retried by the write step
+      # (MR-2856), not avoided with a cache.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
@@ -224,6 +228,16 @@ jobs:
       # assembleRelease and bundleRelease sign, so they get a throwaway key made
       # here: random password, valid one day, never leaves the runner, and
       # nothing it signs is uploaded.
+      #
+      # Each write goes through .github/scripts/gradlew-retry-transient.sh
+      # (MR-2856). With no cache, every artifact is a Maven Central request,
+      # and its rate limit refused one with HTTP 429 even after gradle.properties'
+      # 8 tries (run 47579960345, attempt 1). On a 429, 408 or 5xx that Gradle
+      # gave up on, the script waits 5 minutes, then 10, and runs the same write
+      # again in the same Gradle user home. Gradle writes the file even when the
+      # build fails, so the next try only adds what the failed one never
+      # downloaded, and the compare below still checks the result byte for byte.
+      # Any other failure is not run again.
       - name: Write the metadata (every CI and release task)
         run: |
           export GRADLE_USER_HOME="$RUNNER_TEMP/gradle-home-writes"
@@ -237,7 +251,7 @@ jobs:
           GRADLE
 
           # Android CI: Lint Check, Unit Tests, Build APK, CodeQL's compile.
-          ./gradlew --write-verification-metadata sha256 --init-script "$init" \
+          bash .github/scripts/gradlew-retry-transient.sh --write-verification-metadata sha256 --init-script "$init" \
             help lintDebug testDebugUnitTest :shared:testAndroidHostTest \
             assembleDebug assembleDebugAndroidTest
 
@@ -251,9 +265,9 @@ jobs:
           # android.yml's release, as it runs it: the sideload APK (Android
           # CI's R8 job is its minifyReleaseWithR8), then the Play bundle.
           # shellcheck disable=SC2086 # RELEASE_FLAGS is a list of flags
-          ./gradlew --write-verification-metadata sha256 assembleRelease $RELEASE_FLAGS
+          bash .github/scripts/gradlew-retry-transient.sh --write-verification-metadata sha256 assembleRelease $RELEASE_FLAGS
           # shellcheck disable=SC2086
-          ./gradlew --write-verification-metadata sha256 bundleRelease -PplayBuild=true $RELEASE_FLAGS
+          bash .github/scripts/gradlew-retry-transient.sh --write-verification-metadata sha256 bundleRelease -PplayBuild=true $RELEASE_FLAGS
 
       - name: Upload the Linux metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -301,8 +315,9 @@ jobs:
         with:
           cache-disabled: true
 
+      # The same retry on a repository's HTTP 429, 408 or 5xx as the Linux writes (MR-2856).
       - name: Add this host's artifacts
-        run: ./gradlew --write-verification-metadata sha256 help :app:processDebugResources
+        run: bash .github/scripts/gradlew-retry-transient.sh --write-verification-metadata sha256 help :app:processDebugResources
 
       # Gradle writes the host's line endings; the committed file is LF
       # (.gitattributes) and the compare below is byte for byte.
