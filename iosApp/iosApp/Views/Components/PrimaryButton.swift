@@ -164,6 +164,29 @@ struct PricedTitle: View {
     }
 }
 
+/// MR-2874 (spec): a price's amount as one token. Spec commit: it draws the
+/// amount exactly as both call sites do today, one Text at the given size,
+/// which wraps a long unspaced amount mid-number. The fix replaces this body.
+struct UnbrokenAmount: View {
+    let text: String
+    let size: CGFloat
+    let weight: Font.Weight
+    var alignment: HorizontalAlignment = .center
+
+    /// The sizes the amount may take, as fractions of `size`.
+    static let steps: [CGFloat] = [1]
+
+    /// Where the amount may break: nowhere, as one Text draws it today.
+    static func tokens(_ text: String) -> [String] {
+        [text]
+    }
+
+    var body: some View {
+        Text(text)
+            .birdoFont(size, weight: weight)
+    }
+}
+
 /// Press feedback: scale to 0.97 over 120ms with the standard curve
 /// (desktop's hover-lift has no iOS equivalent).
 struct PressScaleButtonStyle: ButtonStyle {
