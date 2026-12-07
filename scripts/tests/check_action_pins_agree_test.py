@@ -161,6 +161,48 @@ class PinsAgreeTest(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("actions/setup-go is pinned to 2 different SHAs", out)
 
+    def test_flow_style_reference_is_read(self) -> None:
+        # MR-2882: a step written as a YAML flow mapping is a step like any other.
+        for step in (f"- {{name: Go, uses: actions/setup-go@{GO_OLD}}} # v7.0.0",
+                     f"- {{uses: actions/setup-go@{GO_OLD}, with: {{go-version: '1.25'}}}}  # v7.0.0",
+                     f"- {{ uses: \"actions/setup-go@{GO_OLD}\" }} # v7.0.0"):
+            with self.subTest(step=step):
+                self.repo.write(".github/workflows/ci.yml", workflow())
+                self.repo.write(".github/actions/native-libs/action.yml",
+                                "runs:\n  using: composite\n  steps:\n    " + step + "\n")
+                rc, out = self.repo.run()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("actions/setup-go is pinned to 2 different SHAs", out)
+                self.assertIn(f"{GO_OLD[:12]} # v7.0.0  .github/actions/native-libs/action.yml:4", out)
+
+    def test_quoted_key_is_read(self) -> None:
+        # MR-2882: "uses": and 'uses': are the key uses:, and so is uses :.
+        for key in ('"uses":', "'uses':", "uses :"):
+            with self.subTest(key=key):
+                self.repo.write(".github/workflows/ci.yml", workflow())
+                self.repo.write(".github/actions/native-libs/action.yml",
+                                f"runs:\n  using: composite\n  steps:\n    - {key} actions/setup-go@{GO_OLD} # v7.0.0\n")
+                rc, out = self.repo.run()
+                self.assertEqual(rc, 1, out)
+                self.assertIn("actions/setup-go is pinned to 2 different SHAs", out)
+
+    def test_flow_style_floating_tag_and_missing_comment_fail(self) -> None:
+        self.repo.write(".github/workflows/ci.yml", workflow().replace(
+            "      - uses: ./.github/actions/native-libs\n",
+            "      - {uses: actions/cache@v5}\n"
+            f"              - {{\"uses\": actions/checkout@{CHECKOUT}}}\n"))
+        rc, out = self.repo.run()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("actions/cache@v5 is not pinned to a 40-hex commit SHA", out)
+        self.assertIn(f".github/workflows/ci.yml:11: actions/checkout@{CHECKOUT[:12]} has no '# <version>' comment", out)
+
+    def test_uses_in_a_comment_or_a_string_is_not_a_step(self) -> None:
+        self.repo.write(".github/workflows/ci.yml", workflow() + (
+            "              # a flow step looks like - {uses: actions/cache@v5}\n"
+            "              - run: echo \"{uses: actions/cache@v5}\"  # {uses: actions/cache@v4}\n"))
+        rc, out = self.repo.run()
+        self.assertEqual(rc, 0, out)
+
     def test_local_and_docker_references_are_skipped(self) -> None:
         self.repo.write(".github/workflows/ci.yml", workflow())
         self.repo.write(".github/actions/native-libs/action.yml", """\
@@ -178,6 +220,27 @@ class PinsAgreeTest(unittest.TestCase):
         rc, out = self.repo.run()
         self.assertEqual(rc, 1, out)
         self.assertIn("found no action references at all", out)
+
+    def test_lint_check_runs_the_base_copy_and_the_shell_self_test(self) -> None:
+        # MR-2881: as with the dependency-verification guard, Lint Check runs
+        # this guard as the pull request's BASE commit has it, as well as the
+        # pull request's own copy, so a pull request cannot loosen it.
+        # MR-2882: check-action-pins.sh's self-test runs before the live check.
+        with open(os.path.join(ROOT, ".github", "workflows", "android-ci.yml"), encoding="utf-8") as fh:
+            steps = fh.read().split("\n      - name: ")
+        named = {step.split("\n", 1)[0]: step for step in steps[1:]}
+        agree = named.get("Every action has one pin, in workflows and composite actions", "")
+        for needle in ("BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+                       'git fetch --quiet --depth=1 origin "$BASE_SHA"',
+                       'git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-pins-agree.py"',
+                       'python3 -I "$RUNNER_TEMP/base-pins-agree.py" --root . || rc=1',
+                       "python3 scripts/tests/check_action_pins_agree_test.py",
+                       'python3 -I "$guard" --root . || rc=1',
+                       'exit "$rc"'):
+            self.assertTrue(needle in agree, f"the one-pin step lacks: {needle}")
+        live = named.get("Action pin comments match their SHAs", "")
+        self.assertTrue("bash scripts/tests/check-action-pins-test.sh" in live,
+                        "the pin-comment step does not run scripts/tests/check-action-pins-test.sh")
 
     def test_this_repository_passes(self) -> None:
         out = io.StringIO()
