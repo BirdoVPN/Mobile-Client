@@ -511,7 +511,9 @@ jobs:
       # can hit. UNSIGNED-SHA256SUMS.txt lists what one can: the APK with its
       # signing block cut out, every APK and AAB entry, and the jniLibs .so
       # files cargo-ndk and the Xray provisioning wrote (label android).
-      # BUILDINFO.txt records the runner image and toolchain. Both go into
+      # BUILDINFO.txt records the runner image and toolchain, and names the
+      # lines a rebuild is not expected to match yet (not_expected_to_match_yet:
+      # the APK and AAB lines, the source-built libxray.so). Both go into
       # SHA256SUMS.txt below, so its Sigstore bundle covers them. Additive:
       # this never fails the release (continue-on-error), and nothing else
       # reads these files. The script's self-test runs in android-ci.yml's r8
@@ -520,9 +522,15 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
+          shopt -s nullglob
           mkdir -p app/build/release-artifacts
+          jni=(app/src/main/jniLibs/*/*.so)
+          if (( ${#jni[@]} == 0 )); then
+            echo "::error::no .so under app/src/main/jniLibs: the native build layout changed, no sums written"
+            exit 1
+          fi
           args=()
-          for so in app/src/main/jniLibs/*/*.so; do
+          for so in "${jni[@]}"; do
             args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
           done
           python3 scripts/unsigned_payload_sums.py sums android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt \

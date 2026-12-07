@@ -1279,14 +1279,21 @@ jobs:
       - name: Unsigned-payload checksums (reference build) and their self-test
         run: |
           set -euo pipefail
+          shopt -s nullglob
           python3 scripts/tests/unsigned_payload_sums_test.py
           out="$RUNNER_TEMP/unsigned-sums"
           mkdir -p "$out"
+          jni=(app/src/main/jniLibs/*/*.so)
+          stripped=(app/build/intermediates/stripped_native_libs/release/*/out/lib/*/*.so)
+          if (( ${#jni[@]} == 0 || ${#stripped[@]} == 0 )); then
+            echo "::error::found ${#jni[@]} .so under app/src/main/jniLibs and ${#stripped[@]} under AGP's stripped_native_libs/release: a build layout changed"
+            exit 1
+          fi
           args=()
-          for so in app/src/main/jniLibs/*/*.so; do
+          for so in "${jni[@]}"; do
             args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
           done
-          for so in app/build/intermediates/stripped_native_libs/release/*/out/lib/*/*.so; do
+          for so in "${stripped[@]}"; do
             rel=${so#app/build/intermediates/stripped_native_libs/release/*/out/lib/}
             args+=("stripped/$rel=$so")
           done

@@ -340,18 +340,25 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   `.sigstore` bundle covers them.
 - Android (MR-2359): `UNSIGNED-SHA256SUMS.txt`, in `sha256sum` format, label `android`:
 
-  | Line | What |
-  |---|---|
-  | `android/app-release.apk` | the APK with its APK Signing Block cut out and the central-directory offset put back |
-  | `android/apk/<entry>` | every APK entry, uncompressed |
-  | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) |
-  | `android/jniLibs/<abi>/<lib>` | `librosenpass_jni.so` and `libxray.so` as the native build wrote them, before AGP strips them |
+  | Line | What | A rebuild is expected to match it |
+  |---|---|---|
+  | `android/app-release.apk` | the APK with its APK Signing Block cut out and the central-directory offset put back | **Not yet**: never compared with an unsigned build of the same commit |
+  | `android/apk/<entry>` | every APK entry, uncompressed | **Not yet** (`SENTRY_DSN`, R8) |
+  | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) | **Not yet** (`SENTRY_DSN`, R8) |
+  | `android/jniLibs/<abi>/librosenpass_jni.so` | the Rust engine as `native/build.sh` wrote it, before AGP strips it | Yes, bit for bit |
+  | `android/jniLibs/{arm64-v8a,x86_64}/libxray.so` | the upstream release binary, pinned by its zip hash | Yes (upstream's bytes) |
+  | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | **Not yet**: no rebuild has matched them |
 
   Next to it, `BUILDINFO.txt` records:
   - the runner image, the commit and `SOURCE_DATE_EPOCH`;
   - the JDK and the Gradle wrapper;
-  - the NDK, build-tools and platform revisions;
-  - rustc, cargo-ndk and Go.
+  - the NDK revision; the build-tools and platform that `app/build.gradle.kts` names
+    (`buildToolsVersion`, `compileSdk`, `compileSdkMinor`), with their revisions;
+  - rustc, cargo-ndk and Go;
+  - `not_expected_to_match_yet`: the lines marked "Not yet" above, as `fnmatch`
+    patterns over the names in the sums file, and `not_expected_to_match_yet_why`.
+    A line no pattern matches is a rebuild target. A pattern comes out only with a
+    recorded rebuild that matched it.
 
   Both are written by `scripts/unsigned_payload_sums.py`. That step is best-effort.
   If it fails, the release lacks the two files, and its `SHA256SUMS.txt` is unaffected.
@@ -384,7 +391,8 @@ output were **not** rebuilt for this page.
 
 - The first third-party rebuild of `librosenpass_jni.so` against the published lines
   is still to be recorded here (MR-2359). The APK and AAB lines are published, but a
-  rebuild is not expected to match all of them (`SENTRY_DSN`, R8).
+  rebuild is not expected to match them yet (`SENTRY_DSN`, R8, and the unsigned APK
+  was never measured); `BUILDINFO.txt` names them in `not_expected_to_match_yet`.
 - Runner images and the SDK platform package revision are never pinned, only
   recorded in `BUILDINFO.txt`.
 - There is no path remapping in the Apple Rust and Go builds, or in `native/build.ps1`

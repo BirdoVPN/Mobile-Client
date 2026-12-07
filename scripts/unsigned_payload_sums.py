@@ -10,8 +10,9 @@ signature is ours. This writes the SHA-256 of what a rebuild CAN produce, in
                                      cut out and the central-directory offset
                                      put back, which should be the bytes the
                                      same build writes without a signing
-                                     config (not yet measured; an unsigned APK
-                                     is listed as is)
+                                     config (not yet measured, so BUILDINFO
+                                     lists it as not expected to match yet;
+                                     an unsigned APK is listed as is)
          <label>/apk/<entry>          every entry, uncompressed
   .aab   <label>/aab/<entry>          every entry except the jarsigner files
                                      (META-INF/MANIFEST.MF, *.SF, *.RSA, *.DSA,
@@ -27,8 +28,13 @@ Gradle. A name may not repeat, hold a newline, or start with '/'.
 
 buildinfo records the runner image and the toolchain (JDK, Gradle wrapper,
 NDK, SDK build-tools and platform revisions, rustc, cargo-ndk, Go) for
-BUILDINFO.txt: what a GitHub-hosted runner cannot pin. A field it cannot read
-is written as "unknown"; it never fails the build over one.
+BUILDINFO.txt: what a GitHub-hosted runner cannot pin. The build-tools and
+platform are the ones app/build.gradle.kts names (buildToolsVersion,
+compileSdk, compileSdkMinor), read from it, never copied here. A field it
+cannot read is written as "unknown"; it never fails the build over one.
+It also writes not_expected_to_match_yet: fnmatch patterns over the names in
+the sums file for the lines a rebuild is NOT expected to match yet, and why.
+A line no pattern matches is a rebuild target.
 
 Self-test: python3 scripts/tests/unsigned_payload_sums_test.py
 """
@@ -47,6 +53,21 @@ ZIP64_LOCATOR_SIG = 0x07064B50
 APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 JAR_SIGNATURE_FILE = re.compile(r"^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$", re.IGNORECASE)
 LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+GRADLE_APP = os.path.join("app", "build.gradle.kts")
+
+# Published lines a rebuild is NOT expected to match yet: fnmatch patterns over the
+# names after "<label>/". BUILDINFO.txt lists them so no reader takes them for
+# rebuild targets. Take a pattern out only with a recorded rebuild that matched.
+NOT_EXPECTED_TO_MATCH_YET = (
+    "*.apk", "apk/*", "aab/*",
+    "jniLibs/armeabi-v7a/libxray.so", "jniLibs/x86/libxray.so",
+    "stripped/armeabi-v7a/libxray.so", "stripped/x86/libxray.so",
+)
+NOT_EXPECTED_WHY = (
+    "APK and AAB: never compared with an unsigned build of the same commit, and "
+    "SENTRY_DSN (a CI secret) and R8 change classes.dex; libxray.so armeabi-v7a and "
+    "x86: built from source with the NDK clang (cgo), no rebuild has matched them yet"
+)
 
 
 class Refused(Exception):
@@ -168,12 +189,39 @@ def prop(path: str, key: str) -> str:
     return "unknown"
 
 
+def _one(pattern: str, text: str) -> str | None:
+    found = re.findall(pattern, text, re.MULTILINE)
+    return found[0] if len(found) == 1 else None
+
+
+def gradle_sdk_pins(path: str = GRADLE_APP) -> tuple[str, str]:
+    """(build-tools version, platform directory) that app/build.gradle.kts names.
+
+    Each pin must be an uncommented `name = value` line that appears exactly once;
+    otherwise that half is "unknown". The platform is android-<compileSdk>, plus
+    .<compileSdkMinor> when the file sets one (platforms;android-37.0).
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return "unknown", "unknown"
+    build_tools = _one(r'^[ \t]*buildToolsVersion[ \t]*=[ \t]*"([0-9][0-9.]*)"[ \t]*$', text)
+    sdk = _one(r"^[ \t]*compileSdk[ \t]*=[ \t]*([0-9]+)[ \t]*$", text)
+    minor = _one(r"^[ \t]*compileSdkMinor[ \t]*=[ \t]*([0-9]+)[ \t]*$", text)
+    platform = "unknown"
+    if sdk is not None:
+        platform = f"android-{sdk}" + (f".{minor}" if minor is not None else "")
+    return build_tools or "unknown", platform
+
+
 def cmd_buildinfo(label: str, out: str) -> int:
     if not LABEL.match(label):
         raise Refused(f"label {label!r} must be letters, digits, '.', '_' or '-'")
     env = os.environ
     sdk = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT") or ""
     ndk = env.get("ANDROID_NDK_HOME") or env.get("ANDROID_NDK_LATEST_HOME") or ""
+    build_tools, platform = gradle_sdk_pins()
     fields = [
         ("runner_image", f"{env.get('ImageOS', 'unknown')} {env.get('ImageVersion', 'unknown')}"),
         ("os", run("uname", "-srm")),
@@ -183,11 +231,15 @@ def cmd_buildinfo(label: str, out: str) -> int:
         ("gradle_wrapper", prop("gradle/wrapper/gradle-wrapper.properties", "distributionUrl").replace("\\:", ":")),
         ("ndk", f"{os.path.basename(ndk.rstrip('/')) or 'unknown'} "
                 f"Pkg.Revision={prop(os.path.join(ndk, 'source.properties'), 'Pkg.Revision')}"),
-        ("build_tools_36.0.0", prop(os.path.join(sdk, "build-tools", "36.0.0", "source.properties"), "Pkg.Revision")),
-        ("platform_android-37.0", prop(os.path.join(sdk, "platforms", "android-37.0", "source.properties"), "Pkg.Revision")),
+        ("build_tools", f"{build_tools} Pkg.Revision="
+                        f"{prop(os.path.join(sdk, 'build-tools', build_tools, 'source.properties'), 'Pkg.Revision')}"),
+        ("platform", f"{platform} Pkg.Revision="
+                     f"{prop(os.path.join(sdk, 'platforms', platform, 'source.properties'), 'Pkg.Revision')}"),
         ("rustc", run("rustc", "-V")),
         ("cargo_ndk", run("cargo", "ndk", "--version")),
         ("go", run("go", "version")),
+        ("not_expected_to_match_yet", " ".join(f"{label}/{p}" for p in NOT_EXPECTED_TO_MATCH_YET)),
+        ("not_expected_to_match_yet_why", NOT_EXPECTED_WHY),
     ]
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write(f"[{label}]\n")
