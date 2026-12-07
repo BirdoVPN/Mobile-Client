@@ -243,6 +243,42 @@ class GuardTest(unittest.TestCase):
             "scripts/find.sh": "#!/bin/bash\nPATTERN=(-F -e 'BUILD')\ngrep \"${PATTERN[@]}\" out.log\n"})
         self.assertEqual(rc, 0, out)
 
+    def test_a_variable_is_read_where_it_is_seen(self):
+        # Shapes the real tree has: a variable holding what grep -F printed, a
+        # script's own variable (here an array of grep flags) and a same-named
+        # one in another script, a job name: (not an environment variable),
+        # and $name in a Kotlin string.
+        rc, out = self.run_guard({
+            "scripts/pins.sh": "#!/bin/bash\nentry=$(grep -F '@' pins.txt)\nref=${entry%% *}\n"
+            "repo=(-F \"${ref%@*}\")\ngrep \"${repo[@]}\" log.txt\n",
+            "scripts/cache-test.sh": "#!/bin/bash\nrepo=\"$case_dir/repo\"\n./gradlew -p \"$repo\" help\n",
+            ".github/workflows/release.yml": "jobs:\n  create:\n    name: Create -M ${{ inputs.version }}\n"
+            "    steps:\n      - run: ./gradlew help\n",
+            "app/src/test/kotlin/A.kt": "val ok = listOf(\"a\").all { name -> \"./gradlew\" !in \"$name\" }\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_short_flag_as_a_variable_default_fails(self):
+        # ${NAME:-WORD} yields WORD when NAME is unset or empty.
+        for body, needle in (("./gradlew ${VERIFY:--F off} lintDebug\n", "build.sh:2 passes -F"),
+                             ("./gradlew ${VERIFY:=-M} sha256 help\n", "build.sh:2 passes -F"),
+                             ("ARGS=${MODE:--F}\n./gradlew $ARGS off lintDebug\n", "build.sh:3 expands $ARGS")):
+            with self.subTest(body=body):
+                self.assert_fails({"scripts/build.sh": "#!/bin/bash\n" + body}, needle)
+
+    def test_short_flag_through_a_matrix_or_an_input_fails(self):
+        ci = CLEAN[".github/workflows/android-ci.yml"].replace(
+            "  lint:\n", "  lint:\n    strategy:\n      matrix:\n        verify: [\"-F off\", \"\"]\n", 1)
+        self.assert_fails({".github/workflows/android-ci.yml": ci
+                           + "      - run: ./gradlew ${{ matrix.verify }} lintDebug\n"},
+                          "android-ci.yml:11 expands $verify on a Gradle command",
+                          "set at .github/workflows/android-ci.yml:5")
+        self.assert_fails({
+            ".github/actions/build/action.yml": "runs:\n  using: composite\n  steps:\n"
+            "    - run: ./gradlew ${{ inputs.gradle-args }} assembleDebug\n      shell: bash\n",
+            ".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+            + "      - uses: ./.github/actions/build\n        with: {gradle-args: -M sha256}\n"},
+            "action.yml:4 expands $gradle-args on a Gradle command", "set at .github/workflows/android-ci.yml:9")
+
     def test_the_baseline_profile_line_passes_once_only(self):
         twice = CLEAN[".github/workflows/baseline-profile.yml"] + f"          {BASELINE_LINE}\n            help\n"
         self.assert_fails({".github/workflows/baseline-profile.yml": twice},
