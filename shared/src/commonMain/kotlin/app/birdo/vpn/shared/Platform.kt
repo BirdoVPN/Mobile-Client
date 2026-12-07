@@ -3,7 +3,8 @@ package app.birdo.vpn.shared
 /**
  * Platform-specific declarations for Kotlin Multiplatform.
  *
- * Each target (androidMain, appleMain) provides `actual` implementations.
+ * androidMain provides the `actual` implementations: Android is the
+ * module's only target (MR-2858).
  */
 
 /** Current wall-clock time in milliseconds since Unix epoch. */
