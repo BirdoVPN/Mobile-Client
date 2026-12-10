@@ -133,7 +133,10 @@ updates:
   # GitHub Actions
   - package-ecosystem: "github-actions"
     # "/" covers .github/workflows; the composite actions under .github/actions
-    # pin their own actions (setup-go, ...) and must be bumped too.
+    # pin their own actions (setup-go, ...) and must be bumped too. Dependabot
+    # raises their bumps as pull requests of their own, one per directory (#714
+    # for android-native-libs came three days after #690 for "/"), so a batch
+    # folds both. Lint Check fails an action pinned two ways (MR-2857).
     directories:
       - "/"
       - "/.github/actions/*"

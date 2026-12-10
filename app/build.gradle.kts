@@ -165,6 +165,12 @@ configure<com.android.build.api.dsl.ApplicationExtension> {
     // shipped library is pinned, not "whatever the machine has". One source of truth
     // shared with CI (.github/actions/setup-android-ndk) and BUILD-INSTRUCTIONS.md.
     ndkVersion = rootProject.file("native/ndk-version.txt").readText().trim()
+    // MR-2359: the SDK build-tools, pinned instead of "AGP's default of the
+    // day". 36.0.0 is that default (and minimum) for the AGP this build
+    // resolves (builder 9.5.3, ToolsRevisionUtils.DEFAULT_BUILD_TOOLS_REVISION),
+    // so this changes nothing today; an AGP bump can no longer move it silently.
+    // BUILD-INSTRUCTIONS.md names it; BUILDINFO.txt records its revision.
+    buildToolsVersion = "36.0.0"
     // compileSdk 37 + compileSdkMinor 0 -> platforms;android-37.0.
     //
     // The SDK repository publishes NO bare `platforms;android-37`; the only
@@ -750,6 +756,8 @@ val buildRustLibs = tasks.register<Exec>("buildRustLibs") {
     // build.sh/build.ps1 run on the output only sees what was rebuilt.
     inputs.file("$nativeDir/rosenpass-jni/Cargo.lock")
     inputs.file("$nativeDir/rosenpass-jni/.cargo/config.toml")
+    // build.sh passes the path remapping (MR-2359), which changes the binary too.
+    inputs.file("$nativeDir/build.sh")
     inputs.file(rootProject.file("scripts/check_no_sha3_ext.sh"))
     outputs.files(
         "${project.projectDir}/src/main/jniLibs/arm64-v8a/librosenpass_jni.so",
