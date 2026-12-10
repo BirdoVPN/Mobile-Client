@@ -279,6 +279,103 @@ class GuardTest(unittest.TestCase):
             + "      - uses: ./.github/actions/build\n        with: {gradle-args: -M sha256}\n"},
             "action.yml:4 expands $gradle-args on a Gradle command", "set at .github/workflows/android-ci.yml:9")
 
+    def test_short_flag_on_a_folded_line_fails(self):
+        # MR-2918: YAML folds a > or >- block, and a plain or quoted scalar
+        # continued on more-indented lines, into ONE line, so a flag on the
+        # next line is on the same Gradle command.
+        ci = CLEAN[".github/workflows/android-ci.yml"]
+        for run, line in ((">-\n          ./gradlew lintDebug\n          -F off", 9),
+                          (">\n          ./gradlew lintDebug\n          -M sha256", 9),
+                          (">+\n          bash .github/scripts/gradlew-retry-transient.sh help\n          -F off", 9),
+                          ("./gradlew lintDebug\n          -F off", 8),
+                          ("\"./gradlew lintDebug\n          -F off\"", 8)):
+            with self.subTest(run=run):
+                self.assert_fails({".github/workflows/android-ci.yml": ci + f"      - run: {run}\n"},
+                                  f"android-ci.yml:{line} passes -F (--dependency-verification) or -M")
+
+    def test_a_separator_inside_quotes_does_not_end_the_command(self):
+        # MR-2918: a ; & or | inside quotes is part of a word, not the end of
+        # the Gradle command; nor is the & of a 2>&1 or &> redirection.
+        ci = CLEAN[".github/workflows/android-ci.yml"]
+        for run in ('./gradlew "-Pnote=a;b" -F off lintDebug',
+                    "./gradlew '-Pnote=a|b' -F off lintDebug",
+                    "./gradlew -Pnote='a && b' -M sha256 help",
+                    "./gradlew lintDebug 2>&1 -F off",
+                    "./gradlew lintDebug &> gradle.log -F off"):
+            with self.subTest(run=run):
+                self.assert_fails({".github/workflows/android-ci.yml": ci + f"      - run: {run}\n"},
+                                  "android-ci.yml:8 passes -F (--dependency-verification) or -M")
+
+    def test_deleting_or_editing_the_metadata_fails(self):
+        # MR-2918: a step that removes or rewrites the committed file leaves
+        # the builds after it nothing, or something else, to verify against.
+        ci = CLEAN[".github/workflows/android-ci.yml"]
+        for run in ("rm -f gradle/verification-metadata.xml",
+                    "mv gradle/verification-metadata.xml \"$RUNNER_TEMP/v.xml\"",
+                    "git rm -q gradle/verification-metadata.xml",
+                    "sed -i '/<component /d' gradle/verification-metadata.xml",
+                    "echo '<verification-metadata/>' > gradle/verification-metadata.xml",
+                    "cp \"$RUNNER_TEMP/other.xml\" gradle/verification-metadata.xml",
+                    "cd gradle && rm verification-metadata.xml",
+                    "truncate -s 0 gradle/verification-metadata.xml",
+                    "Remove-Item gradle\\verification-metadata.xml"):
+            with self.subTest(run=run):
+                self.assert_fails({".github/workflows/android-ci.yml": ci + f"      - run: {run}\n"},
+                                  "android-ci.yml:8 deletes, moves or edits gradle/verification-metadata.xml")
+        self.assert_fails({"scripts/clean.sh": "#!/bin/bash\nf=gradle/verification-metadata.xml\nrm -f \"$f\"\n"},
+                          "scripts/clean.sh:3 deletes, moves or edits gradle/verification-metadata.xml",
+                          "set at scripts/clean.sh:2")
+
+    def test_a_windows_launcher_fails(self):
+        # MR-2918: PowerShell and cmd start the wrapper as .\gradlew.bat or
+        # .\gradlew, and continue a line with ` or ^.
+        ci = CLEAN[".github/workflows/android-ci.yml"]
+        for run in (".\\gradlew.bat -F off help",
+                    ".\\gradlew -M sha256 help",
+                    "& .\\gradlew.bat lintDebug -F off",
+                    "C:\\work\\repo\\gradlew.bat -F off help",
+                    "|\n          .\\gradlew.bat lintDebug `\n            -F off",
+                    "|\n          gradlew.bat lintDebug ^\n            -F off"):
+            with self.subTest(run=run):
+                self.assert_fails({".github/workflows/android-ci.yml": ci + f"      - run: {run}\n"},
+                                  "passes -F (--dependency-verification) or -M")
+
+    def test_short_flag_as_an_input_default_fails(self):
+        # MR-2918: an input's default: is its value whenever the caller passes
+        # none: a composite action's, a reusable workflow's, a dispatch's.
+        action = ("inputs:\n  gradle-args:\n    description: more flags\n    default: -F off\n"
+                  "runs:\n  using: composite\n  steps:\n"
+                  "    - run: ./gradlew ${{ inputs.gradle-args }} assembleDebug\n      shell: bash\n")
+        self.assert_fails({".github/actions/build/action.yml": action},
+                          "action.yml:8 expands $gradle-args on a Gradle command",
+                          "set at .github/actions/build/action.yml:4")
+        for trigger in ("workflow_call", "workflow_dispatch"):
+            with self.subTest(trigger=trigger):
+                self.assert_fails({".github/workflows/build.yml": (
+                    f"on:\n  {trigger}:\n    inputs:\n      verify:\n        type: string\n"
+                    "        default: '-M sha256'\njobs:\n  b:\n    steps:\n"
+                    "      - run: ./gradlew ${{ inputs.verify }} help\n")},
+                    "build.yml:10 expands $verify on a Gradle command", "set at .github/workflows/build.yml:6")
+
+    def test_mr2918_shapes_that_pass(self):
+        # What the real tree does: a folded if: and description, a folded run
+        # whose -F is grep's, 2>&1 piped into tee, reading the metadata file,
+        # input defaults without the flags.
+        ci = CLEAN[".github/workflows/android-ci.yml"]
+        rc, out = self.run_guard({
+            ".github/workflows/android-ci.yml": ci
+            + "      - if: >-\n          github.event_name == 'push' ||\n          github.ref == 'refs/heads/main'\n"
+            + "        run: >-\n          ./gradlew help 2>&1\n          | grep -F BUILD\n"
+            + "      - run: |\n          ./gradlew \"$@\" 2>&1 | tee \"$log\"\n"
+            + "          grep -c '<component ' gradle/verification-metadata.xml\n"
+            + "          diff -u gradle/verification-metadata.xml \"$fresh\"\n"
+            + "          cp gradle/verification-metadata.xml \"$RUNNER_TEMP/base.xml\"\n"
+            + "          [ -f gradle/verification-metadata.xml ] && echo ok\n",
+            ".github/actions/build/action.yml": "description: >-\n  Builds -F nothing.\ninputs:\n"
+            "  xcode:\n    default: '26.6'\nruns:\n  using: composite\n  steps:\n"
+            "    - run: ./gradlew ${{ inputs.xcode }} help\n      shell: bash\n"})
+        self.assertEqual(rc, 0, out)
+
     def test_the_baseline_profile_line_passes_once_only(self):
         twice = CLEAN[".github/workflows/baseline-profile.yml"] + f"          {BASELINE_LINE}\n            help\n"
         self.assert_fails({".github/workflows/baseline-profile.yml": twice},

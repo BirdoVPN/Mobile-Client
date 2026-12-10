@@ -198,20 +198,32 @@ check "GRADLE_RETRY_SLEEP names a command: it never runs, and sleep waits the 30
 # the longest the job's writes have taken together, and every wait. Longest
 # seen (runs 47583905682, 47586141027 and 47736198549): Linux, 4 min before
 # the write step and 21 min for its three writes; Windows, 1 min and 3 min.
+# MR-2919: a try that fails on a refusal has first let Gradle retry that
+# request: gradle.properties gives each request max.tentatives tries, waiting
+# initial.backoff ms before the second and twice as long before each next one
+# (8 tries from 2 s: 2 + 4 + ... + 128 = 254 s). Every write in every try is
+# counted with that backoff.
 read -r -a default_waits <<<"$(sed -n 's/.*GRADLE_RETRY_WAITS-\([0-9 ]*\)}.*/\1/p' "$script" | head -n 1)"
 check "the script's default waits are read" eval '[ "${#default_waits[@]}" -gt 0 ]'
 wait_s=0
 for w in ${default_waits[@]+"${default_waits[@]}"}; do wait_s=$((wait_s + w)); done
 tries=$(( ${#default_waits[@]} + 1 ))
+properties="$(cd "$(dirname "$0")/../.." && pwd)/gradle.properties"
+tentatives=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.max\.tentatives=\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$properties")
+backoff_ms=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.initial\.backoff=\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$properties")
+check "gradle.properties' request retries are read (max.tentatives, initial.backoff)" \
+  eval '[ -n "$tentatives" ] && [ -n "$backoff_ms" ] && [ "$tentatives" -ge 1 ]'
+backoff_s=$(( ${backoff_ms:-0} * ((1 << (${tentatives:-1} - 1)) - 1) / 1000 ))
 job_lines() { # <job id>: that job's lines of the workflow
   awk -v job="$1" '$0 ~ "^  " job ":" { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { on = 0 } on' "$workflow"
 }
 timeout_covers() { # <job id> <setup minutes> <minutes of all its writes together>
-  local timeout writes need
+  local timeout writes need_s need
   timeout=$(job_lines "$1" | sed -n 's/^    timeout-minutes: *\([0-9][0-9]*\).*/\1/p')
   writes=$(job_lines "$1" | grep -cE '^[[:space:]]*(run: )?bash \.github/scripts/gradlew-retry-transient\.sh ')
-  need=$(( $2 + tries * $3 + writes * wait_s / 60 ))
-  check "$1: timeout-minutes ${timeout:-?} covers $2 min of setup + $tries tries x $3 min of writes + $writes x $((wait_s / 60)) min of waits = $need min" \
+  need_s=$(( $2 * 60 + tries * ($3 * 60 + writes * backoff_s) + writes * wait_s ))
+  need=$(( (need_s + 59) / 60 ))
+  check "$1: timeout-minutes ${timeout:-?} covers $2 min of setup + $tries tries x ($3 min of writes + $writes x ${backoff_s} s of Gradle's own retries) + $writes x $((wait_s / 60)) min of waits = $need min" \
     eval '[ -n "$timeout" ] && [ "$writes" -gt 0 ] && [ "$timeout" -ge "$need" ]'
 }
 timeout_covers linux 4 21
