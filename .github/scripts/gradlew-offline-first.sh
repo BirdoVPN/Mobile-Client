@@ -41,7 +41,14 @@
 #
 # NO CACHE, NO OFFLINE. When $GRADLE_USER_HOME/caches/modules-2 does not exist
 # (setup-gradle restored nothing: a new month's first run, or android.yml's
-# release, which uses no caches) it runs online at once.
+# release, which uses no caches) it runs online at once, through
+# gradlew-retry-transient.sh (MR-2925). Such a build asks Maven Central for
+# everything, and android.yml's release failed at its first request in 5 of
+# 40 main pushes: Maven Central refused the runner past Gradle's own 8 tries,
+# and the plugin resolver said the kotlin.multiplatform marker "was not
+# found". That script waits (300 s, then 600 s) and runs the command again,
+# for an HTTP refusal or for that plugin failure after a try long enough to
+# have used up Gradle's retries; any other failure is returned as it is.
 #
 # Dependency verification is untouched: an offline build checks the cached
 # files against gradle/verification-metadata.xml as an online one does.
@@ -53,8 +60,8 @@ set -uo pipefail
 
 modules="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2"
 if [ ! -d "$modules" ]; then
-  echo "gradlew-offline-first: no restored Gradle dependency cache ($modules): running online"
-  exec ./gradlew "$@"
+  echo "gradlew-offline-first: no restored Gradle dependency cache ($modules): running online, through gradlew-retry-transient.sh"
+  exec bash "$(dirname "$0")/gradlew-retry-transient.sh" "$@"
 fi
 
 log=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gradlew-offline.XXXXXX") || {
