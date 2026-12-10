@@ -57,6 +57,20 @@ Get-Content SHA256SUMS.txt | ForEach-Object {
 }
 ```
 
+## Unsigned-payload checksums (Android)
+
+Each Android release also carries `UNSIGNED-SHA256SUMS.txt` and `BUILDINFO.txt`
+(MR-2359). `SHA256SUMS.txt` lists both, so the Sigstore check above covers them.
+
+- `UNSIGNED-SHA256SUMS.txt` holds the SHA-256 of what a rebuild can produce: the APK
+  without its signature block, every APK and AAB entry, and the native libraries.
+- `BUILDINFO.txt` records the runner image and toolchain, and names the lines a
+  rebuild is **not expected to match yet** (`not_expected_to_match_yet`: the APK and
+  AAB lines, and the source-built `libxray.so` for armeabi-v7a and x86).
+
+Use them to compare a rebuild, not to check a download; see
+[`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md#rebuild-the-native-engine-and-compare).
+
 ## Source of the Stealth Mode engine (Android)
 
 The Android app ships Xray-core as `libxray.so`: the unmodified Xray-core
