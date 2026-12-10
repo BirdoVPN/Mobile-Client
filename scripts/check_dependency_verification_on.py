@@ -17,10 +17,16 @@ that off, and before this check none of the required checks would notice:
   * -F or -M held by a variable that a Gradle command expands (MR-2879);
   * a command that deletes, moves or rewrites gradle/verification-metadata.xml
     outside the workflow that writes it (MR-2918): rm, mv, unlink, truncate,
-    tee, git rm/mv/checkout/restore, sed -i or perl -i, PowerShell's
-    Remove-Item and its kind, a > or >> redirection onto it, or cp, install,
-    ln or Copy-Item with it as the last word; named outright or through a
-    variable that holds its name.
+    tee, find -delete, git rm/mv/checkout/restore, sed -i, perl -i or
+    xmlstarlet -L, PowerShell's Remove-Item and its kind (with their aliases:
+    ri, mi, rni, clc, sc, ac, ni); a >, >> or >| redirection onto it; an
+    output option onto it (curl -o, wget -O, Invoke-WebRequest -OutFile); cp,
+    install, ln, rsync, scp or Copy-Item onto it (its last word once options,
+    redirections and a trailing comment are dropped, or the word after -t or
+    -Destination) or into gradle/ under its name; or a pipeline that names it
+    and then hands what it prints to xargs rm or the like, or to a
+    PowerShell cmdlet such as Remove-Item. Named outright, in any case or
+    quoting, or through a variable that holds its name.
 
 Every tracked file is read except Markdown (prose; nothing runs it) and this
 check's own two files. Whole-line comments are skipped ('#' in YAML, shell,
@@ -44,7 +50,8 @@ A command is read as the shell gets it (MR-2918): lines continued with \\,
 or with a PowerShell ` or a cmd ^ after a space, are one command; YAML's
 folded lines (a > block, or a plain or quoted value continued on
 more-indented lines) are one line; and a ;, &, |, && or || ends a command
-only outside quotes, never the & of a redirection (2>&1, &>). The wrapper
+only outside quotes, never the & of a redirection (2>&1, &>) nor the | of
+>|. The wrapper
 counts as Gradle however it is started: ./gradlew, gradle, .\\gradlew.bat,
 .\\gradlew, or a path ending in either (/ or \\).
 
@@ -56,15 +63,25 @@ written one item per line; one passed through a shell function, an alias,
 built by a program (a Python or Kotlin argument list); escapes other than
 shell quoting (YAML's or Kotlin's "\\u0061"); and, for the metadata file, a
 program that deletes or writes it (Python, Kotlin, a script fed to sed -f),
-a path put together from pieces or matched by a glob (gradle/*.xml), or the
-gradle directory removed as a whole.
+a path put together from pieces or matched by a glob (gradle/*.xml), a copy
+or download into the gradle directory not named as such (after cd gradle;
+curl -O, wget -P), the gradle directory removed or replaced as a whole, and
+a command that changes files without naming this one (patch, git apply,
+git reset, switch or stash, an archive unpacked, actions/download-artifact
+with path: gradle).
+
+Only the file's name is matched, not its path, so a command that deletes or
+writes a copy of it elsewhere ($RUNNER_TEMP/verification-metadata.xml), or
+that has the name in a comment, a message or a step name on the same line,
+is reported too. That errs on the safe side: give the copy another name.
 
 ONE exception, matched to the exact line: baseline-profile.yml records the
 monthly profile with --dependency-verification lenient, because it runs a
 Gradle Managed Device that the writer workflow cannot run (see that file and
 BUILD-INSTRUCTIONS.md). Its cache is read-only and nothing it builds ships.
-And one for the metadata file: gradle-cache-write-test.sh renames it inside
-the throwaway repository the self-test builds, never in the checkout.
+And one for the metadata file, also once only: gradle-cache-write-test.sh
+renames it inside the throwaway repository the self-test builds, never in
+the checkout.
 
 Android CI's Lint Check (a required check) runs this file as the pull
 request's BASE commit has it, as well as the pull request's own copy (MR-2437's
@@ -97,7 +114,8 @@ ALLOWED_MODE_LINES = {
      "./gradlew :app:generateReleaseBaselineProfile --no-daemon --dependency-verification lenient \\"),
 }
 # (path, the line with surrounding whitespace removed): the only places outside
-# the writer workflow that may delete, move or rewrite the metadata file.
+# the writer workflow that may delete, move or rewrite the metadata file, each
+# at most once.
 ALLOWED_METADATA_EDIT_LINES = {
     (".github/scripts/gradle-cache-write-test.sh",
      'git_ -C "$repo" mv gradle/verification-metadata.xml docs/verification-metadata.xml'),
@@ -119,16 +137,35 @@ SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
 CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
 
 # MR-2918: what deletes, moves or rewrites the metadata file. EDIT_COMMAND
-# changes every file it names; COPY_COMMAND only its last word; a redirection
-# (or dd's of=) the file it points at.
-METADATA_NAME = re.compile(r"verification-metadata\.xml")
+# changes every file it names; COPY_COMMAND only its destination (_copy_targets);
+# a redirection (or dd's of=) and an output option the file they point at. The
+# name is matched in any case: a Windows runner finds the file so.
+METADATA_NAME = re.compile(r"verification-metadata\.xml", re.IGNORECASE)
 EDIT_COMMAND = re.compile(
-    r"(?:^|[\s(`])(?:rm|unlink|truncate|shred|mv|tee|del|erase|move|ren|rename|Remove-Item|Move-Item|"
-    r"Rename-Item|Clear-Content|Set-Content|Add-Content|Out-File)(?=\s|$)"
+    r"(?:^|[\s(`])(?:rm|unlink|truncate|shred|mv|tee|del|erase|move|ren|rename|Remove-Item|ri|Move-Item|mi|"
+    r"Rename-Item|rni|Clear-Content|clc|Set-Content|sc|Add-Content|ac|New-Item|ni|Out-File|Tee-Object)(?=\s|$)"
     r"|(?:^|[\s(`])git\s(?:.*\s)?(?:rm|mv|checkout|restore|update-index)(?=\s|$)"
-    r"|(?:^|[\s(`])(?:sed|perl)\s(?:.*\s)?(?:-[A-Za-z]*i\S*|--in-place\S*)(?=\s|$)", re.IGNORECASE)
-COPY_COMMAND = re.compile(r"(?:^|[\s(`])(?:cp|install|ln|Copy-Item|copy|xcopy|robocopy)(?=\s|$)", re.IGNORECASE)
-REDIRECT_TARGET = re.compile(r"(?:>>?|>\||\bof=)\s*(\S+)")
+    r"|(?:^|[\s(`])(?:sed|perl)\s(?:.*\s)?(?:-[A-Za-z]*i\S*|--in-place\S*)(?=\s|$)"
+    r"|(?:^|[\s(`])xmlstarlet\s(?:.*\s)?(?:-L|--inplace)(?=\s|$)"
+    r"|(?:^|[\s(`])find\s(?:.*\s)?-delete(?=\s|$)", re.IGNORECASE)
+COPY_COMMAND = re.compile(r"(?:^|[\s(`])(?:cp|cpi|install|ln|Copy-Item|copy|xcopy|robocopy|rsync|scp)(?=\s|$)",
+                          re.IGNORECASE)
+# >| before > and >>: it writes even under set -C (noclobber).
+REDIRECT_TARGET = re.compile(r"(?:>\||>>?|\bof=)\s*(\S+)")
+# curl -o FILE (or -sSLo FILE, -oFILE, --output FILE), wget -O FILE
+# (--output-document=FILE), Invoke-WebRequest -OutFile FILE (or -OutFile:FILE).
+OUTPUT_TARGET = re.compile(r"(?:^|\s)(?:(?:-[A-Za-z]*o|--output(?:-document)?|-OutFile)(?:[=:]|\s+)|-o)(\S+)",
+                           re.IGNORECASE)
+# A command after a | that takes the names it is handed: xargs or a
+# ForEach-Object block running one that deletes or moves, or a PowerShell cmdlet
+# (or alias) that binds the piped item's path.
+PIPE_RUNNER = re.compile(r"^\s*(?:xargs|%|ForEach-Object|foreach)(?=[\s{]|$)", re.IGNORECASE)
+PIPE_CMDLET = re.compile(r"^\s*(?:Remove-Item|ri|rm|del|erase|rd|rmdir|Move-Item|mi|mv|move|Rename-Item|rni|ren|"
+                         r"Clear-Content|clc|Set-Content|sc|Add-Content|ac)(?=\s|$)", re.IGNORECASE)
+# A redirection with its target (2>/dev/null, > log, >&2, &>log, < in), and
+# words that are never a copy's destination (find -exec's \; and +).
+REDIRECTION = re.compile(r"(?:\d+|&)?(?:>\||>>?|<<?<?)(?:&\S*|\s*\S+)")
+NOT_A_DESTINATION = {"\\;", ";", "+"}
 
 # MR-2879. The shell removes quotes and backslashes before Gradle sees a word,
 # so -Dorg.gradle.dependency."verification"=off is the property: every check
@@ -243,12 +280,15 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     return joined
 
 
-def _segments(command: str) -> list[str]:
-    """command cut at ;, &, |, && and || outside quotes (MR-2918). The & of a
-    redirection (2>&1, >&2, &>, &>>) cuts nothing."""
-    out, quote, start, i = [], "", 0, 0
+def _pipelines(command: str) -> list[list[str]]:
+    """command cut at ;, &, && and || into pipelines, and each pipeline at |
+    (or |&) into its commands; outside quotes only (MR-2918). The & of a
+    redirection (2>&1, >&2, &>, &>>) and the | of >| cut nothing."""
+    pipelines: list[list[str]] = []
+    pipeline: list[str] = []
+    quote, start, i = "", 0, 0
     while i < len(command):
-        c = command[i]
+        c, after = command[i], command[i + 1:i + 2]
         if quote:
             if c == quote:
                 quote = ""
@@ -258,12 +298,80 @@ def _segments(command: str) -> list[str]:
             quote = c
         elif c == "\\":
             i += 1
-        elif c in ";|&" and not (c == "&" and ((i and command[i - 1] in "<>") or command[i + 1:i + 2] == ">")):
-            out.append(command[start:i])
+        elif c == "|" and not (i and command[i - 1] == ">"):
+            pipeline.append(command[start:i])
+            if after == "|":
+                pipelines.append(pipeline)
+                pipeline = []
+            i += 1 if after in ("|", "&") else 0
+            start = i + 1
+        elif c in ";&" and not (c == "&" and ((i and command[i - 1] in "<>") or after == ">")):
+            pipeline.append(command[start:i])
+            pipelines.append(pipeline)
+            pipeline = []
+            i += 1 if c == "&" and after == "&" else 0
             start = i + 1
         i += 1
-    out.append(command[start:])
-    return out
+    pipeline.append(command[start:])
+    pipelines.append(pipeline)
+    return pipelines
+
+
+def _segments(command: str) -> list[str]:
+    """command cut at ;, &, |, && and || outside quotes: its simple commands."""
+    return [segment for pipeline in _pipelines(command) for segment in pipeline]
+
+
+def _without_comment(text: str) -> str:
+    """text up to a # that starts a word outside quotes (a shell or
+    PowerShell comment)."""
+    quote, i = "", 0
+    while i < len(text):
+        c = text[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "\\" and quote == '"':
+                i += 1
+        elif c in "\"'":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif c == "#" and (i == 0 or text[i - 1].isspace()):
+            return text[:i]
+        i += 1
+    return text
+
+
+def _copy_targets(segment: str) -> list[str]:
+    """The words a copy command may write to: the word after -t or
+    --target-directory if given (GNU cp), else its last word once a trailing
+    comment, redirections and options are dropped; and the word after
+    PowerShell's -Destination (or a prefix of it, from -Des)."""
+    words = REDIRECTION.sub(" ", _without_comment(segment)).split()
+    targets: list[str] = []
+    directories: list[str] = []
+    for k, word in enumerate(words):
+        name, sep, value = word.partition("=" if word.startswith("--") else ":")
+        lower = name.lower()
+        given = value if sep else (words[k + 1] if k + 1 < len(words) else "")
+        if lower in ("-t", "--target-directory"):
+            directories.append(given)
+        elif len(lower) >= 4 and "-destination".startswith(lower):
+            targets.append(given)
+    plain = [w for w in words if not w.startswith("-") and w not in NOT_A_DESTINATION]
+    if directories:
+        targets += directories
+    elif plain:
+        targets.append(plain[-1])
+    return [t for t in targets if t]
+
+
+def _is_gradle_directory(word: str) -> bool:
+    """word (quotes removed) is a directory named gradle: gradle, gradle/,
+    ./gradle, .\\gradle, $GITHUB_WORKSPACE/gradle."""
+    path = word.replace('"', "").replace("'", "").rstrip("/\\")
+    return re.split(r"[/\\]", path)[-1].lower() == "gradle"
 
 
 def _unquoted(text: str) -> str:
@@ -502,28 +610,45 @@ def check(root: str) -> tuple[list[str], int]:
     def names_metadata(path: str, text: str) -> tuple[bool, str]:
         """Whether text names the metadata file, and ' (through $NAME, set at
         path:line)' when a variable does."""
-        if METADATA_NAME.search(text):
+        if METADATA_NAME.search(text) or METADATA_NAME.search(_unquoted(text)):
             return True, ""
         for variable in sorted(_references(path, text) & metadata_names.keys(), key=lambda v: (v[1], v[0])):
             return True, " (through $%s, set at %s:%d)" % (variable[1], *metadata_names[variable])
         return False, ""
 
-    def edits_metadata(path: str, segment: str) -> tuple[bool, str]:
-        forms = (segment, _unquoted(segment))
-        if any(EDIT_COMMAND.search(form) for form in forms):
-            hit = names_metadata(path, segment)
-            if hit[0]:
-                return hit
-        for target in REDIRECT_TARGET.findall(segment):
-            hit = names_metadata(path, target)
-            if hit[0]:
-                return hit
-        words = segment.split()
-        if words and any(COPY_COMMAND.search(form) for form in forms):
-            return names_metadata(path, words[-1])
+    def edits_metadata(path: str, pipeline: list[str]) -> tuple[bool, str]:
+        """Whether a command of the pipeline deletes, moves or writes the
+        metadata file, and how it names it (names_metadata)."""
+        named = (False, "")  # whether an earlier command of the pipeline names it
+        for segment in pipeline:
+            forms = (segment, _unquoted(segment))
+            if named[0] and any(PIPE_CMDLET.match(form) or (PIPE_RUNNER.match(form) and EDIT_COMMAND.search(form))
+                                for form in forms):
+                return named  # xargs rm, | Remove-Item: it deletes what it is handed
+            if any(EDIT_COMMAND.search(form) for form in forms):
+                hit = names_metadata(path, segment)
+                if hit[0]:
+                    return hit
+            for target in REDIRECT_TARGET.findall(segment) + OUTPUT_TARGET.findall(segment):
+                hit = names_metadata(path, target)
+                if hit[0]:
+                    return hit
+            if any(COPY_COMMAND.search(form) for form in forms):
+                targets = _copy_targets(segment)
+                for target in targets:
+                    hit = names_metadata(path, target)
+                    if hit[0]:
+                        return hit
+                if any(_is_gradle_directory(target) for target in targets):
+                    hit = names_metadata(path, segment)  # cp "$T/verification-metadata.xml" gradle/
+                    if hit[0]:
+                        return hit
+            if not named[0]:
+                named = names_metadata(path, segment)
         return False, ""
 
     allowed_seen: set[tuple[str, str]] = set()
+    allowed_edits_seen: set[tuple[str, str]] = set()
     for path, lines, folded in files:
         properties = path.endswith(".properties")
         for number, line in lines:
@@ -544,9 +669,12 @@ def check(root: str) -> tuple[list[str], int]:
                     error(path, number, "passes --dependency-verification (only baseline-profile.yml's "
                           "recording line may, and only once)")
         for number, command in _logical_commands(lines) + folded:
-            if path != WRITER and (path, command.strip()) not in ALLOWED_METADATA_EDIT_LINES:
-                for segment in _segments(EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)):
-                    edits, through = edits_metadata(path, segment)
+            entry = (path, command.strip())
+            if entry in ALLOWED_METADATA_EDIT_LINES and entry not in allowed_edits_seen:
+                allowed_edits_seen.add(entry)
+            elif path != WRITER:
+                for pipeline in _pipelines(EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)):
+                    edits, through = edits_metadata(path, pipeline)
                     if edits:
                         error(path, number, f"deletes, moves or edits {METADATA}{through}: the builds after it "
                               f"verify against something else or nothing (only {WRITER}, which writes it, may)")

@@ -147,8 +147,10 @@ jobs:
     # 4 min of setup + 3 tries x (21 min of writes, the longest seen, + 3 x
     # 254 s) + 3 x 15 min of waits = 151 min. gradlew-retry-transient-test.sh
     # checks this sum against the number here, and the Windows job's
-    # (MR-2880). Past the limit the job fails; it never passes with a
-    # partial file.
+    # (MR-2880). A request that times out, rather than being refused at
+    # once, also waits out Gradle's HTTP timeouts on each of its tries, which
+    # the sum does not count. Past the limit the job fails; it never passes
+    # with a partial file.
     timeout-minutes: 160
     permissions:
       contents: read
