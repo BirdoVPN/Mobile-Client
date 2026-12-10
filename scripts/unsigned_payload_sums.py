@@ -25,16 +25,24 @@ Gradle. A name may not repeat, hold a newline, or start with '/'.
 
   unsigned_payload_sums.py sums <label> <out-file> <file|NAME=PATH>...
   unsigned_payload_sums.py buildinfo <label> <out-file>
+  unsigned_payload_sums.py both <label> <sums-out> <buildinfo-out> <file|NAME=PATH>...
 
-buildinfo records the runner image and the toolchain (JDK, Gradle wrapper,
-NDK, SDK build-tools and platform revisions, rustc, cargo-ndk, Go) for
-BUILDINFO.txt: what a GitHub-hosted runner cannot pin. The build-tools and
+buildinfo records the runner image, the run that built it (ci_ref: the event
+and the ref), and the toolchain (JDK, Gradle wrapper, NDK, SDK build-tools and
+platform revisions, rustc, cargo-ndk, Go) for BUILDINFO.txt: what a
+GitHub-hosted runner cannot pin. The build-tools and
 platform are the ones app/build.gradle.kts names (buildToolsVersion,
 compileSdk, compileSdkMinor), read from it, never copied here. A field it
 cannot read is written as "unknown"; it never fails the build over one.
+The JDK field is the JVM's version banner and nothing else `java -version`
+prints, so a JAVA_TOOL_OPTIONS value is never published.
 It also writes not_expected_to_match_yet: fnmatch patterns over the names in
 the sums file for the lines a rebuild is NOT expected to match yet, and why.
 A line no pattern matches is a rebuild target.
+
+both (MR-2922) writes BUILDINFO.txt first, then the sums, and leaves neither
+file when either fails: the sums never go out without the labels BUILDINFO
+gives their lines. CI runs both; sums alone is for comparing a rebuild.
 
 Self-test: python3 scripts/tests/unsigned_payload_sums_test.py
 """
@@ -47,6 +55,7 @@ import struct
 import subprocess
 import sys
 import zipfile
+from collections.abc import Callable
 
 EOCD_SIG = 0x06054B50
 ZIP64_LOCATOR_SIG = 0x07064B50
@@ -168,23 +177,48 @@ def cmd_sums(label: str, out: str, args: list[str]) -> int:
     return 0
 
 
-def run(*cmd: str) -> str:
+def run(*cmd: str, keep: Callable[[str], str] | None = None) -> str:
+    """The command's output on one line, or "unknown"; keep, when given,
+    chooses what of the output is recorded."""
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return "unknown"
-    text = (r.stdout + r.stderr).strip() if r.returncode == 0 else ""
+    text = f"{r.stdout}\n{r.stderr}".strip() if r.returncode == 0 else ""
+    if keep is not None:
+        text = keep(text)
     return " ".join(text.split()) or "unknown"
 
 
+# The banner of `java -version`: `<name> version "<v>" ...`, then two lines
+# ending in `(build ...)`. Nothing else the JVM prints is one of these: "Picked
+# up JAVA_TOOL_OPTIONS: <value>" and "... VM warning: ..." each hold a colon.
+JVM_BANNER_LINE = re.compile(r'^[^:]* version "[^":]*"[^:]*$|^[^:]*\(build [^():]*\)$')
+
+
+def jvm_banner(text: str) -> str:
+    """The version banner in `java -version` output, and nothing else.
+
+    The JVM also prints "Picked up JAVA_TOOL_OPTIONS: <value>" (and
+    _JAVA_OPTIONS, NOTE: ... JDK_JAVA_OPTIONS). BUILDINFO.txt is a release
+    asset, which log masking never reaches, so such a value, a secret one
+    included, must not be copied into it (MR-2922). Only banner lines are kept.
+    """
+    kept = [line.strip() for line in text.splitlines() if JVM_BANNER_LINE.match(line.strip())]
+    return " ".join(" ".join(kept).split()) or "unknown"
+
+
 def prop(path: str, key: str) -> str:
+    """The key's value in a .properties file, or "unknown". A byte that is not
+    UTF-8 costs only itself: it used to raise UnicodeDecodeError, which only an
+    OSError handler stood in front of, and take BUILDINFO.txt down (MR-2922)."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 k, _, v = line.partition("=")
                 if k.strip() == key:
                     return v.strip()
-    except OSError:
+    except (OSError, ValueError):
         pass
     return "unknown"
 
@@ -202,9 +236,9 @@ def gradle_sdk_pins(path: str = GRADLE_APP) -> tuple[str, str]:
     .<compileSdkMinor> when the file sets one (platforms;android-37.0).
     """
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read()
-    except OSError:
+    except (OSError, ValueError):
         return "unknown", "unknown"
     build_tools = _one(r'^[ \t]*buildToolsVersion[ \t]*=[ \t]*"([0-9][0-9.]*)"[ \t]*$', text)
     sdk = _one(r"^[ \t]*compileSdk[ \t]*=[ \t]*([0-9]+)[ \t]*$", text)
@@ -226,8 +260,9 @@ def cmd_buildinfo(label: str, out: str) -> int:
         ("runner_image", f"{env.get('ImageOS', 'unknown')} {env.get('ImageVersion', 'unknown')}"),
         ("os", run("uname", "-srm")),
         ("commit", run("git", "rev-parse", "HEAD")),
+        ("ci_ref", f"{env.get('GITHUB_EVENT_NAME', 'unknown')} {env.get('GITHUB_REF', 'unknown')}"),
         ("source_date_epoch", env.get("SOURCE_DATE_EPOCH", "unset")),
-        ("java", run("java", "-version")),
+        ("java", run("java", "-version", keep=jvm_banner)),
         ("gradle_wrapper", prop("gradle/wrapper/gradle-wrapper.properties", "distributionUrl").replace("\\:", ":")),
         ("ndk", f"{os.path.basename(ndk.rstrip('/')) or 'unknown'} "
                 f"Pkg.Revision={prop(os.path.join(ndk, 'source.properties'), 'Pkg.Revision')}"),
@@ -250,13 +285,33 @@ def cmd_buildinfo(label: str, out: str) -> int:
     return 0
 
 
+def cmd_both(label: str, sums_out: str, info_out: str, args: list[str]) -> int:
+    """BUILDINFO.txt first, then the sums. When either fails, neither file is
+    left, so the sums never go out without BUILDINFO's not_expected_to_match_yet
+    labels (MR-2922: the release ran sums first, and a buildinfo failure after
+    it shipped the sums alone)."""
+    try:
+        cmd_buildinfo(label, info_out)
+        cmd_sums(label, sums_out, args)
+    except Exception as e:
+        for path in (sums_out, info_out):
+            if os.path.isfile(path):
+                os.remove(path)
+        why = str(e) if isinstance(e, (Refused, OSError)) else repr(e)
+        raise Refused(f"{why}; neither {sums_out} nor {info_out} is left") from e
+    return 0
+
+
 def main(argv: list[str]) -> int:
     try:
         if len(argv) >= 4 and argv[1] == "sums":
             return cmd_sums(argv[2], argv[3], argv[4:])
         if len(argv) == 4 and argv[1] == "buildinfo":
             return cmd_buildinfo(argv[2], argv[3])
-        raise Refused("usage: sums <label> <out-file> <file|NAME=PATH>... | buildinfo <label> <out-file>")
+        if len(argv) >= 5 and argv[1] == "both":
+            return cmd_both(argv[2], argv[3], argv[4], argv[5:])
+        raise Refused("usage: sums <label> <out-file> <file|NAME=PATH>... | buildinfo <label> <out-file> | "
+                      "both <label> <sums-out> <buildinfo-out> <file|NAME=PATH>...")
     except (Refused, zipfile.BadZipFile, OSError) as e:
         print(f"unsigned_payload_sums: {e}", file=sys.stderr)
         return 1
