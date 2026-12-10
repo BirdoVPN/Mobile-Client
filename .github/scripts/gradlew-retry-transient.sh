@@ -30,6 +30,12 @@
 # Gradle user home, adds what it then downloads. "The committed file is what
 # the build resolves" still compares the finished file byte for byte, so a
 # write that came out different would fail there, not pass quietly.
+# Run, not only read (MR-2880): this repository's wrapper (9.9.3) against a
+# local repository that answered one module with HTTP 429. The build failed
+# on the 429 and still wrote the file, with the configuration that had
+# resolved. The same command again, in the same Gradle user home, downloaded
+# only the refused module and added it. A build that failed in a task wrote
+# the file too.
 #
 # WHEN IT RUNS AGAIN. Only when the build failed AND one of its "* What went
 # wrong:" sections says "Received status code 408|429|5xx from server",
@@ -44,8 +50,9 @@
 #        (from the repository root, where ./gradlew is)
 #   GRADLE_RETRY_WAITS  seconds to wait before each further try, in order
 #                       (default "300 600": 3 tries; "" means 1 try)
-#   GRADLE_RETRY_SLEEP  the wait command (default sleep; the self-test
-#                       records the waits instead)
+# The wait is sleep. No variable names the command to run (MR-2880: an
+# environment that did would run its own command); the self-test puts a stub
+# sleep first on PATH instead.
 # Self-test: .github/scripts/gradlew-retry-transient-test.sh
 set -uo pipefail
 
@@ -55,7 +62,6 @@ for w in ${waits[@]+"${waits[@]}"}; do
     ''|*[!0-9]*) echo "::error::gradlew-retry-transient: GRADLE_RETRY_WAITS must be whole seconds, got '$w'"; exit 2 ;;
   esac
 done
-sleep_cmd="${GRADLE_RETRY_SLEEP:-sleep}"
 tries=$(( ${#waits[@]} + 1 ))
 
 log=$(mktemp "${TMPDIR:-/tmp}/gradlew-retry.XXXXXX") || {
@@ -86,5 +92,5 @@ while :; do
   wait_s="${waits[$((try - 1))]}"
   try=$((try + 1))
   echo "::warning::gradlew-retry-transient: a repository answered HTTP $code after Gradle's own retries; waiting ${wait_s}s, then try $try of $tries"
-  "$sleep_cmd" "$wait_s"
+  sleep "$wait_s"
 done
