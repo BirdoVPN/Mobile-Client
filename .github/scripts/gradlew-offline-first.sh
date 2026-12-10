@@ -41,27 +41,39 @@
 #
 # NO CACHE, NO OFFLINE. When $GRADLE_USER_HOME/caches/modules-2 does not exist
 # (setup-gradle restored nothing: a new month's first run, or android.yml's
-# release, which uses no caches) it runs online at once, through
-# gradlew-retry-transient.sh (MR-2925). Such a build asks Maven Central for
-# everything, and android.yml's release failed at its first request in 5 of
-# 40 main pushes: Maven Central refused the runner past Gradle's own 8 tries,
-# and the plugin resolver said the kotlin.multiplatform marker "was not
-# found". That script waits (300 s, then 600 s) and runs the command again,
-# for an HTTP refusal or for that plugin failure after a try long enough to
-# have used up Gradle's retries; any other failure is returned as it is.
+# release, which uses no caches) it runs online at once. Such a build asks
+# Maven Central for everything, and android.yml's release failed at its first
+# request in 5 of 40 main pushes (MR-2925): Maven Central refused the runner
+# past Gradle's own 8 tries, and the plugin resolver said the
+# kotlin.multiplatform marker "was not found".
+# So a job that sets GRADLE_RETRY_WAITS gets this online build run through
+# gradlew-retry-transient.sh, which waits that long and runs the command
+# again, for an HTTP refusal or for that plugin failure after a try long
+# enough to have used up Gradle's retries; any other failure is returned as
+# it is. A job that does not set it runs the build once, as before. Only the
+# release job sets it, as its timeout-minutes covers the waits; Android CI's
+# jobs (20 to 40 min) and gradle-verification-metadata.yml's Linux writer
+# (MR-2880) do not. The self-test checks both.
 #
 # Dependency verification is untouched: an offline build checks the cached
 # files against gradle/verification-metadata.xml as an online one does.
 #
 # Usage: bash .github/scripts/gradlew-offline-first.sh <gradle arguments>
 #        (from the repository root, where ./gradlew is)
+#   GRADLE_RETRY_WAITS  with no restored cache, set: the online build goes
+#                       through gradlew-retry-transient.sh, which reads it;
+#                       unset or empty: one online build
 # Self-test: .github/scripts/gradlew-offline-first-test.sh
 set -uo pipefail
 
 modules="${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2"
 if [ ! -d "$modules" ]; then
-  echo "gradlew-offline-first: no restored Gradle dependency cache ($modules): running online, through gradlew-retry-transient.sh"
-  exec bash "$(dirname "$0")/gradlew-retry-transient.sh" "$@"
+  if [ -n "${GRADLE_RETRY_WAITS:-}" ]; then
+    echo "gradlew-offline-first: no restored Gradle dependency cache ($modules): running online, through gradlew-retry-transient.sh (GRADLE_RETRY_WAITS: $GRADLE_RETRY_WAITS)"
+    exec bash "$(dirname "$0")/gradlew-retry-transient.sh" "$@"
+  fi
+  echo "gradlew-offline-first: no restored Gradle dependency cache ($modules): running online"
+  exec ./gradlew "$@"
 fi
 
 log=$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gradlew-offline.XXXXXX") || {

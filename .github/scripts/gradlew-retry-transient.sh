@@ -2,7 +2,9 @@
 #
 # Runs ./gradlew <args>, and runs it again after a wait when it failed only
 # because a repository refused it for a while: HTTP 429 (Too Many Requests),
-# 408 or 5xx. Used by gradle-verification-metadata.yml's writes (MR-2856).
+# 408 or 5xx. Used by gradle-verification-metadata.yml's writes (MR-2856),
+# and by gradlew-offline-first.sh for a build with no restored cache in a job
+# that sets GRADLE_RETRY_WAITS (android.yml's release, MR-2925).
 #
 # WHY. Those writes download every dependency from Maven Central with no
 # Gradle cache, on purpose: each checksum is computed from a fresh download.
@@ -57,6 +59,10 @@
 # enough to have used up Gradle's own retries. The self-test checks that this
 # gate stays at most half of the back-off budget gradle.properties sets.
 #
+# NEVER A VERIFICATION FAILURE. A failure section that says "Dependency
+# verification failed" or names verification-metadata gets no second run,
+# even beside a refusal: the same files fail the same check on every try.
+#
 # Dependency verification is untouched: this only repeats the command.
 #
 # Usage: bash .github/scripts/gradlew-retry-transient.sh <gradle arguments>
@@ -102,6 +108,10 @@ while :; do
 
   # Every "* What went wrong:" section, up to its "* Try:".
   wrong=$(awk '/^\* What went wrong:/ { on = 1 } /^\* Try:/ { on = 0 } on' "$log")
+  if grep -qE 'Dependency verification failed|verification-metadata' <<<"$wrong"; then
+    echo "gradlew-retry-transient: dependency verification failed (exit $status, ${took}s); not running it again"
+    exit "$status"
+  fi
   code=$(grep -oE 'Received status code (408|429|5[0-9][0-9]) from server' <<<"$wrong" | head -n 1 | grep -oE '[0-9]{3}')
   plugin=""
   if [ -z "$code" ] && [ "$took" -ge "$plugin_min" ] && grep -q 'could not resolve plugin artifact' <<<"$wrong"; then
