@@ -24,20 +24,27 @@
 # Resolves each SHA against the upstream tags API and fails on any mismatch.
 # Read-only: no checkout of the upstream repo, no network writes.
 #
-# Usage:  scripts/check-action-pins.sh          (needs gh with a token)
+# WHICH PINS (MR-2882). The (repository, SHA, comment) triples come from
+# scripts/check_action_pins_agree.py --list, the parser Lint Check's one-pin
+# step uses, so both checks read the same steps: block and flow style, quoted
+# keys and references, and actions in a sub-directory of their repository
+# (codeql-action/init, cache/restore, gradle/actions/setup-gradle; the grep
+# this replaced read none of those 30 references).
+#
+# Usage:  scripts/check-action-pins.sh          (from the repository root; needs gh with a token)
+# Self-test: scripts/tests/check-action-pins-test.sh
 
 set -uo pipefail
 
 fails=0
 checked=0
 
-# Collect distinct (repo, sha, comment) triples across every workflow.
-mapfile -t pins < <(
-    grep -rhoE 'uses:[[:space:]]*[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}[[:space:]]*#[[:space:]]*[^[:space:]]+' \
-        .github/workflows .github/actions 2>/dev/null \
-    | sed -E 's/uses:[[:space:]]*//; s/[[:space:]]*#[[:space:]]*/ /' \
-    | sort -u
-)
+list=$(python3 -I "$(dirname "$0")/check_action_pins_agree.py" --root . --list | tr -d '\r') || {
+    echo "FAIL: scripts/check_action_pins_agree.py --list failed"
+    exit 1
+}
+pins=()
+[ -n "$list" ] && mapfile -t pins <<<"$list"
 
 if [ "${#pins[@]}" -eq 0 ]; then
     echo "FAIL: found no SHA-pinned actions at all — has the pinning convention changed?"
@@ -45,10 +52,7 @@ if [ "${#pins[@]}" -eq 0 ]; then
 fi
 
 for entry in "${pins[@]}"; do
-    ref=${entry%% *}
-    comment=${entry##* }
-    repo=${ref%@*}
-    sha=${ref#*@}
+    read -r repo sha comment <<<"$entry"
     checked=$((checked + 1))
 
     tags=$(gh api "repos/${repo}/tags" --paginate \
