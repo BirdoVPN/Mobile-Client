@@ -20,19 +20,26 @@ name: Android CI
 # branch gets the same checks as one into main. Pushes run only for main, so a
 # PR branch never runs everything twice.
 #
-# `edited` is included so that RETARGETING a pull request (changing its base)
-# re-runs everything against the new base: the change classification and the
-# required results were computed against the old one. Every edited event runs
-# the full workflow, title and body edits included, on purpose. Skipping them
-# would not be free: a job skipped by `if:` still posts a check run, a skipped
+# No `edited`. It fires on every title and body edit as well as on a base
+# change, and each one ran the full workflow (emulator, CodeQL and QEMU
+# included) at an unchanged head, cancelling a run still in flight: #675's run
+# 46974872623 (2026-12-02 21:29Z, head 8f2f603f) was a body edit that then
+# went red on two infrastructure flakes. It cannot be narrowed to base changes
+# at job level: a job skipped by `if:` still posts a check run, a skipped
 # required check counts as PASSING, and the newest check run of a name is the
-# one branch protection reads -- so an edit after a red run would turn it
-# green. Same-PR runs share one concurrency group, so an edit replaces an
-# in-flight run instead of adding one.
+# one branch protection reads, so a skipped edit run after a red run would turn
+# it green. And a base change needs no run of its own here. main merges by
+# squash only and deletes the merged branch, so a stacked PR that GitHub
+# retargets to main does not contain main's new squash commit; protection is
+# strict, so it cannot merge until it is brought up to date, and that
+# update's `synchronize` run tests it against the new base. A retarget to any
+# other branch gates nothing. The one case left is a hand retarget to main of
+# a PR whose head already contains main's tip: close and reopen it (or push)
+# to re-run the checks against main.
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
@@ -62,17 +69,26 @@ jobs:
   # iosApp/ is additionally inert for the Android build, lint and CodeQL.
   #
   # It also names the month's Gradle cache lineage (MR-2536), which every job
-  # with a setup-gradle step sets as GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX.
+  # with a setup-gradle step sets as GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX, and
+  # decides which of the jobs that save main's Gradle cache save in this run
+  # (MR-2554).
   changes:
     name: Detect changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      # gradle-cache-write.sh lists this repository's Actions caches and the
+      # android-ci runs (and their jobs) that saved them; contents: read
+      # covers its compare call.
+      actions: read
     outputs:
       android: ${{ steps.classify.outputs.android }}
       jvm: ${{ steps.classify.outputs.jvm }}
       gradle_cache_prefix: ${{ steps.gradle-cache.outputs.gradle_cache_prefix }}
+      gradle_cache_write_lint: ${{ steps.gradle-write.outputs.lint }}
+      gradle_cache_write_test: ${{ steps.gradle-write.outputs.test }}
+      gradle_cache_write_build: ${{ steps.gradle-write.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -117,6 +133,29 @@ jobs:
             echo "$result"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # MR-2554: which of Lint Check, Unit Tests and Build APK save main's
+      # Gradle cache in this run. A push to main saves only when a Gradle
+      # input changed since the commit of the entry the job would restore,
+      # when that entry's run did not succeed for the job, or when the month's
+      # lineage has no usable entry for it yet; otherwise the job restores
+      # that entry and saves nothing. Before, every main push that
+      # changed Kotlin saved ~880 MB of new transforms entries (the transforms
+      # of that commit's own code, useless to the next one), which kept the
+      # repository's Actions cache at its 10 GB cap. Never fails, and errs
+      # towards saving; see the script. The jobs it names gate their
+      # setup-gradle step on its outputs, read-only only on an explicit
+      # 'false', so a skipped or dead step saves (gradle-cache-write-test.sh
+      # checks).
+      - id: gradle-write
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          BEFORE: ${{ github.event.before }}
+          PREFIX: ${{ steps.gradle-cache.outputs.gradle_cache_prefix }}
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/gradle-cache-write.sh lint test build
 
   # The cheap repository gates run on EVERY pull request, docs-only included:
   # check_pq_docs.sh exists precisely to stop a falsified claim landing in
@@ -233,6 +272,37 @@ jobs:
           python3 -I "$guard" --root . || rc=1
           exit "$rc"
 
+      # MR-2812: no NEW carriage returns in Swift or Kotlin. With no
+      # .gitattributes, a file committed from a Windows checkout keeps CRLF, and
+      # every later edit to it risks a whole-file diff. The files open pull
+      # requests still touch are allow-listed in the script; the list only
+      # shrinks. As above, the BASE
+      # commit's copy runs too, so a pull request cannot widen the allow-list,
+      # and the self-test runs first, so a guard that could never fail does not
+      # pass. This runs on every pull request (Lint Check has no paths filter),
+      # iOS-only ones included.
+      - name: No new CRLF in Swift or Kotlin
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_no_new_crlf.py
+          python3 scripts/tests/check_no_new_crlf_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-crlf-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-crlf-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no
@@ -240,10 +310,43 @@ jobs:
       # of them in fourteen places, and one had survived four Dependabot bumps
       # (Dependabot rewrites the SHA and leaves the comment alone). This resolves
       # every pin against the upstream tags API so that cannot recur silently.
+      # Its offline self-test (a stub gh) runs first (MR-2882).
       - name: Action pin comments match their SHAs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/check-action-pins.sh
+        run: |
+          bash scripts/tests/check-action-pins-test.sh
+          bash scripts/check-action-pins.sh
+
+      # The composite actions under .github/actions pin their own actions, and
+      # Dependabot bumps them in pull requests of their own (#714 came three
+      # days after #690), so a batch of the workflow bumps (#704) left
+      # android-native-libs on an older setup-go than every workflow. One pin per
+      # action repository, everywhere; offline, with its self-test (MR-2857).
+      # On a pull request the BASE commit's copy of the guard runs as well as
+      # the pull request's, as for the dependency-verification guard above
+      # (MR-2881): a pull request cannot loosen the check it is judged by.
+      - name: Every action has one pin, in workflows and composite actions
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_action_pins_agree.py
+          python3 scripts/tests/check_action_pins_agree_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-pins-agree.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-pins-agree.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
 
       # ios.yml, macos.yml and apple-ci.yml run scripts under Apple's /bin/bash
       # 3.2. android-v1.4.29's iOS build died on `mapfile: command not found`
@@ -261,7 +364,10 @@ jobs:
       # and the APK/AAB check that Play Billing's log uploader stays removed
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
-      # (MR-2536).
+      # (MR-2536), and the build asc-create-version.yml attaches to a version,
+      # which runs only by hand (MR-2691), and the wait-and-retry of
+      # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
+      # 408 or 5xx, which only a rate-limited runner reaches (MR-2856).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -269,7 +375,11 @@ jobs:
           bash scripts/tests/check_instrumentation_result_test.sh
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
+          python3 scripts/tests/asc_create_version_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
+          bash .github/scripts/gradle-cache-write-test.sh
+          bash .github/scripts/gradlew-offline-first-test.sh
+          bash .github/scripts/gradlew-retry-transient-test.sh
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
@@ -331,7 +441,7 @@ jobs:
 
       - name: Set up JDK
         if: ${{ needs.changes.outputs.android != 'false' }}
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
@@ -346,16 +456,23 @@ jobs:
       # 'org.jetbrains.kotlin.multiplatform' ...] was not found", 2026-11-19).
       # So an entry only grows; the job's GRADLE_BUILD_ACTION_CACHE_KEY_PREFIX
       # starts a new lineage every month instead (MR-2536, see `changes`).
+      # On main it saves unless `changes` says 'false' (MR-2554): it saves
+      # when a Gradle input changed since its entry's commit, that entry's run
+      # failed, or there is no usable entry this month yet.
       - name: Set up Gradle
         if: ${{ needs.changes.outputs.android != 'false' }}
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || needs.changes.outputs.gradle_cache_write_lint == 'false' }}
           cache-cleanup: never
 
+      # Every Gradle step in this file (and :app:buildRustLibs in
+      # android-native-libs) runs through gradlew-offline-first.sh: --offline
+      # against the cache setup-gradle restored, so a warm job asks Maven
+      # Central nothing; online only when that cache lacks something.
       - name: Run Lint
         if: ${{ needs.changes.outputs.android != 'false' }}
-        run: ./gradlew lintDebug
+        run: bash .github/scripts/gradlew-offline-first.sh lintDebug
 
       - name: Upload Lint Report
         if: ${{ !cancelled() && needs.changes.outputs.android != 'false' }}
@@ -382,7 +499,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
@@ -393,16 +510,17 @@ jobs:
       # cached test result would be replayed after exactly the change it guards.
       # cache-cleanup: never (MR-2511): the default cleanup drops the metadata
       # a warm build reads from Gradle's descriptor cache. See Lint Check.
+      # On main it saves only when `changes` says so (MR-2554).
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || needs.changes.outputs.gradle_cache_write_test == 'false' }}
           cache-cleanup: never
 
       # :shared:testAndroidHostTest is named explicitly: the root
       # testDebugUnitTest compiles :shared but runs no test task in it.
       - name: Run Unit Tests
-        run: ./gradlew testDebugUnitTest :shared:testAndroidHostTest
+        run: bash .github/scripts/gradlew-offline-first.sh testDebugUnitTest :shared:testAndroidHostTest
 
       - name: Upload Test Results
         if: ${{ !cancelled() }}
@@ -435,7 +553,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
@@ -453,7 +571,7 @@ jobs:
           cache-read-only: true
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: java-kotlin
           build-mode: manual
@@ -464,12 +582,12 @@ jobs:
       # silently empty for every module the cache served.
       - name: Build Android for CodeQL
         run: |
-          ./gradlew :app:compileDebugKotlin :shared:compileAndroidMain \
+          bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
             -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: '/language:java-kotlin'
 
@@ -687,17 +805,18 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
 
       # cache-cleanup: never (MR-2511): the default cleanup drops the metadata
       # a warm build reads from Gradle's descriptor cache. See Lint Check.
+      # On main it saves only when `changes` says so (MR-2554).
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-read-only: ${{ github.ref != 'refs/heads/main' || needs.changes.outputs.gradle_cache_write_build == 'false' }}
           cache-cleanup: never
 
       # Go module + build caches for the two 32-bit Xray engines built from
@@ -787,7 +906,7 @@ jobs:
       # The androidTest APK too, for the emulator job below (MR-1410): it then
       # tests exactly the app APK this job verifies and uploads.
       - name: Build Debug APK
-        run: ./gradlew assembleDebug assembleDebugAndroidTest
+        run: bash .github/scripts/gradlew-offline-first.sh assembleDebug assembleDebugAndroidTest
 
       # Same ABI x engine contract the release job enforces, run here on the
       # artifact a PR can actually build. --native-libs-only because a debug APK
@@ -993,13 +1112,14 @@ jobs:
       #
       # Whose "Build APK" it is (MR-2512): the attempt's run_started_at is read
       # once. A job counts as this attempt's if it started then or later, or
-      # as carried over if it is completed and ended before then (re-run
+      # as carried over if it is completed and ended then or before (re-run
       # failed jobs, or one job: then whatever its conclusion). Anything else,
       # such as in_progress with an older start, is not matched. A plain
       # "started >= run_started_at" would refuse every carried-over job.
       # It must start within 20 minutes of this wait (a job no runner takes
-      # held this one for 75), and every `gh api` call runs under
-      # `timeout 60` (a hung call did too).
+      # held this one for 75); once seen running, a read that regresses is
+      # bounded by its deadline, not cut by that cap (MR-2557). Every
+      # `gh api` call runs under `timeout -k 10 60` (a hung call did too).
       #
       # The deadline is anchored to that job's start and outlasts its own
       # timeout-minutes (BUILD_TIMEOUT_MIN below; the self-test fails when the
@@ -1115,7 +1235,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up JDK
-        uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: ${{ env.JAVA_VERSION }}
           distribution: ${{ env.JAVA_DISTRIBUTION }}
@@ -1149,6 +1269,10 @@ jobs:
             native/rosenpass-jni/target
           key: rosenpass-jni-android-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'native/ndk-version.txt', 'native/build.sh', 'native/rosenpass-jni/Cargo.toml', 'native/rosenpass-jni/Cargo.lock', 'native/rosenpass-jni/.cargo/config.toml', '.github/actions/install-cargo-ndk/action.yml') }}
 
+      # MR-2359: as android.yml's release job.
+      - name: SOURCE_DATE_EPOCH (the commit's committer time)
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)" | tee -a "$GITHUB_ENV"
+
       # The native payload is needed here too: the release BuildConfig carries
       # the NATIVE_HASH_* constants of the stripped .so files, and the hash
       # check below compares them against those files.
@@ -1156,7 +1280,7 @@ jobs:
 
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
-          ./gradlew :app:minifyReleaseWithR8 \
+          bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
             -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
             -PallowMissingSentryDsn=true
 
@@ -1181,6 +1305,45 @@ jobs:
       # BuildConfig, so both artifacts this script reads already exist.
       - name: Verify native integrity hashes match the shipped .so files
         run: python3 scripts/check_native_hashes.py
+
+      # MR-2359: the REFERENCE lines a third-party rebuild is compared with.
+      # Nothing here is secret (no signing material, no Sentry DSN reaches the
+      # native code), so these .so files are what a rebuild of native/build.sh
+      # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
+      # produce from the same commit (label reference-android). android.yml
+      # publishes the release's own lines in UNSIGNED-SHA256SUMS.txt.
+      - name: Unsigned-payload checksums (reference build) and their self-test
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          python3 scripts/tests/unsigned_payload_sums_test.py
+          out="$RUNNER_TEMP/unsigned-sums"
+          mkdir -p "$out"
+          jni=(app/src/main/jniLibs/*/*.so)
+          stripped=(app/build/intermediates/stripped_native_libs/release/*/out/lib/*/*.so)
+          if (( ${#jni[@]} == 0 || ${#stripped[@]} == 0 )); then
+            echo "::error::found ${#jni[@]} .so under app/src/main/jniLibs and ${#stripped[@]} under AGP's stripped_native_libs/release: a build layout changed"
+            exit 1
+          fi
+          args=()
+          for so in "${jni[@]}"; do
+            args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
+          done
+          for so in "${stripped[@]}"; do
+            rel=${so#app/build/intermediates/stripped_native_libs/release/*/out/lib/}
+            args+=("stripped/$rel=$so")
+          done
+          python3 scripts/unsigned_payload_sums.py sums reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "${args[@]}"
+          python3 scripts/unsigned_payload_sums.py buildinfo reference-android "$out/BUILDINFO-reference-android.txt"
+          cat "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt"
+
+      - name: Upload the unsigned-payload checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-sums-reference-android
+          path: ${{ runner.temp }}/unsigned-sums/
+          retention-days: 30
+          if-no-files-found: error
 
       # seeds.txt / usage.txt / configuration.txt are written by AGP next to
       # mapping.txt on every minified build: configuration.txt is the merged

@@ -19,6 +19,8 @@ enum DialFailure: String, CaseIterable, Codable, Sendable {
     case pqNonceInvalid = "pq_nonce_invalid"
     case pqKeypairUnavailable = "pq_keypair_unavailable"
     case pqDeriveFailed = "pq_derive_failed"
+    /// MR-2597: the server's key-confirmation tag did not match.
+    case pqKeyMismatch = "pq_key_mismatch"
     /// This device could not make the connect's ML-KEM keypair
     /// (`APIError.quantumKeyUnavailable`).
     case pqKeygenFailed = "pq_keygen_failed"
@@ -31,6 +33,13 @@ enum DialFailure: String, CaseIterable, Codable, Sendable {
     /// The shared Keychain could not hold or return the tunnel's keys
     /// (`VPNManagerError.keychainUnavailable`).
     case keychainUnavailable = "keychain_unavailable"
+    /// MR-2674 (prep): a post-quantum answer that carried no key-confirmation
+    /// tag (`pqKeyConfirmTag` absent or null). NOT a failed dial today: the
+    /// PSK is derived without the check, exactly as before, and the dial goes
+    /// on. Counted so the soak before the key-confirm floor (held) shows
+    /// whether any answer still comes without one; Android reports the same
+    /// answer under the same code, and the floor would refuse it under it.
+    case pqKeyConfirmMissing = "pq_key_confirm_missing"
 
     init(_ failure: PQFailure) {
         switch failure {
@@ -41,7 +50,17 @@ enum DialFailure: String, CaseIterable, Codable, Sendable {
         case .nonceInvalid: self = .pqNonceInvalid
         case .keypairUnavailable: self = .pqKeypairUnavailable
         case .deriveFailed: self = .pqDeriveFailed
+        case .keyMismatch: self = .pqKeyMismatch
         }
+    }
+
+    /// MR-2674 (prep): what a post-quantum plan is counted under before the
+    /// native derivation, or nil. Only a plan that derives with no
+    /// key-confirmation tag is; a tag that is not one never gets here (the
+    /// plan throws `.keyMismatch`, counted as `pq_key_mismatch`, as before).
+    init?(plan: PQDecapsulationPlan) {
+        guard case .derive(_, _, confirmTag: nil) = plan else { return nil }
+        self = .pqKeyConfirmMissing
     }
 }
 

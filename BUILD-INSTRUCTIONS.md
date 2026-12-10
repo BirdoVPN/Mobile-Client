@@ -13,7 +13,11 @@ We do **not** claim bit-for-bit reproducible release artefacts today. What you c
 
 - Rebuild with the same toolchains and locked dependencies CI uses (pinned below).
 - Compare the **unsigned payloads** (Android: everything except the signature block;
-  iOS/macOS: the unsigned build products).
+  iOS/macOS: the unsigned build products). Each Android release publishes their
+  SHA-256 in `UNSIGNED-SHA256SUMS.txt`, next to `BUILDINFO.txt` (the runner image and
+  toolchain); see [Expected outputs](#expected-outputs).
+- Rebuild the Rust engine `librosenpass_jni.so` and compare it bit for bit with the
+  published lines: [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare).
 - Check the native engines against the hashes in the repository.
 
 The reasons a byte-for-byte match is not expected are in
@@ -29,14 +33,16 @@ hashes are compiled into the app and checked by CI (see
 | Rust crates | exactly each crate's `Cargo.lock`, built `--locked` | `native/rosenpass-jni/Cargo.lock`, `native/birdo-pq-ios/Cargo.lock`, `native/birdo-pq-server/Cargo.lock` |
 | cargo-ndk | `4.1.2`, binary SHA-256 `dc148bebbfcd7d5355e9858530d5a69c20ce69cf3268c54b9f63c60cb4c9a966` | `.github/actions/install-cargo-ndk/action.yml` |
 | JDK | 17, Temurin | `JAVA_VERSION` / `JAVA_DISTRIBUTION` in `.github/workflows/android.yml`; `JavaVersion.VERSION_17` in `app/build.gradle.kts` |
-| Gradle | 9.8.2, distribution SHA-256 `21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607` | `gradle/wrapper/gradle-wrapper.properties` (use `./gradlew`, never a system Gradle) |
-| Android Gradle Plugin | 9.4.1 (`com.android.application`, `com.android.library`); `com.android.kotlin.multiplatform.library` 9.5.0 | `build.gradle.kts` |
-| Kotlin | 2.4.10 (multiplatform, compose, serialization plugins); KSP 2.3.13; Hilt 2.60.1; baselineprofile 1.5.0 | `build.gradle.kts` |
+| Gradle | 9.9.3, distribution SHA-256 `4f2135b741f272acc88c168a52202a0a63fceee0cd61ee753da79694cd2b1e4b` | `gradle/wrapper/gradle-wrapper.properties` (use `./gradlew`, never a system Gradle) |
+| Android Gradle Plugin | 9.4.1 (`com.android.application`, `com.android.library`); `com.android.kotlin.multiplatform.library` 9.5.3 | `build.gradle.kts` |
+| Kotlin | 2.4.10 (multiplatform, compose, serialization plugins); KSP 2.3.14; Hilt 2.60.1; baselineprofile 1.5.0 | `build.gradle.kts` |
 | Gradle dependencies | locked, `LockMode.STRICT`, `lockAllConfigurations()` | `app/gradle.lockfile`, `dependencyLocking {}` in `app/build.gradle.kts` |
 | Gradle dependency bytes | SHA-256 of every artifact, POM and Gradle module file that Gradle resolves for the CI and release tasks, checked strictly by those builds; the exceptions are listed under "Where CI already records hashes" below | `gradle/verification-metadata.xml`, written by `.github/workflows/gradle-verification-metadata.yml` |
 | SDK levels | `compileSdk 37` (minor 0), `targetSdk 36`, `minSdk 29` | `app/build.gradle.kts` |
 | ABIs | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` | `abiFilters` in `app/build.gradle.kts` |
-| Android NDK | **not pinned on `main` yet**: the build uses the runner image's `ANDROID_NDK_HOME`. Open PR #601 (MR-1793) pins it in `native/ndk-version.txt`; once merged, use the revision named there | `.github/actions/android-native-libs/action.yml`, PR #601 |
+| Android NDK | `27.3.13750724` (MR-1793): CI installs exactly this revision with `sdkmanager`, and Gradle's `ndkVersion` reads the same file | `native/ndk-version.txt`, `.github/actions/setup-android-ndk/action.yml` |
+| Android SDK build-tools | `36.0.0` (`buildToolsVersion`). This is AGP's default for the AGP in use; it is pinned so that an AGP bump cannot change it silently | `app/build.gradle.kts` |
+| Build environment | `SOURCE_DATE_EPOCH` is the committer time of the built commit (`git log -1 --format=%ct HEAD`). The release build and Android CI's R8 job set it. `native/build.sh` remaps the paths rustc embeds: the checkout → `/birdo`, `CARGO_HOME` → `/cargo` (`--remap-path-prefix`). These are passed as cargo `--config` so that the per-target flags in `.cargo/config.toml` still apply. The Go engines already build with `-trimpath -buildid=` | `.github/workflows/android.yml`, `.github/workflows/android-ci.yml`, `native/build.sh`, `scripts/provision_xray_engines.sh` |
 | Go (Android Xray engines) | `go1.25.14` (official source SHA-256 `9e83f44f5fc297378861b4e16cc6aa114be8add7993fb3ceb2c512380aa4d582`) | `go-version` in `.github/actions/android-native-libs/action.yml`; `XRAY_GO_VERSION*` in `scripts/provision_xray_engines.sh` |
 | Xray-core (Android) | `v26.2.6`, commit `12ee51e4bb1d02ece4ef4b7114efa2bcdc130995`, tree `d64b24307450e1cbfadf8c7a2d0e7f840c83b5c6`; arm64-v8a zip SHA-256 `952ccbb2275eace52e644a349358de293278eefc32b139d795b067edcb6a2f07`, x86_64 zip SHA-256 `f11f5bb71ebb2fe4127670404fbd0c21d93f62e453870fda65ad6effe7a6131e`; the two 32-bit ABIs are built from the pinned commit | `scripts/provision_xray_engines.sh` |
 | Go (iOS/macOS WireGuard) | `1.27.2` | `iosApp/.go-version` |
@@ -48,8 +54,9 @@ hashes are compiled into the app and checked by CI (see
 | Third-party GitHub Actions | each pinned by commit SHA (`scripts/check-action-pins.sh` enforces comments match) | `uses:` lines |
 
 No container images are used by the Mobile build workflows, so there is no image
-digest to pin. The Android SDK packages and build-tools on the runner image are not
-pinned in this repository (see gaps).
+digest to pin. The runner image and the SDK platform package (`platforms;android-37.0`)
+cannot be pinned to an exact build here. Every release records them, with the NDK and
+build-tools revisions, in `BUILDINFO.txt` (see gaps).
 
 The version number comes from `version.properties` (`major*10000 + minor*100 + patch`
 is the Android `versionCode` and the iOS build number).
@@ -58,10 +65,17 @@ is the Android `versionCode` and the iOS build number).
 
 ### Prerequisites
 
-Linux x86-64 (CI uses Ubuntu 24.04), JDK 17 (Temurin), the Android SDK with platform
-37, an Android NDK (see the NDK row above), Python 3, and Rust via rustup (inside the
-checkout `rustup toolchain install` installs 1.96.0 from `rust-toolchain.toml`).
-Go 1.25.14 is needed for the Xray engines.
+You need:
+
+- Linux x86-64 (CI uses Ubuntu 24.04);
+- JDK 17 (Temurin);
+- the Android SDK with platform 37 and build-tools 36.0.0;
+- the Android NDK 27.3.13750724
+  (`sdkmanager --install "ndk;27.3.13750724" "build-tools;36.0.0"`);
+- Python 3;
+- Rust via rustup (inside the checkout, `rustup toolchain install` installs 1.96.0
+  from `rust-toolchain.toml`);
+- Go 1.25.14, for the Xray engines.
 
 ### Steps
 
@@ -72,8 +86,9 @@ git checkout android-vX.Y.Z
 # 1. Native payload, all four ABIs. Same steps as .github/actions/android-native-libs:
 rustup toolchain install
 cargo install --locked --version 4.1.2 cargo-ndk       # CI installs the checked upstream binary instead
-export ANDROID_NDK_HOME=/path/to/ndk
-ROSENPASS_ISA_GATE_REQUIRED=1 ./gradlew :app:buildRustLibs   # librosenpass_jni.so
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(cat native/ndk-version.txt)"
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"   # as the release build sets it
+ROSENPASS_ISA_GATE_REQUIRED=1 ./gradlew :app:buildRustLibs   # librosenpass_jni.so (runs native/build.sh release)
 bash scripts/provision_xray_engines.sh                        # libxray.so (needs Go go1.25.14)
 
 # 2. Pre-build assertions the release runs:
@@ -112,8 +127,27 @@ App Signing key.
 
 ### Comparing with the shipped APK
 
-1. Download the release APK, `SHA256SUMS.txt` and their `.sigstore` bundles
-   (`docs/VERIFICATION.md`). Those hashes are of the **signed** files.
+1. Download the release APK, `SHA256SUMS.txt`, `UNSIGNED-SHA256SUMS.txt` and the
+   `.sigstore` bundle (`docs/VERIFICATION.md`).
+   - `SHA256SUMS.txt` hashes the **signed** files. It also lists
+     `UNSIGNED-SHA256SUMS.txt`, so the bundle covers both.
+   - `UNSIGNED-SHA256SUMS.txt` (label `android`) lists:
+     - the APK with its signing block cut out;
+     - every APK entry (`android/apk/<entry>`);
+     - every AAB entry except the jarsigner files (`android/aab/<entry>`);
+     - the `.so` files the native build wrote (`android/jniLibs/<abi>/<lib>`).
+
+   List your build the same way and compare:
+
+   ```bash
+   python3 scripts/unsigned_payload_sums.py sums android mine.txt app/build/outputs/apk/release/app-release-unsigned.apk
+   diff <(grep '  android/apk/' UNSIGNED-SHA256SUMS.txt) <(grep '  android/apk/' mine.txt)
+   ```
+
+   Expect `classes*.dex` to differ, because R8 folds the `SENTRY_DSN` string into
+   them. Anything derived from the dex differs too: the binary baseline profile under
+   `assets/dexopt/` carries the dex checksums. Compare the `lib/*/*.so`, the other
+   `assets/` and `resources.arsc` entries.
 2. APKs are zip files plus a v2/v3 signature block. Compare content, not the
    signature: `apksigner verify --print-certs` on ours, then diff the two
    archives file by file, for example
@@ -125,6 +159,37 @@ App Signing key.
 3. For the AAB, unpack both (`bundletool`, or `unzip`) and compare `base/` the same way.
    Google Play's re-signed, split APKs are not comparable to your build at all; compare
    the AAB.
+
+### Rebuild the native engine and compare
+
+`librosenpass_jni.so` holds no secret, so it is the Android bit-for-bit target. Its
+release lines are `android/jniLibs/<abi>/librosenpass_jni.so` in the release's
+`UNSIGNED-SHA256SUMS.txt`. For any commit Android CI's R8 job builds (pull requests,
+`main`), the same lines are in the artifact `unsigned-sums-reference-android`. That
+artifact uses the label `reference-android` and also lists AGP's stripped copies under
+`stripped/`.
+
+```bash
+git clone https://github.com/BirdoVPN/Mobile-Client.git && cd Mobile-Client
+git checkout android-vX.Y.Z                         # or the commit CI built
+rustup toolchain install                            # 1.96.0
+cargo install --locked --version 4.1.2 cargo-ndk
+sdkmanager --install "ndk;$(cat native/ndk-version.txt)"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(cat native/ndk-version.txt)"
+export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+ROSENPASS_ISA_GATE_REQUIRED=1 bash native/build.sh release
+args=()
+for so in app/src/main/jniLibs/*/librosenpass_jni.so; do
+  args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
+done
+python3 scripts/unsigned_payload_sums.py sums android mine.txt "${args[@]}"
+grep -E '  android/jniLibs/[^/]+/librosenpass_jni\.so$' UNSIGNED-SHA256SUMS.txt | diff - mine.txt && echo MATCH
+```
+
+To compare against the CI artifact, use the label `reference-android` in the last two
+commands and its `UNSIGNED-SHA256SUMS-reference-android.txt`. The checkout and
+`CARGO_HOME` can be anywhere, because `native/build.sh` remaps both. Build on Linux
+x86-64: `native/build.ps1` (Windows) does not remap paths.
 
 ### Where CI already records hashes
 
@@ -239,9 +304,10 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 
 | Part | Reproducible by a third party | Why not |
 |---|---|---|
-| Rust crates (`librosenpass_jni.so`, `BirdoPQNative`) | Expected, subject to the paths and toolchain notes below. See the Mac measurement in the pull request. | Embedded paths, linker versions |
+| `librosenpass_jni.so` (Android) | Yes, bit for bit: the target of [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare). The first third-party rebuild is still to be recorded (MR-2359) | Only a toolchain that differs from the pins |
+| `BirdoPQNative` (iOS, macOS) | Expected; see the Mac measurement below | Embedded paths (the Apple build does not remap them), linker versions |
 | `libxray.so` arm64-v8a, x86_64 | Yes at the input level: the upstream zip hash is pinned | Upstream's own build |
-| `libxray.so` armeabi-v7a, x86 | Built from the pinned commit with the NDK clang and Go 1.25.14 | The NDK is not pinned on `main` until #601; Go embeds build paths |
+| `libxray.so` armeabi-v7a, x86 | Built from the pinned commit with the pinned NDK clang and Go 1.25.14, `-trimpath -buildid=`. Their lines are published, but no rebuild has matched them yet | The cgo objects from the NDK clang (not measured) |
 | Android APK, AAB | Content after removing the signature, modulo the sources of non-determinism below | R8, resource ordering, `SENTRY_DSN`, signature |
 | Play-served APKs | No | Play App Signing |
 | iOS / macOS App Store binary | No | Apple signs and re-processes it |
@@ -253,12 +319,14 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   the bytes. Compare unsigned payloads.
 - **`SENTRY_DSN`** compiled into `BuildConfig` (a secret in CI).
 - **Embedded paths and timestamps.** Rust and Go embed build paths unless told not to.
-  Zip entry ordering and timestamps in an APK/AAB have not been
-  checked by us for the release pipeline.
+  The Android Rust build remaps them (`native/build.sh`), and the Go engines build
+  with `-trimpath`. The Apple Rust and Go builds do neither. We have not checked zip
+  entry ordering and timestamps in an APK/AAB for the release pipeline.
 - **R8.** Output depends on exact inputs, including `-PplayBuild`, and the Android SDK
   `android.jar` on the runner.
-- **Toolchain drift we do not pin.** The NDK until #601 merges, the Android SDK
-  build-tools, and the macOS runner image's build number and SDK build.
+- **Toolchain drift we do not pin.** The runner images, the SDK platform package's
+  revision, and the macOS runner image's build number and SDK build. Android releases
+  record theirs in `BUILDINFO.txt`.
 - **Apple.** Xcode embeds UUIDs (Mach-O `LC_UUID`) and DWARF paths, and App Store
   processing re-encrypts and re-signs; there is no bitcode (removed in Xcode 14).
 - **Vendored xray.** Android arm64/x86_64 engines are the upstream release binary, so
@@ -268,10 +336,36 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 
 - Android: `SHA256SUMS.txt` (+ `.sigstore`) on each `android-v*` GitHub release,
   covering the APK, the AAB and the Xray corresponding-source asset. These are
-  hashes of the **signed** files.
+  hashes of the **signed** files. It also lists the two files below, so the
+  `.sigstore` bundle covers them.
+- Android (MR-2359): `UNSIGNED-SHA256SUMS.txt`, in `sha256sum` format, label `android`:
+
+  | Line | What | A rebuild is expected to match it |
+  |---|---|---|
+  | `android/app-release.apk` | the APK with its APK Signing Block cut out and the central-directory offset put back | **Not yet**: never compared with an unsigned build of the same commit |
+  | `android/apk/<entry>` | every APK entry, uncompressed | **Not yet** (`SENTRY_DSN`, R8) |
+  | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) | **Not yet** (`SENTRY_DSN`, R8) |
+  | `android/jniLibs/<abi>/librosenpass_jni.so` | the Rust engine as `native/build.sh` wrote it, before AGP strips it | Yes, bit for bit |
+  | `android/jniLibs/{arm64-v8a,x86_64}/libxray.so` | the upstream release binary, pinned by its zip hash | Yes (upstream's bytes) |
+  | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | **Not yet**: no rebuild has matched them |
+
+  Next to it, `BUILDINFO.txt` records:
+  - the runner image, the commit and `SOURCE_DATE_EPOCH`;
+  - the JDK and the Gradle wrapper;
+  - the NDK revision; the build-tools and platform that `app/build.gradle.kts` names
+    (`buildToolsVersion`, `compileSdk`, `compileSdkMinor`), with their revisions;
+  - rustc, cargo-ndk and Go;
+  - `not_expected_to_match_yet`: the lines marked "Not yet" above, as `fnmatch`
+    patterns over the names in the sums file, and `not_expected_to_match_yet_why`.
+    A line no pattern matches is a rebuild target. A pattern comes out only with a
+    recorded rebuild that matched it.
+
+  Both are written by `scripts/unsigned_payload_sums.py`. That step is best-effort.
+  If it fails, the release lacks the two files, and its `SHA256SUMS.txt` is unaffected.
+- Android CI's R8 job (pull requests and `main`): the artifact
+  `unsigned-sums-reference-android`. It uses the label `reference-android` and holds the
+  `jniLibs/` lines, AGP's `stripped/` copies, and build info.
 - iOS: `SHA256SUMS-ios.txt` (+ `.sigstore`) beside the unsigned `.ipa`.
-- Hashes of the unsigned payloads, and of the native libraries on their own, are
-  **not published** yet. Proposed in the pull request that added this page.
 
 ## Verification of this page
 
@@ -295,10 +389,14 @@ output were **not** rebuilt for this page.
 
 ## Gaps we know about
 
-- No published unsigned-payload hashes.
-- The Android NDK is not pinned until #601 lands; the SDK build-tools and runner
-  images are never pinned.
-- No `SOURCE_DATE_EPOCH` or path remapping in the Rust or Go builds.
+- The first third-party rebuild of `librosenpass_jni.so` against the published lines
+  is still to be recorded here (MR-2359). The APK and AAB lines are published, but a
+  rebuild is not expected to match them yet (`SENTRY_DSN`, R8, and the unsigned APK
+  was never measured); `BUILDINFO.txt` names them in `not_expected_to_match_yet`.
+- Runner images and the SDK platform package revision are never pinned, only
+  recorded in `BUILDINFO.txt`.
+- There is no path remapping in the Apple Rust and Go builds, or in `native/build.ps1`
+  (Windows developer builds).
 - No Gradle build was run for this page: Gradle is not run on the machine that
   produced it, so the Android APK/AAB paths are documented from `android.yml`, not
   re-executed.

@@ -148,16 +148,29 @@ class TokenManagerTest {
         assertNull(tokenManager.getPendingAnonymousId())
     }
 
+    /** MR-2378: the hold this session filed survives a cold start, and is dropped on its own. */
+    @Test
+    fun `the deletion hold filed here round-trips and clears`() {
+        tokenManager.setDeletionHoldFiledHere("p1")
+        assertEquals("p1", tokenManager.getDeletionHoldFiledHere())
+
+        tokenManager.clearDeletionHoldFiledHere()
+        assertNull(tokenManager.getDeletionHoldFiledHere())
+    }
+
     @Test
     fun `clearAll wipes every value`() {
         tokenManager.setTokens("a", "r")
         tokenManager.setLastKeyId("k")
         tokenManager.setPendingAnonymousId("id")
+        tokenManager.setDeletionHoldFiledHere("p1")
         tokenManager.clearAll()
         assertNull(tokenManager.getAccessToken())
         assertNull(tokenManager.getRefreshToken())
         assertNull(tokenManager.getLastKeyId())
         assertNull(tokenManager.getPendingAnonymousId())
+        // MR-2378: the marker ends with the session it describes.
+        assertNull(tokenManager.getDeletionHoldFiledHere())
         assertFalse(tokenManager.isLoggedIn())
     }
 
@@ -231,6 +244,25 @@ class TokenManagerTest {
         val noExp = "h." + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString("""{"sub":"x"}""".toByteArray()) + ".s"
         tokenManager.setTokens(noExp, noExp)
         assertFalse(tokenManager.isLoggedIn())
+    }
+
+    // ── MR-2532: whether a sign-out may present the access token ──
+
+    @Test
+    fun `an access token is usable only while its exp is more than the skew away`() {
+        tokenManager.setTokens(jwt(now + 600), jwt(now + 3600))
+        assertTrue(tokenManager.hasUsableAccessToken())
+        tokenManager.setTokens(jwt(now + TokenManager.ACCESS_TOKEN_SKEW_SECONDS - 5), jwt(now + 3600))
+        assertFalse("inside the skew it may expire on the way", tokenManager.hasUsableAccessToken())
+        tokenManager.setTokens(jwt(now - 10), jwt(now + 3600))
+        assertFalse(tokenManager.hasUsableAccessToken())
+    }
+
+    @Test
+    fun `no access token, or an unreadable one, is never usable`() {
+        assertFalse(tokenManager.hasUsableAccessToken())
+        tokenManager.setTokens("not.a", jwt(now + 3600))
+        assertFalse(tokenManager.hasUsableAccessToken())
     }
 
     // ── Pre-1.4.28 store (MR-958) ────────────────────────────────

@@ -79,7 +79,7 @@ updates:
       # accepts 2.4.20: read the version out of a recent Analyze (java-kotlin)
       # log rather than release notes, and raise build.gradle.kts in the same PR.
       #
-      # KSP is NOT affected: com.google.devtools.ksp is on 2.3.13 and KSP2 is
+      # KSP is NOT affected: com.google.devtools.ksp is on 2.3.14 and KSP2 is
       # versioned independently of Kotlin, so its patches do not drag a Kotlin
       # version in.
       - dependency-name: "org.jetbrains.kotlin:*"
@@ -133,7 +133,10 @@ updates:
   # GitHub Actions
   - package-ecosystem: "github-actions"
     # "/" covers .github/workflows; the composite actions under .github/actions
-    # pin their own actions (setup-go, ...) and must be bumped too.
+    # pin their own actions (setup-go, ...) and must be bumped too. Dependabot
+    # raises their bumps as pull requests of their own, one per directory (#714
+    # for android-native-libs came three days after #690 for "/"), so a batch
+    # folds both. Lint Check fails an action pinned two ways (MR-2857).
     directories:
       - "/"
       - "/.github/actions/*"

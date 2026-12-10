@@ -207,6 +207,42 @@ def audit_account(tok, bundle_id):
     print("\n" + "=" * 68)
 
 
+def find_build(tok, app_id, platform, build):
+    """The build to attach: CFBundleVersion `build` of this app, on `platform`, processed.
+
+    MR-2691: iOS and macOS share marketing AND build numbers (1.4.40 is build
+    10440 on both), and a lookup by app and build number alone answered with
+    either platform's build, so creating the MAC_OS version could attach the iOS
+    binary. The platform is filtered by the API (filter[preReleaseVersion.platform])
+    AND checked here against the included preReleaseVersion, so a filter the API
+    ignored still cannot attach the other platform's build. Only a VALID
+    (processed) build can be attached.
+
+    Returns (build_id, None), or (None, why) for a ::warning::. Read-only.
+    """
+    res = api(tok, f"builds?filter[app]={app_id}&filter[version]={build}"
+                   f"&filter[preReleaseVersion.platform]={platform}"
+                   f"&include=preReleaseVersion&limit=20")
+    if "_http" in res:
+        return None, f"could not look up build {build} (HTTP {res['_http']})"
+    platform_of = {i.get("id"): (i.get("attributes") or {}).get("platform")
+                   for i in res.get("included") or []
+                   if i.get("type") == "preReleaseVersions"}
+    not_ready = []
+    for b in res.get("data") or []:
+        prv = ((b.get("relationships") or {}).get("preReleaseVersion") or {}).get("data") or {}
+        if platform_of.get(prv.get("id")) != platform:
+            continue
+        state = (b.get("attributes") or {}).get("processingState")
+        if state == "VALID":
+            return b["id"], None
+        not_ready.append(str(state))
+    if not_ready:
+        return None, (f"{platform} build {build} is {', '.join(not_ready)}, not VALID yet "
+                      f"- it is probably still processing")
+    return None, f"{platform} build {build} not found yet - it is probably still processing"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bundle-id", default="app.birdo.vpn")
@@ -288,7 +324,6 @@ def main():
                   f"-> {args.version}")
         else:
             print(f"\nDRY RUN: would create {args.platform} version {args.version}")
-        return
     elif editable_id:
         # Reuse rather than create. Renaming keeps the review history, the
         # Resolution Center thread and the existing metadata attached, which is
@@ -319,6 +354,20 @@ def main():
         print(f"CREATED {args.version} (id {version_id}, "
               f"state {res['data']['attributes'].get('appStoreState')})")
 
+    # A dry run writes nothing (MR-2691): it used to stop only when the version
+    # was missing, so on an existing version it set What's New and attached a
+    # build. The build lookup is read-only, so it still says what would happen.
+    if args.dry_run:
+        if args.whats_new:
+            print("DRY RUN: would set What's New on every localization")
+        if args.build:
+            bid, why = find_build(tok, app_id, args.platform, args.build)
+            if bid:
+                print(f"DRY RUN: would attach {args.platform} build {args.build} ({bid})")
+            else:
+                print(f"DRY RUN: would attach no build: {why}")
+        return
+
     if args.whats_new:
         locs = api(tok, f"appStoreVersions/{version_id}/appStoreVersionLocalizations")
         for loc in locs.get("data", []):
@@ -330,18 +379,14 @@ def main():
             print(f"what's-new [{loc['attributes'].get('locale')}]: {state}")
 
     if args.build:
-        builds = api(tok, f"builds?filter[app]={app_id}"
-                          f"&filter[version]={args.build}&limit=5")
-        data = builds.get("data") or []
-        if not data:
+        bid, why = find_build(tok, app_id, args.platform, args.build)
+        if not bid:
             # Not fatal: processing can lag well behind the upload, and the
             # version record is the thing that was missing. Say so plainly
             # rather than failing a job that achieved its main purpose.
-            print(f"::warning::build {args.build} not found yet — it is probably "
-                  f"still processing. Attach it in App Store Connect once it "
+            print(f"::warning::{why}. Attach it in App Store Connect once it "
                   f"appears under TestFlight.")
         else:
-            bid = data[0]["id"]
             r = api(tok, f"appStoreVersions/{version_id}/relationships/build",
                     method="PATCH",
                     payload={"data": {"type": "builds", "id": bid}})

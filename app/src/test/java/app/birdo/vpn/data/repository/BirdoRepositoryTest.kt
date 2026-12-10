@@ -18,6 +18,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -56,6 +57,10 @@ class BirdoRepositoryTest {
             platformVersion = "15",
             appVersion = "1.0.0",
         )
+        // MR-2532: a usable access token unless a test says otherwise (the
+        // relaxed mock would answer false, and every sign-out would take the
+        // refresh-token path).
+        every { tokenManager.hasUsableAccessToken(any()) } returns true
         repository = BirdoRepository(api, tokenManager, deviceInfoProvider, ApiErrorMapper(StringsXml))
         // The refresh runs in the repository's own scope (round 7). Put that
         // scope on runTest's scheduler — runTest adopts a test Main's — or the
@@ -335,21 +340,21 @@ class BirdoRepositoryTest {
 
     /**
      * Round 7, the case the finding named: logout()'s 15 s budget used to
-     * stretch to the refresh's own callTimeout when its 401 → refresh step
-     * stalled. Logout must return at its budget, and the refresh that outlives
-     * it must not write its rotated pair back over the sign-out.
+     * stretch to the refresh's own callTimeout when a refresh stalled. Since
+     * MR-2532 logout starts no refresh, but it waits for one already on the
+     * wire (its token is consumed). Logout must return at its budget, send
+     * nothing with the consumed token, and the refresh that outlives it must
+     * not write its rotated pair back over the sign-out.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
-    fun `logout returns at its budget while its refresh is stalled and the late rotation does not resurrect the session`() = runTest {
+    fun `logout returns at its budget while a refresh is stalled and the late rotation does not resurrect the session`() = runTest {
         var access: String? = "old_access"
         var refresh: String? = "old_refresh"
         every { tokenManager.getAccessToken() } answers { access }
         every { tokenManager.getRefreshToken() } answers { refresh }
         every { tokenManager.clearAll() } answers { access = null; refresh = null }
         every { tokenManager.setTokens(any(), any()) } answers { access = firstArg(); refresh = secondArg() }
-        coEvery { api.logout() } returns
-            Response.error(401, "Unauthorized".toResponseBody("text/plain".toMediaType()))
         val answer = CompletableDeferred<Unit>()
         coEvery { api.refreshToken(any()) } coAnswers {
             answer.await()
@@ -361,6 +366,10 @@ class BirdoRepositoryTest {
             delay(60_000)
             answer.complete(Unit)
         }
+        // A refresh on the wire whose caller has gone.
+        val caller = launch { repository.refreshToken() }
+        runCurrent()
+        caller.cancel()
 
         val startedAt = currentTime
         repository.logout()
@@ -370,10 +379,17 @@ class BirdoRepositoryTest {
             BirdoRepository.LOGOUT_SERVER_CALL_TIMEOUT_MS,
             currentTime - startedAt,
         )
+        coVerify(exactly = 0) { api.logout() }
+        coVerify(exactly = 0) { api.logoutWithRefreshToken(any()) }
         answer.complete(Unit)
         runCurrent()
         assertNull("the late rotation must not write a signed-out session back", refresh)
         verify(exactly = 0) { tokenManager.setTokens(any(), any()) }
+        coVerify(exactly = 1) { api.refreshToken(any()) }
+        // MR-2532: the session that late rotation renewed is revoked with the
+        // token it was handed; the consumed one goes nowhere.
+        coVerify(exactly = 1) { api.logoutWithRefreshToken(RefreshRequest("new_refresh")) }
+        coVerify(exactly = 0) { api.logoutWithRefreshToken(RefreshRequest("old_refresh")) }
     }
 
     /**
@@ -428,8 +444,10 @@ class BirdoRepositoryTest {
         repository.logout()
 
         assertEquals("the consumed refresh token must not be presented twice", listOf("old_refresh"), presented)
-        // …and the logout reached the server on the rotated pair.
-        coVerify(exactly = 2) { api.logout() }
+        // MR-2532: logout waited for that refresh and reached the server once,
+        // on the pair it landed; the consumed token went nowhere.
+        coVerify(exactly = 1) { api.logout() }
+        coVerify(exactly = 0) { api.logoutWithRefreshToken(RefreshRequest("old_refresh")) }
         assertNull(refresh)
     }
 
@@ -1220,32 +1238,49 @@ class BirdoRepositoryTest {
     }
 
     /**
-     * The one that mattered: logout ran OUTSIDE withAutoRefresh, so an expired
-     * access token (the normal case — access tokens live 1h, refresh tokens 30
-     * days) made /auth/logout answer 401 with nothing retrying. Local tokens
-     * were still wiped, so the user saw a clean sign-out while the refresh
-     * lineage stayed alive server-side for up to another 30 days.
-     *
-     * Asserting TWO calls to api.logout is the whole point: one call means the
-     * 401 was accepted and the session outlived the logout.
+     * The one that mattered: an expired access token (the normal case: access
+     * tokens live 1h, refresh tokens 30 days) made /auth/logout answer 401, and
+     * the user saw a clean sign-out while the refresh lineage stayed alive
+     * server-side for up to another 30 days. MR-2532 (option a): the sign-out
+     * sends the REFRESH token itself and the server revokes that session. It
+     * never refreshes first: a held refresh could not, and a refresh only to
+     * log out risks the reuse response.
      */
     @Test
-    fun `logout with an expired access token refreshes and retries so the session dies server-side`() = runTest {
+    fun `logout with an expired access token sends the refresh token and never refreshes`() = runTest {
+        every { tokenManager.hasUsableAccessToken(any()) } returns false
         coEvery { tokenManager.getRefreshToken() } returns "live_refresh"
-        coEvery { api.refreshToken(any()) } returns Response.success(
-            RefreshResponse(accessToken = "new_access", expiresIn = 3600)
-        )
-        val unauthorized = "Unauthorized".toResponseBody("text/plain".toMediaType())
-        coEvery { api.logout() } returnsMany listOf(
-            Response.error(401, unauthorized),
-            Response.success(Unit),
-        )
+        coEvery { api.logoutWithRefreshToken(any()) } returns Response.success(Unit)
 
         repository.logout()
 
-        coVerify(exactly = 1) { api.refreshToken(any()) }
-        coVerify(exactly = 2) { api.logout() }
+        coVerify(exactly = 1) { api.logoutWithRefreshToken(RefreshRequest("live_refresh")) }
+        coVerify(exactly = 0) { api.logout() }
+        coVerify(exactly = 0) { api.refreshToken(any()) }
         verify { tokenManager.clearAll() }
+    }
+
+    /**
+     * MR-2532: a refresh held (a 429's Retry-After) is exactly when the access
+     * token cannot be renewed. The sign-out sends the refresh token at once,
+     * even with an access token that still reads as usable, and asks for no
+     * refresh while the hold stands.
+     */
+    @Test
+    fun `logout during a refresh hold sends the refresh token without waiting for the hold`() = runTest {
+        repository.clock = { 1_000_000L }
+        coEvery { tokenManager.getRefreshToken() } returns "held_refresh"
+        coEvery { tokenManager.getAccessToken() } returns "old_access"
+        coEvery { api.refreshToken(any()) } returns refreshAnswer(429, retryAfter = "60")
+        coEvery { api.logoutWithRefreshToken(any()) } returns Response.success(Unit)
+        assertEquals(RefreshOutcome.TRANSIENT, repository.refreshToken())
+        coVerify(exactly = 1) { api.refreshToken(any()) }
+
+        repository.logout()
+
+        coVerify(exactly = 1) { api.logoutWithRefreshToken(RefreshRequest("held_refresh")) }
+        coVerify(exactly = 0) { api.logout() }
+        coVerify(exactly = 1) { api.refreshToken(any()) } // the 429'd one; none at sign-out
     }
 
     /**
@@ -1262,6 +1297,196 @@ class BirdoRepositoryTest {
         coVerify(exactly = 1) { api.logout() }
         coVerify(exactly = 0) { api.refreshToken(any()) }
         verify { tokenManager.clearAll() }
+    }
+
+    /**
+     * MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"), the
+     * WHOLE sign-out as VpnManager.disconnectForSignOut and
+     * AuthViewModel.logout run it, with the tunnel up and the access token
+     * expired: the peer release sends nothing (the slot is freed by the
+     * server's sweep), the session ends with the refresh token, and nothing
+     * anywhere goes to /auth/refresh. Before, the release went through
+     * withAutoRefresh and refreshed on its 401.
+     */
+    @Test
+    fun `a whole sign-out with an expired access token never refreshes`() = runTest {
+        every { tokenManager.hasUsableAccessToken(any()) } returns false
+        every { tokenManager.getLastKeyId() } returns "key-1"
+        every { tokenManager.getRefreshToken() } returns "live_refresh"
+        coEvery { api.logoutWithRefreshToken(any()) } returns Response.success(Unit)
+
+        repository.releasePeerForSignOut("key-1")
+        repository.logout()
+
+        coVerify(exactly = 0) { api.refreshToken(any()) }
+        coVerify(exactly = 0) { api.disconnect(any()) }
+        coVerify(exactly = 0) { api.logout() }
+        coVerify(exactly = 1) { api.logoutWithRefreshToken(RefreshRequest("live_refresh")) }
+        verify { tokenManager.clearLastKeyId() }
+    }
+
+    /** ...and with a usable one: the release goes ONCE, and its 401 refreshes nothing. */
+    @Test
+    fun `the sign-out's peer release goes once and its 401 refreshes nothing`() = runTest {
+        every { tokenManager.getLastKeyId() } returns "key-1"
+        coEvery { api.disconnect(any()) } returns
+            Response.error(401, "Unauthorized".toResponseBody("text/plain".toMediaType()))
+
+        repository.releasePeerForSignOut("key-1")
+
+        coVerify(exactly = 1) { api.disconnect("key-1") }
+        coVerify(exactly = 0) { api.refreshToken(any()) }
+    }
+
+    /**
+     * Review of #666 (M1, L3): a refresh that outlived a sign-out lands after
+     * the user signed in again. Its session is NOT revoked then: the server
+     * would end that session, its sign-in's successor and the device's older
+     * sign-ins, never a later sign-in (web #960); nothing is revoked while a
+     * session is stored anyway.
+     */
+    @Test
+    fun `a late rotation after a re-sign-in revokes nothing`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.clearAll() } answers { access = null; refresh = null }
+        every { tokenManager.setTokens(any(), any()) } answers { access = firstArg(); refresh = secondArg() }
+        coEvery { api.logout() } returns Response.success(Unit)
+        coEvery { api.login(any()) } returns Response.success(
+            LoginResponse(ok = true, tokens = TokenPair("new_account_access", "new_account_refresh")),
+        )
+        val answer = CompletableDeferred<Unit>()
+        coEvery { api.refreshToken(any()) } coAnswers {
+            answer.await()
+            Response.success(RefreshResponse(accessToken = "late_access", refreshToken = "late_refresh", expiresIn = 3600))
+        }
+
+        val caller = launch { repository.refreshToken() }
+        runCurrent()
+        caller.cancel()
+        repository.logout()
+        repository.login("next@test.com", "pass123")
+        answer.complete(Unit)
+        runCurrent()
+
+        coVerify(exactly = 0) { api.logoutWithRefreshToken(any()) }
+        assertEquals("new_account_refresh", refresh)
+    }
+
+    /**
+     * MR-2613 (D-2, review of #475 / #666): a dial's /vpn/connect, a heartbeat
+     * or a superseded release still out when the user signs out got a 401 and
+     * refreshed, for up to the release's 10 s and the server half's 15 s.
+     * Once the sign-out has begun, a 401 refreshes nothing. It is answered
+     * "temporarily unavailable" (503): never a sign-out of its own, which
+     * would clear the tokens before the server half read them. The session
+     * is the sign-out's to end, and the next sign-in ends the latch.
+     */
+    @Test
+    fun `a 401 during a sign-out refreshes nothing and ends nothing until the next sign-in`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.getLastKeyId() } returns "key-1"
+        every { tokenManager.setTokens(any(), any()) } answers { access = firstArg(); refresh = secondArg() }
+        coEvery { api.disconnect(any()) } coAnswers {
+            Response.error(401, "Unauthorized".toResponseBody("text/plain".toMediaType()))
+        }
+        coEvery { api.refreshToken(any()) } returns Response.success(
+            RefreshResponse(accessToken = "rotated_access", refreshToken = "rotated_refresh", expiresIn = 3600),
+        )
+        coEvery { api.login(any()) } returns Response.success(
+            LoginResponse(ok = true, tokens = TokenPair("new_access", "new_refresh")),
+        )
+
+        repository.beginSignOut()
+        val released = repository.disconnectVpn("key-1")
+        val retried = repository.refreshToken()
+
+        assertEquals(503, (released as ApiResult.Error).code)
+        assertEquals(RefreshOutcome.TRANSIENT, retried)
+        coVerify(exactly = 0) { api.refreshToken(any()) }
+        verify(exactly = 0) { tokenManager.clearAll() }
+        assertEquals("the session is the sign-out's to end", "old_refresh", refresh)
+
+        repository.login("next@test.com", "pass123")
+        repository.disconnectVpn("key-1")
+
+        coVerify(exactly = 1) { api.refreshToken(any()) }
+    }
+
+    /**
+     * MR-2613 (D-2): the latch is read again under the refresh lock, so a
+     * refresh asked for before the sign-out began, queued behind one already
+     * on the wire, sends nothing. The one on the wire still lands its pair:
+     * the server has consumed the token it presented, and the sign-out waits
+     * for it and ends the session with what it landed (MR-2532).
+     */
+    @Test
+    fun `a refresh queued when a sign-out begins sends nothing and the one on the wire still lands`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.setTokens(any(), any()) } answers { access = firstArg(); refresh = secondArg() }
+        val answer = CompletableDeferred<Unit>()
+        coEvery { api.refreshToken(any()) } coAnswers {
+            answer.await()
+            Response.success(RefreshResponse(accessToken = "rotated_access", refreshToken = "rotated_refresh", expiresIn = 3600))
+        }
+
+        val onTheWire = async { repository.refreshToken("old_access") }
+        runCurrent()
+        // No access token to compare: it would rotate whatever is stored.
+        val queued = async { repository.refreshToken() }
+        runCurrent()
+        repository.beginSignOut()
+        answer.complete(Unit)
+
+        assertEquals(RefreshOutcome.SUCCESS, onTheWire.await())
+        assertEquals(RefreshOutcome.TRANSIENT, queued.await())
+        coVerify(exactly = 1) { api.refreshToken(any()) }
+        assertEquals("rotated_refresh", refresh)
+    }
+
+    /**
+     * MR-2613 (D-2): logout() latches the sign-out first, before it waits for
+     * a refresh already on the wire (MR-2532), so a 401 meanwhile does not
+     * queue a refresh of its own behind that one.
+     */
+    @Test
+    fun `logout latches the sign-out before it waits for a refresh on the wire`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.clearAll() } answers { access = null; refresh = null }
+        every { tokenManager.setTokens(any(), any()) } answers { access = firstArg(); refresh = secondArg() }
+        coEvery { api.logout() } returns Response.success(Unit)
+        val answer = CompletableDeferred<Unit>()
+        coEvery { api.refreshToken(any()) } coAnswers {
+            answer.await()
+            Response.success(RefreshResponse(accessToken = "rotated_access", refreshToken = "rotated_refresh", expiresIn = 3600))
+        }
+
+        val onTheWire = async { repository.refreshToken("old_access") }
+        runCurrent()
+        val signOut = launch { repository.logout() }
+        runCurrent()
+        val meanwhile = async { repository.refreshToken() }
+        runCurrent()
+
+        assertTrue("a refresh asked for during the sign-out queued behind the one on the wire", meanwhile.isCompleted)
+        assertEquals(RefreshOutcome.TRANSIENT, meanwhile.await())
+        answer.complete(Unit)
+        assertEquals(RefreshOutcome.SUCCESS, onTheWire.await())
+        signOut.join()
+        coVerify(exactly = 1) { api.refreshToken(any()) }
+        coVerify(exactly = 1) { api.logout() }
+        assertNull(refresh)
     }
 
     /**
@@ -1289,12 +1514,16 @@ class BirdoRepositoryTest {
         coEvery { tokenManager.getRefreshToken() } returns "dead_refresh"
         val unauthorized = "Unauthorized".toResponseBody("text/plain".toMediaType())
         coEvery { api.logout() } returns Response.error(401, unauthorized)
-        coEvery { api.refreshToken(any()) } returns Response.error(401, unauthorized)
+        coEvery { api.logoutWithRefreshToken(any()) } returns Response.error(401, unauthorized)
 
         repository.logout()
 
+        // MR-2532: the bearer's 401 sends the refresh token ONCE to /auth/logout,
+        // which refuses an unknown token without any reuse response; nothing
+        // goes to /auth/refresh, and nothing is sent again.
         coVerify(exactly = 1) { api.logout() }
-        coVerify(exactly = 1) { api.refreshToken(any()) }
+        coVerify(exactly = 1) { api.logoutWithRefreshToken(RefreshRequest("dead_refresh")) }
+        coVerify(exactly = 0) { api.refreshToken(any()) }
     }
 
     /**
@@ -1352,6 +1581,68 @@ class BirdoRepositoryTest {
             currentTime - startedAt,
         )
         verify(exactly = 1) { tokenManager.clearAll() }
+    }
+
+    /**
+     * SIGNOUT-NONCANCELLABLE-MUST-STAY (review of #702): the caller of
+     * logout() can be cancelled during the server half, which waits up to
+     * [BirdoRepository.LOGOUT_SERVER_CALL_TIMEOUT_MS]. AuthViewModel.logout()
+     * runs it in its viewModelScope, cleared when the activity finishes. The
+     * local sign-out must still run: logout() latched the repository first
+     * (MR-2613), and only a sign-in clears that latch. A sign-out that stopped
+     * here left the tokens stored and every refresh answering "temporarily
+     * unavailable" until the next sign-in. Until this row the local sign-out
+     * ran only because the catch around the server half also swallowed the
+     * CancellationException; narrow that catch and it was gone.
+     */
+    @Test
+    fun `a sign-out cancelled during its server half still signs out locally`() = runTest {
+        var access: String? = "old_access"
+        var refresh: String? = "old_refresh"
+        every { tokenManager.getAccessToken() } answers { access }
+        every { tokenManager.getRefreshToken() } answers { refresh }
+        every { tokenManager.clearAll() } answers { access = null; refresh = null }
+        val onTheWire = CompletableDeferred<Unit>()
+        coEvery { api.logout() } coAnswers {
+            onTheWire.complete(Unit)
+            awaitCancellation()
+        }
+
+        val signOut = launch { repository.logout() }
+        onTheWire.await()
+        signOut.cancel()
+        signOut.join()
+
+        assertEquals("the caller's cancel, not the time box", 0L, currentTime)
+        verify(exactly = 1) { tokenManager.clearAll() }
+        verify(exactly = 1) { deviceInfoProvider.forgetPostQuantumKeypair() }
+        assertNull(refresh)
+    }
+
+    /**
+     * ...and the caller's cancellation still reaches it. The local sign-out
+     * no longer depends on the catch around the server half swallowing the
+     * CancellationException, which also broke structured concurrency: the
+     * caller's next step ran in a coroutine that was already cancelled.
+     */
+    @Test
+    fun `a sign-out cancelled during its server half passes the cancellation on`() = runTest {
+        val onTheWire = CompletableDeferred<Unit>()
+        coEvery { api.logout() } coAnswers {
+            onTheWire.complete(Unit)
+            awaitCancellation()
+        }
+        var nextStepRan = false
+
+        val signOut = launch {
+            repository.logout()
+            nextStepRan = true
+        }
+        onTheWire.await()
+        signOut.cancel()
+        signOut.join()
+
+        assertFalse("the caller's cancellation is not swallowed", nextStepRan)
     }
 
     // ── Delete Account ──────────────────────────────────────────

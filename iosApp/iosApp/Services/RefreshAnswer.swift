@@ -240,12 +240,23 @@ actor RefreshCoordinator {
     private(set) var joined = 0
     /// The error a held refresh throws, given the status it reports.
     private let heldError: @Sendable (Int) -> any Error
+    /// MR-2613 (D-2, review of #475 / #666): a sign-out has begun
+    /// (`beginSignOut`), and no sign-in since (`endSignOut`). While it is set
+    /// no refresh is sent, joined or owed.
+    private(set) var signingOut = false
 
     init(heldError: @escaping @Sendable (Int) -> any Error) {
         self.heldError = heldError
     }
 
     func refresh(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        // MR-2613 (D-2): during a sign-out nothing refreshes, and nobody waits
+        // on a refresh already on the wire either: the session is the
+        // sign-out's to end. `CancellationError` is transient, so
+        // `logoutIfUnauthorized` ignores it and the caller ends nothing.
+        if signingOut {
+            throw CancellationError()
+        }
         if let task = inFlight {
             joined += 1
             try await task.value
@@ -305,6 +316,129 @@ actor RefreshCoordinator {
     /// MR-1771 / MR-2500: whether the app coming to the foreground should
     /// retry: a refresh is owed, none is in flight, and the wait is over.
     func retryIsDue() -> Bool {
-        inFlight == nil && holdOff.retryIsDue(now: Date())
+        !signingOut && inFlight == nil && holdOff.retryIsDue(now: Date())
+    }
+
+    /// MR-2613 (D-2): the sign-out has begun (`APIClient.beginSignOut`, the
+    /// first step of `VpnViewModel.disconnectForSignOut`). A refresh already
+    /// on the wire still finishes: the server has consumed the token it
+    /// presented, and the keychain's fence decides what is kept (#671).
+    func beginSignOut() {
+        signingOut = true
+    }
+
+    /// MR-2613 (D-2): a sign-in stored a new session (`APIClient.beginSession`).
+    /// Nothing else ends the latch: nothing calls a sign-out off.
+    func endSignOut() {
+        signingOut = false
+    }
+}
+
+// MARK: - MR-2532: a sign-out never refreshes
+
+/// The tokens a sign-out ends on the server, read before the keychain wipe.
+struct SignOutTokens: Sendable {
+    let accessToken: String?
+    let refreshToken: String?
+}
+
+/// MR-2613 (D-3, review of #666): the sign-out's peer release, as
+/// `VpnViewModel.disconnectForSignOut` hands it to
+/// `AuthViewModel.logout(releasing:)`: the session's key id and the access
+/// token read before the wipe. The logout sends it and then the server half
+/// in ONE task, so the bearer sign-out cannot revoke the session under the
+/// release. Its bearer never prints (CredentialRedactingModels.swift).
+struct SignOutRelease: Sendable, Equatable {
+    let keyId: String
+    let bearer: String?
+}
+
+/// MR-2532 [SIGNOUT-DURING-REFRESH-HOLD], owner decision 2026-11-20 (option
+/// a): POST /auth/logout also takes the REFRESH token, in the body as
+/// /auth/refresh takes it, and the server revokes exactly that session,
+/// issuing nothing (birdo-web). A sign-out NEVER refreshes: a refresh held by
+/// a 429 or a backoff cannot run, and one sent only to log out risks the
+/// reuse response (a token a racing refresh already presented revokes every
+/// session of the account past the server's 30 s rotation grace).
+///
+/// So the sign-out sends the bearer only while the access token is usable,
+/// and the refresh token otherwise, or when the bearer is answered 401. A
+/// refresh hold changes nothing here: with a usable access token the bearer
+/// ends the session, and without one the refresh token does. Android:
+/// `BirdoRepository.endServerSession`. The requests are APIClient's
+/// (`signOut`); this decides them, Foundation-only so RefreshAnswerTests and
+/// SignOutRevocationTests can pin it.
+enum SignOutRevocation {
+    /// An access token this close to its `exp` is not presented: it may
+    /// expire on the way. Android `TokenManager.ACCESS_TOKEN_SKEW_SECONDS`.
+    static let accessTokenSkew: TimeInterval = 30
+
+    enum Plan: Equatable, Sendable {
+        /// The bearer first; the refresh token follows only if it is answered 401.
+        case bearerThenRefreshTokenOn401
+        /// The refresh token at once: the access token cannot be presented.
+        case refreshToken
+        /// Nothing the server could act on.
+        case nothing
+    }
+
+    static func plan(for tokens: SignOutTokens, now: Date) -> Plan {
+        if let access = tokens.accessToken, accessTokenUsable(access, now: now) {
+            return .bearerThenRefreshTokenOn401
+        }
+        return (tokens.refreshToken ?? "").isEmpty ? .nothing : .refreshToken
+    }
+
+    /// After the bearer's answer: only a 401 says it could not end the
+    /// session. Any other answer, or none, ends the sign-out's server half.
+    static func refreshTokenAfterBearer(status: Int?, hasRefreshToken: Bool) -> Bool {
+        status == 401 && hasRefreshToken
+    }
+
+    /// The JWT's `exp` is more than `accessTokenSkew` after `now`. A token
+    /// whose payload or `exp` cannot be read is not usable.
+    static func accessTokenUsable(_ jwt: String, now: Date) -> Bool {
+        let segments = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard segments.count == 3 else { return false }
+        var payload = String(segments[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 { payload += "=" }
+        guard let data = Data(base64Encoded: payload),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = (object["exp"] as? NSNumber)?.doubleValue else {
+            return false
+        }
+        return exp - now.timeIntervalSince1970 > accessTokenSkew
+    }
+
+    /// MR-2532, owner decision 2026-11-24: the sign-out's peer release is
+    /// sent only with an access token that is still usable, never through a
+    /// refresh. Otherwise the server's stale-connection sweep frees the slot.
+    static func releasesPeer(bearer: String?, now: Date) -> Bool {
+        guard let bearer else { return false }
+        return accessTokenUsable(bearer, now: now)
+    }
+
+    /// The sign-out's peer release never holds the sign-out longer than this
+    /// (review of #666, M3; Android `SIGN_OUT_RELEASE_TIMEOUT_MS`).
+    static let peerReleaseTimeout: TimeInterval = 10
+
+    /// MR-2613 (D-3, review of #666): runs `work` for at most `seconds` in
+    /// all, then cancels it and returns. `URLRequest.timeoutInterval` is an
+    /// idle timeout (the longest gap between bytes), so a release whose bytes
+    /// trickle in, or one stuck connecting, could run to the session's 60 s
+    /// resource timeout; this is the total. `work` must stop when cancelled,
+    /// as `URLSession.data(for:)` does: the group waits for it to end.
+    static func bounded(_ seconds: TimeInterval, _ work: @escaping @Sendable () async -> Void) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work() }
+            group.addTask {
+                _ = try? await Task.sleep(nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
+            }
+            // Whichever ends first: the work, or the bound.
+            _ = await group.next()
+            group.cancelAll()
+        }
     }
 }
