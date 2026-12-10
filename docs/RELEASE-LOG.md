@@ -1,7 +1,7 @@
 # Release log: process deviations
 
 This log records times a release reached a channel ahead of the release rules. These are not
-personal-data breaches; those go to the breach register (birdo-infra `deploy/INCIDENT-RESPONSE.md` §8).
+personal-data breaches; those go to the breach register (the private incident-response runbook).
 
 The Android rule (2026-10-01): GitHub "Latest" is the newest build that Google Play's production track
 shows at 100%. Until then a GitHub release stays a prerelease, so GitHub Latest, the F-Droid repo and the
