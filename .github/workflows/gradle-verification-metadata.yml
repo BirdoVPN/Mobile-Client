@@ -141,11 +141,15 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.gradle != 'false' }}
     runs-on: ubuntu-24.04
     # A run takes 17-25 min. The retries below (MR-2856) can try each of the
-    # three writes 3 times and wait 300 + 600 s before the second and third:
-    # 4 min of setup + 3 x 21 min of writes (the longest seen) + 3 x 15 min
-    # of waits = 112 min. gradlew-retry-transient-test.sh checks this sum
-    # against the number here, and the Windows job's (MR-2880).
-    timeout-minutes: 120
+    # three writes 3 times and wait 300 + 600 s before the second and third.
+    # A try that fails on a refusal first lets Gradle retry the request for
+    # up to 254 s (gradle.properties: 8 tries, from 2 s, doubling; MR-2919):
+    # 4 min of setup + 3 tries x (21 min of writes, the longest seen, + 3 x
+    # 254 s) + 3 x 15 min of waits = 151 min. gradlew-retry-transient-test.sh
+    # checks this sum against the number here, and the Windows job's
+    # (MR-2880). Past the limit the job fails; it never passes with a
+    # partial file.
+    timeout-minutes: 160
     permissions:
       contents: read
     steps:
@@ -292,7 +296,8 @@ jobs:
     name: Add (Windows)
     needs: linux
     runs-on: windows-2025
-    # With the retries: 1 min of setup + 3 x 3 min + 15 min of waits = 25 min
+    # With the retries, and Gradle's own before each failed try (MR-2919):
+    # 1 min of setup + 3 x (3 min + 254 s) + 15 min of waits = 38 min
     # (checked by gradlew-retry-transient-test.sh, MR-2880).
     timeout-minutes: 40
     permissions:

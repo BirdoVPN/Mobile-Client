@@ -14,7 +14,13 @@ that off, and before this check none of the required checks would notice:
     parameter's dependencyVerificationMode set by a build or init script;
   * --write-verification-metadata (or -M) outside the workflow that writes
     the file: a writing build records what it downloads instead of checking;
-  * -F or -M held by a variable that a Gradle command expands (MR-2879).
+  * -F or -M held by a variable that a Gradle command expands (MR-2879);
+  * a command that deletes, moves or rewrites gradle/verification-metadata.xml
+    outside the workflow that writes it (MR-2918): rm, mv, unlink, truncate,
+    tee, git rm/mv/checkout/restore, sed -i or perl -i, PowerShell's
+    Remove-Item and its kind, a > or >> redirection onto it, or cp, install,
+    ln or Copy-Item with it as the last word; named outright or through a
+    variable that holds its name.
 
 Every tracked file is read except Markdown (prose; nothing runs it) and this
 check's own two files. Whole-line comments are skipped ('#' in YAML, shell,
@@ -30,21 +36,35 @@ the words: -Dorg.gradle.dependency."verification"=off is the property and
 or reads a variable that does. It counts on any Gradle command that expands
 it: a shell variable or bash array in its own file (one exported or written
 to $GITHUB_ENV everywhere), a YAML key under env: ($NAME, ${{ env.NAME }}),
-under with: (${{ inputs.NAME }}) or under matrix: (${{ matrix.NAME }}).
+under with: (${{ inputs.NAME }}) or under matrix: (${{ matrix.NAME }}), or
+an input's default: (a composite action's, workflow_call's or
+workflow_dispatch's; MR-2918).
+
+A command is read as the shell gets it (MR-2918): lines continued with \\,
+or with a PowerShell ` or a cmd ^ after a space, are one command; YAML's
+folded lines (a > block, or a plain or quoted value continued on
+more-indented lines) are one line; and a ;, &, |, && or || ends a command
+only outside quotes, never the & of a redirection (2>&1, &>). The wrapper
+counts as Gradle however it is started: ./gradlew, gradle, .\\gradlew.bat,
+.\\gradlew, or a path ending in either (/ or \\).
 
 Not seen (a reviewer still reads these): a flag put together while the job
 runs (from pieces, a file, a command's output, eval, read or mapfile); one
-held by a repository or organisation variable, a workflow_dispatch input's
-default, a step output or a YAML list written one item per line; one passed
-through a shell function, an alias, "$@" or set --, or to Gradle started
-through a variable; a Gradle command built by a program (a Python or Kotlin
-argument list); and escapes other than shell quoting (YAML's or Kotlin's
-"\\u0061").
+held by a repository or organisation variable, a step output or a YAML list
+written one item per line; one passed through a shell function, an alias,
+"$@" or set --, or to Gradle started through a variable; a Gradle command
+built by a program (a Python or Kotlin argument list); escapes other than
+shell quoting (YAML's or Kotlin's "\\u0061"); and, for the metadata file, a
+program that deletes or writes it (Python, Kotlin, a script fed to sed -f),
+a path put together from pieces or matched by a glob (gradle/*.xml), or the
+gradle directory removed as a whole.
 
 ONE exception, matched to the exact line: baseline-profile.yml records the
 monthly profile with --dependency-verification lenient, because it runs a
 Gradle Managed Device that the writer workflow cannot run (see that file and
 BUILD-INSTRUCTIONS.md). Its cache is read-only and nothing it builds ships.
+And one for the metadata file: gradle-cache-write-test.sh renames it inside
+the throwaway repository the self-test builds, never in the checkout.
 
 Android CI's Lint Check (a required check) runs this file as the pull
 request's BASE commit has it, as well as the pull request's own copy (MR-2437's
@@ -76,6 +96,12 @@ ALLOWED_MODE_LINES = {
     (".github/workflows/baseline-profile.yml",
      "./gradlew :app:generateReleaseBaselineProfile --no-daemon --dependency-verification lenient \\"),
 }
+# (path, the line with surrounding whitespace removed): the only places outside
+# the writer workflow that may delete, move or rewrite the metadata file.
+ALLOWED_METADATA_EDIT_LINES = {
+    (".github/scripts/gradle-cache-write-test.sh",
+     'git_ -C "$repo" mv gradle/verification-metadata.xml docs/verification-metadata.xml'),
+}
 
 PROPERTY = re.compile(r"org\.gradle\.dependency\.verification(?![\w.])")
 MODE_FLAG = re.compile(r"--dependency-verification\b")
@@ -83,11 +109,26 @@ WRITE_FLAG = re.compile(r"--write-verification-metadata\b")
 API = re.compile(r"disableDependencyVerification|[Dd]ependencyVerificationMode")
 # .github/scripts/gradlew-offline-first.sh and gradlew-retry-transient.sh
 # (MR-2856) pass their arguments to ./gradlew unchanged, so a flag given to
-# either is a flag given to Gradle.
+# either is a flag given to Gradle. PowerShell and cmd start the wrapper as
+# .\gradlew.bat or .\gradlew (MR-2918).
 GRADLE_COMMAND = re.compile(
-    r"(?:^|[\s(\"'])(?:\S*/)?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh|gradlew-retry-transient\.sh)[\"']?(?=\s|$)")
+    r"(?:^|[\s(\"'])(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh|gradlew-retry-transient\.sh)[\"']?(?=\s|$)")
 SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
-SEGMENT_SPLIT = re.compile(r"\|\||&&|[|;&]")
+# A line continued with \ (shell), or with ` or ^ after a space (PowerShell,
+# cmd; MR-2918).
+CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
+
+# MR-2918: what deletes, moves or rewrites the metadata file. EDIT_COMMAND
+# changes every file it names; COPY_COMMAND only its last word; a redirection
+# (or dd's of=) the file it points at.
+METADATA_NAME = re.compile(r"verification-metadata\.xml")
+EDIT_COMMAND = re.compile(
+    r"(?:^|[\s(`])(?:rm|unlink|truncate|shred|mv|tee|del|erase|move|ren|rename|Remove-Item|Move-Item|"
+    r"Rename-Item|Clear-Content|Set-Content|Add-Content|Out-File)(?=\s|$)"
+    r"|(?:^|[\s(`])git\s(?:.*\s)?(?:rm|mv|checkout|restore|update-index)(?=\s|$)"
+    r"|(?:^|[\s(`])(?:sed|perl)\s(?:.*\s)?(?:-[A-Za-z]*i\S*|--in-place\S*)(?=\s|$)", re.IGNORECASE)
+COPY_COMMAND = re.compile(r"(?:^|[\s(`])(?:cp|install|ln|Copy-Item|copy|xcopy|robocopy)(?=\s|$)", re.IGNORECASE)
+REDIRECT_TARGET = re.compile(r"(?:>>?|>\||\bof=)\s*(\S+)")
 
 # MR-2879. The shell removes quotes and backslashes before Gradle sees a word,
 # so -Dorg.gradle.dependency."verification"=off is the property: every check
@@ -102,6 +143,7 @@ SHELL_QUOTING = re.compile(r"[\"'\\]")
 ASSIGNMENT = re.compile(r"(?:^|(?<=[\s;&|(\"']))([A-Za-z_]\w*)(?:\[[^\]]*\])?\+?=")
 EXPORTED = re.compile(r"(?:^|[\s;&|(])(?:export|(?:declare|typeset)\s+-\w*x\w*)\s")
 YAML_KEY = re.compile(r"(?:^\s*(?:-\s+)?|[{,]\s*)([A-Za-z_][\w-]*)[ \t]*:(?=\s|$)")
+YAML_BLOCK_KEY = re.compile(r"^\s*(?:-\s+)?([A-Za-z_][\w.-]*)[ \t]*:(?=\s|$)")
 FLOW_VALUE = re.compile(r"(?:\"[^\"]*\"|'[^']*'|[^,}])*")
 YAML_SCOPES = {"env": "env", "with": "inputs", "matrix": "matrix", "include": "matrix"}
 # -F or -M as a word of a value (read with quotes and $(...) removed: what a
@@ -184,14 +226,14 @@ def _code_lines(path: str, text: str) -> list[tuple[int, str]]:
 
 
 def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Backslash-continued shell lines joined into one command line."""
+    """Continued lines (\\, or ` or ^ after a space) joined into one command line."""
     joined: list[tuple[int, str]] = []
     pending: tuple[int, str] | None = None
     for number, line in lines:
         if pending is not None:
             number, line = pending[0], pending[1] + " " + line.strip()
         stripped = line.rstrip()
-        if stripped.endswith("\\"):
+        if CONTINUATION.search(stripped):
             pending = (number, stripped[:-1])
         else:
             pending = None
@@ -199,6 +241,29 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     if pending is not None:
         joined.append(pending)
     return joined
+
+
+def _segments(command: str) -> list[str]:
+    """command cut at ;, &, |, && and || outside quotes (MR-2918). The & of a
+    redirection (2>&1, >&2, &>, &>>) cuts nothing."""
+    out, quote, start, i = [], "", 0, 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == quote:
+                quote = ""
+            elif c == "\\" and quote == '"':
+                i += 1
+        elif c in "\"'":
+            quote = c
+        elif c == "\\":
+            i += 1
+        elif c in ";|&" and not (c == "&" and ((i and command[i - 1] in "<>") or command[i + 1:i + 2] == ">")):
+            out.append(command[start:i])
+            start = i + 1
+        i += 1
+    out.append(command[start:])
+    return out
 
 
 def _unquoted(text: str) -> str:
@@ -297,6 +362,7 @@ def _yaml_values(path: str, text: str) -> list[tuple[int, Variable, str]]:
         block_key = None
         for m in YAML_KEY.finditer(line):
             column, key = m.start(1), m.group(1)
+            name = key
             if line[m.start()] in "{,":
                 parent = block_key or (parents[-1][1] if parents else None)
                 value = FLOW_VALUE.match(line, m.end()).group(0)
@@ -305,6 +371,10 @@ def _yaml_values(path: str, text: str) -> list[tuple[int, Variable, str]]:
                 while parents and parents[-1][0] >= column:
                     parents.pop()
                 parent = parents[-1][1] if parents else None
+                if key == "default" and len(parents) >= 2 and parents[-2][1] == "inputs":
+                    # MR-2918: inputs: NAME: default: VALUE is ${{ inputs.NAME }}
+                    # whenever the caller passes none.
+                    parent, name = "with", parents[-1][1]
                 rest = line[m.end():].strip()
                 if rest[:1] not in ("\"", "'"):
                     rest = re.sub(r"(?:^|\s)#.*", "", rest)
@@ -319,7 +389,39 @@ def _yaml_values(path: str, text: str) -> list[tuple[int, Variable, str]]:
                 value = " ".join(body if rest[0] in "|>" else [rest] + body)
             scope = YAML_SCOPES.get(parent or "")
             if scope:
-                found.append((number, ((scope, path) if scope == "matrix" else (scope,), key), value))
+                found.append((number, ((scope, path) if scope == "matrix" else (scope,), name), value))
+    return found
+
+
+def _yaml_folded(text: str) -> list[tuple[int, str]]:
+    """(line number, text) for the lines YAML folds into one (MR-2918): each
+    paragraph of a > block, and a plain or quoted value continued on
+    more-indented lines."""
+    lines = text.splitlines()
+    found = []
+    i = 0
+    while i < len(lines):
+        line, number, i = lines[i], i + 1, i + 1
+        m = YAML_BLOCK_KEY.match(line)
+        if not m or line.lstrip().startswith("#"):
+            continue
+        column, rest = m.start(1), line[m.end():].strip()
+        start, body = i, []
+        while i < len(lines) and (not lines[i].strip() or len(lines[i]) - len(lines[i].lstrip()) > column):
+            body.append((i + 1, lines[i].strip()))
+            i += 1
+        if rest.startswith(">"):
+            paragraph: list[tuple[int, str]] = []
+            for n, b in body + [(0, "")]:
+                if b:
+                    paragraph.append((n, b))
+                elif paragraph:
+                    found.append((paragraph[0][0], " ".join(t for _, t in paragraph)))
+                    paragraph = []
+        elif rest and not rest.startswith(("|", "#")) and any(b for _, b in body):
+            found.append((number, " ".join([rest] + [b for _, b in body if b])))
+        elif not rest.startswith("|"):
+            i = start  # a mapping or a sequence: its own lines are read in turn
     return found
 
 
@@ -335,12 +437,19 @@ def _references(path: str, text: str) -> set[Variable]:
     return found
 
 
-def _flag_variables(values: list[tuple[str, int, Variable, str]]) -> dict[Variable, tuple[str, int]]:
-    """{variable: (path, line number)} for each variable that holds -F or -M,
-    itself or by reading another such variable."""
-    read = [(path, number, variable,
-             bool(VALUE_SHORT_FLAG.search(_unquoted(_defaults_apart(_without_substitutions(value))))),
-             _references(path, value))
+def _holds_short_flag(value: str) -> bool:
+    return bool(VALUE_SHORT_FLAG.search(_unquoted(_defaults_apart(_without_substitutions(value)))))
+
+
+def _holds_metadata_name(value: str) -> bool:
+    return bool(METADATA_NAME.search(_unquoted(_without_substitutions(value))))
+
+
+def _flag_variables(values: list[tuple[str, int, Variable, str]],
+                    holds=_holds_short_flag) -> dict[Variable, tuple[str, int]]:
+    """{variable: (path, line number)} for each variable whose value holds(),
+    itself or by reading another such variable: by default -F or -M."""
+    read = [(path, number, variable, holds(value), _references(path, value))
             for path, number, variable, value in values]
     flagged: dict[Variable, tuple[str, int]] = {}
     changed = True
@@ -358,14 +467,16 @@ def check(root: str) -> tuple[list[str], int]:
     errors: list[str] = []
 
     def error(path: str, number: int, message: str) -> None:
-        errors.append(f"::error file={path},line={number}::{path}:{number} {message}. Dependency verification "
-                      "(MR-1794) stays on in every build; see scripts/check_dependency_verification_on.py.")
+        line = (f"::error file={path},line={number}::{path}:{number} {message}. Dependency verification "
+                "(MR-1794) stays on in every build; see scripts/check_dependency_verification_on.py.")
+        if line not in errors:  # a folded line is read on its own and folded
+            errors.append(line)
 
     if not os.path.isfile(os.path.join(root, METADATA)):
         errors.append(f"::error file={METADATA}::{METADATA} is missing. Without it Gradle verifies nothing; "
                       "restore it (gradle-verification-metadata.yml writes it).")
 
-    files: list[tuple[str, list[tuple[int, str]]]] = []
+    files: list[tuple[str, list[tuple[int, str]], list[tuple[int, str]]]] = []
     values: list[tuple[str, int, Variable, str]] = []
     for path in tracked_files(root):
         if path in OWN_FILES or path.lower().endswith(".md"):
@@ -379,15 +490,41 @@ def check(root: str) -> tuple[list[str], int]:
             continue
         text = data.decode("latin-1" if path.endswith(".properties") else "utf-8", "replace")
         lines = _code_lines(path, text)
-        files.append((path, lines))
+        folded = _yaml_folded(text) if path.endswith((".yml", ".yaml")) else []
+        files.append((path, lines, folded))
         if not path.endswith(".properties"):
             values += [(path, *found) for found in _shell_values(path, lines)]
         if path.endswith((".yml", ".yaml")):
             values += [(path, *found) for found in _yaml_values(path, text)]
     flagged = _flag_variables(values)
+    metadata_names = _flag_variables(values, _holds_metadata_name)
+
+    def names_metadata(path: str, text: str) -> tuple[bool, str]:
+        """Whether text names the metadata file, and ' (through $NAME, set at
+        path:line)' when a variable does."""
+        if METADATA_NAME.search(text):
+            return True, ""
+        for variable in sorted(_references(path, text) & metadata_names.keys(), key=lambda v: (v[1], v[0])):
+            return True, " (through $%s, set at %s:%d)" % (variable[1], *metadata_names[variable])
+        return False, ""
+
+    def edits_metadata(path: str, segment: str) -> tuple[bool, str]:
+        forms = (segment, _unquoted(segment))
+        if any(EDIT_COMMAND.search(form) for form in forms):
+            hit = names_metadata(path, segment)
+            if hit[0]:
+                return hit
+        for target in REDIRECT_TARGET.findall(segment):
+            hit = names_metadata(path, target)
+            if hit[0]:
+                return hit
+        words = segment.split()
+        if words and any(COPY_COMMAND.search(form) for form in forms):
+            return names_metadata(path, words[-1])
+        return False, ""
 
     allowed_seen: set[tuple[str, str]] = set()
-    for path, lines in files:
+    for path, lines, folded in files:
         properties = path.endswith(".properties")
         for number, line in lines:
             forms = (line,) if properties else (line, _unquoted(line))
@@ -406,10 +543,17 @@ def check(root: str) -> tuple[list[str], int]:
                 else:
                     error(path, number, "passes --dependency-verification (only baseline-profile.yml's "
                           "recording line may, and only once)")
-        for number, command in _logical_commands(lines):
+        for number, command in _logical_commands(lines) + folded:
+            if path != WRITER and (path, command.strip()) not in ALLOWED_METADATA_EDIT_LINES:
+                for segment in _segments(EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)):
+                    edits, through = edits_metadata(path, segment)
+                    if edits:
+                        error(path, number, f"deletes, moves or edits {METADATA}{through}: the builds after it "
+                              f"verify against something else or nothing (only {WRITER}, which writes it, may)")
+                        break
             # A ${{ }} expression may hold || (a default): keep it in one segment.
             command = EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)
-            for segment in SEGMENT_SPLIT.split(command):
+            for segment in _segments(command):
                 if not properties:
                     segment = _defaults_apart(segment)
                 forms = (segment,) if properties else (segment, _unquoted(segment))
