@@ -2,17 +2,21 @@
 #
 # Self-test for .github/scripts/gradlew-retry-transient.sh, run by Lint
 # Check's "CI gate self-tests". A stub ./gradlew answers each call from the
-# case's script of answers, and a stub sleep records the waits; nothing
-# touches the network, a real Gradle or the clock.
+# case's script of answers, and a stub sleep, first on PATH, records the
+# waits; nothing touches the network, a real Gradle or the clock. Last, each
+# writer job's timeout in gradle-verification-metadata.yml is checked against
+# the longest the retries can make it run.
 #
 # shellcheck disable=SC2016,SC2034 # each check is a single-quoted string that
 # check() evals; rc, calls and waits are set by run() and read there
 set -uo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/gradlew-retry-transient.sh"
+workflow="$(cd "$(dirname "$0")/../workflows" && pwd)/gradle-verification-metadata.yml"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
+unset GRADLE_RETRY_SLEEP
 
 check() { # <description> <command...>
   local what="$1"; shift
@@ -33,11 +37,12 @@ n=$(wc -l <"$WORK/calls.log" | tr -d ' ')
 exit "$(cat "$WORK/ans/$n.rc" 2>/dev/null || echo 0)"
 STUB
 chmod +x "$work/gradlew"
-cat >"$work/fake-sleep" <<'STUB'
+mkdir -p "$work/bin"
+cat >"$work/bin/sleep" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$WORK/waits.log"
 STUB
-chmod +x "$work/fake-sleep"
+chmod +x "$work/bin/sleep"
 
 failure() { # <what went wrong text>
   printf 'FAILURE: Build failed with an exception.\n\n* What went wrong:\n%s\n\n* Try:\n> Run with --stacktrace option to get the stack trace.\n\nBUILD FAILED in 5m 54s\n' "$1"
@@ -83,7 +88,7 @@ new_case() {
 run() { # [GRADLE_RETRY_WAITS value; unset when absent]
   (
     cd "$work" || exit 99
-    export WORK="$work" GRADLE_RETRY_SLEEP="$work/fake-sleep" TMPDIR="$work"
+    export WORK="$work" PATH="$work/bin:$PATH" TMPDIR="$work"
     if [ "$#" -gt 0 ]; then export GRADLE_RETRY_WAITS="$1"; else unset GRADLE_RETRY_WAITS; fi
     bash "$script" "${ARGS[@]}" >"$work/out.log" 2>&1
   )
@@ -172,6 +177,45 @@ new_case; answer 1 1 "" "$refused_429"; answer 2 0
 run
 check "arguments with a space and a glob reach every try unchanged" \
   eval '[ "$(cat "$work/calls.log")" = "$(printf "%s\n%s" "[:app:x][-Pa=b c][-Pglob=*]" "[:app:x][-Pa=b c][-Pglob=*]")" ]'
+
+# MR-2880: the wait is sleep, found on PATH like every other command. A
+# command named in the environment (GRADLE_RETRY_SLEEP was the self-test's
+# hook) never runs.
+cat >"$work/planted" <<'STUB'
+#!/usr/bin/env bash
+: >"$WORK/planted.ran"
+STUB
+chmod +x "$work/planted"
+new_case; rm -f "$work/planted.ran"; answer 1 1 "" "$refused_429"; answer 2 0
+export GRADLE_RETRY_SLEEP="$work/planted"
+run
+unset GRADLE_RETRY_SLEEP
+check "GRADLE_RETRY_SLEEP names a command: it never runs, and sleep waits the 300 s" \
+  eval '[ ! -e "$work/planted.ran" ] && [ "$rc" -eq 0 ] && [ "$calls" -eq 2 ] && [ "$waits" = 300 ]'
+
+# MR-2880: each writer job's timeout-minutes covers the longest the retries
+# can make it run: its setup, every write tried the full number of times at
+# the longest the job's writes have taken together, and every wait. Longest
+# seen (runs 47583905682, 47586141027 and 47736198549): Linux, 4 min before
+# the write step and 21 min for its three writes; Windows, 1 min and 3 min.
+read -r -a default_waits <<<"$(sed -n 's/.*GRADLE_RETRY_WAITS-\([0-9 ]*\)}.*/\1/p' "$script" | head -n 1)"
+check "the script's default waits are read" eval '[ "${#default_waits[@]}" -gt 0 ]'
+wait_s=0
+for w in ${default_waits[@]+"${default_waits[@]}"}; do wait_s=$((wait_s + w)); done
+tries=$(( ${#default_waits[@]} + 1 ))
+job_lines() { # <job id>: that job's lines of the workflow
+  awk -v job="$1" '$0 ~ "^  " job ":" { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { on = 0 } on' "$workflow"
+}
+timeout_covers() { # <job id> <setup minutes> <minutes of all its writes together>
+  local timeout writes need
+  timeout=$(job_lines "$1" | sed -n 's/^    timeout-minutes: *\([0-9][0-9]*\).*/\1/p')
+  writes=$(job_lines "$1" | grep -cE '^[[:space:]]*(run: )?bash \.github/scripts/gradlew-retry-transient\.sh ')
+  need=$(( $2 + tries * $3 + writes * wait_s / 60 ))
+  check "$1: timeout-minutes ${timeout:-?} covers $2 min of setup + $tries tries x $3 min of writes + $writes x $((wait_s / 60)) min of waits = $need min" \
+    eval '[ -n "$timeout" ] && [ "$writes" -gt 0 ] && [ "$timeout" -ge "$need" ]'
+}
+timeout_covers linux 4 21
+timeout_covers windows 1 3
 
 if [ "$fails" -ne 0 ]; then
   echo "::error::gradlew-retry-transient-test: $fails check(s) failed"
