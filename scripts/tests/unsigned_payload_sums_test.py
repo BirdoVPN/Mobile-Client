@@ -18,6 +18,12 @@ rule is shown on synthetic archives:
   - buildinfo takes the build-tools and platform it records from
     app/build.gradle.kts (buildToolsVersion, compileSdk, compileSdkMinor), the
     one source of truth, never from a copy in the script
+  - `both` writes BUILDINFO.txt and then the sums, and leaves neither file when
+    either fails, so the sums never ship without BUILDINFO's labels (MR-2922)
+  - a properties or Gradle file that is not UTF-8 costs a field, never the file
+  - BUILDINFO keeps only the JVM's version banner: what `java -version` prints
+    for JAVA_TOOL_OPTIONS and the like is never published (MR-2922)
+  - the release job runs `both`, after its keystore is removed (MR-2922)
 Run: python3 scripts/tests/unsigned_payload_sums_test.py
 """
 from __future__ import annotations
@@ -30,6 +36,7 @@ import io
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -226,6 +233,123 @@ class Test(unittest.TestCase):
         build_tools, platform = ups.gradle_sdk_pins(os.path.join(ROOT, "app", "build.gradle.kts"))
         self.assertRegex(build_tools, r"^\d+\.\d+\.\d+$")
         self.assertRegex(platform, r"^android-\d+(\.\d+)?$")
+
+    # -- MR-2922 ----------------------------------------------------------
+
+    def both(self, *files: str, label: str = "android") -> int:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return ups.main(["x", "both", label, self.p("UNSIGNED-SHA256SUMS.txt"), self.p("BUILDINFO.txt"), *files])
+
+    def test_both_writes_buildinfo_and_the_sums(self):
+        so = self.p("librosenpass_jni.so")
+        with open(so, "wb") as f:
+            f.write(b"elf")
+        self.assertEqual(self.both(f"jniLibs/arm64-v8a/librosenpass_jni.so={so}"), 0)
+        self.assertEqual(read_text(self.p("UNSIGNED-SHA256SUMS.txt")),
+                         f"{hashlib.sha256(b'elf').hexdigest()}  android/jniLibs/arm64-v8a/librosenpass_jni.so\n")
+        info = read_text(self.p("BUILDINFO.txt")).splitlines()
+        self.assertEqual(info[0], "[android]")
+        self.assertTrue(any(l.startswith("not_expected_to_match_yet=android/*.apk ") for l in info), info)
+
+    def test_both_leaves_neither_file_when_either_fails(self):
+        # Before MR-2922 the release ran sums, then buildinfo: a buildinfo
+        # failure shipped UNSIGNED-SHA256SUMS.txt without the labels that say
+        # which of its lines a rebuild is not expected to match yet.
+        so = self.p("a.so")
+        with open(so, "wb") as f:
+            f.write(b"x")
+        sums, info = self.p("UNSIGNED-SHA256SUMS.txt"), self.p("BUILDINFO.txt")
+        cases = {
+            "buildinfo raises": (mock.patch.object(ups, "gradle_sdk_pins", side_effect=RuntimeError("boom")),
+                                 [f"n.so={so}"]),
+            "sums refused after buildinfo": (contextlib.nullcontext(), [self.p("missing.so")]),
+            "no file to sum": (contextlib.nullcontext(), []),
+        }
+        for why, (patch, files) in cases.items():
+            with self.subTest(why):
+                write_text(sums, "stale sums from an earlier step\n")
+                write_text(info, "stale build info\n")
+                with patch:
+                    self.assertEqual(self.both(*files), 1)
+                self.assertFalse(os.path.exists(sums), "the sums file is left")
+                self.assertFalse(os.path.exists(info), "BUILDINFO.txt is left")
+        with self.subTest("BUILDINFO.txt cannot be written"):
+            write_text(sums, "stale sums from an earlier step\n")
+            if os.path.isfile(info):
+                os.remove(info)
+            os.mkdir(info)
+            self.assertEqual(self.both(f"n.so={so}"), 1)
+            self.assertFalse(os.path.exists(sums), "the sums file is left")
+
+    def test_a_file_that_is_not_utf8_costs_a_field_not_the_file(self):
+        # prop() caught only OSError: a stray byte in source.properties raised
+        # UnicodeDecodeError and took BUILDINFO.txt down with it.
+        ndk, root = self.p("27.3.13750724"), self.p("repo")
+        os.makedirs(ndk)
+        with open(os.path.join(ndk, "source.properties"), "wb") as f:
+            f.write(b"Pkg.Desc = Android NDK \xff\xfe\nPkg.Revision = 27.3.13750724\n")
+        gradle = os.path.join(root, "app", "build.gradle.kts")
+        os.makedirs(os.path.dirname(gradle))
+        with open(gradle, "wb") as f:
+            f.write(b"// \xff\n    buildToolsVersion = \"36.0.0\"\n    compileSdk = 37\n")
+        self.assertEqual(ups.gradle_sdk_pins(gradle), ("36.0.0", "android-37"))
+        lines = self.buildinfo_in(root, {"ANDROID_NDK_HOME": ndk})
+        self.assertIn("ndk=27.3.13750724 Pkg.Revision=27.3.13750724", lines)
+
+    JAVA_OUTPUT = (
+        "Picked up JAVA_TOOL_OPTIONS: -Dexample.value=MUST_NOT_BE_PUBLISHED\n"
+        "Picked up _JAVA_OPTIONS: -Dother.value=MUST_NOT_BE_PUBLISHED\n"
+        "NOTE: Picked up JDK_JAVA_OPTIONS: --add-opens=MUST_NOT_BE_PUBLISHED\n"
+        'openjdk version "17.0.13" 2024-10-15\n'
+        "OpenJDK Runtime Environment Temurin-17.0.13+11 (build 17.0.13+11)\n"
+        "OpenJDK 64-Bit Server VM warning: Ignoring option MUST_NOT_BE_PUBLISHED (build 1)\n"
+        "OpenJDK 64-Bit Server VM Temurin-17.0.13+11 (build 17.0.13+11, mixed mode, sharing)\n"
+    )
+    JAVA_BANNER = ('openjdk version "17.0.13" 2024-10-15 '
+                   "OpenJDK Runtime Environment Temurin-17.0.13+11 (build 17.0.13+11) "
+                   "OpenJDK 64-Bit Server VM Temurin-17.0.13+11 (build 17.0.13+11, mixed mode, sharing)")
+
+    def test_jvm_banner_drops_what_the_jvm_picked_up(self):
+        self.assertEqual(ups.jvm_banner(self.JAVA_OUTPUT), self.JAVA_BANNER)
+        self.assertEqual(ups.jvm_banner("Picked up JAVA_TOOL_OPTIONS: -Dx=y\n"), "unknown")
+        self.assertEqual(ups.jvm_banner(""), "unknown")
+
+    def test_buildinfo_publishes_no_jvm_option(self):
+        # BUILDINFO.txt is a release asset: log masking never reaches it, so a
+        # JAVA_TOOL_OPTIONS value (a secret one included) must not be copied in.
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "java":
+                return subprocess.CompletedProcess(cmd, 0, "", self.JAVA_OUTPUT)
+            return subprocess.CompletedProcess(cmd, 0, "tool 1.0\n", "")
+
+        with mock.patch.object(ups.subprocess, "run", fake_run):
+            lines = self.buildinfo_in(self.d, {"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main"})
+        text = "\n".join(lines)
+        self.assertNotIn("MUST_NOT_BE_PUBLISHED", text)
+        self.assertNotIn("Picked up", text)
+        self.assertIn(f"java={self.JAVA_BANNER}", lines)
+        # MR-2922 (d): BUILDINFO says which run made it; only a push to main or
+        # a release tag makes a reference a third party may compare with.
+        self.assertIn("ci_ref=push refs/heads/main", lines)
+
+    def test_the_release_job_runs_both_after_the_keystore_is_gone(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "android.yml"), encoding="utf-8") as fh:
+            release = fh.read().split("\n  release:\n", 1)[1].split("\n  draft-release:\n", 1)[0]
+        steps = release.split("\n      - name: ")[1:]
+        names = [s.split("\n", 1)[0] for s in steps]
+        step = "Unsigned-payload checksums and build info"
+        self.assertLess(names.index("Clean up keystore"), names.index(step),
+                        "the checksums step runs while the keystore is on disk")
+        run = steps[names.index(step)]
+        self.assertIn("python3 scripts/unsigned_payload_sums.py both android "
+                      "app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt "
+                      "app/build/release-artifacts/BUILDINFO.txt", run)
+        self.assertNotRegex(run, r"unsigned_payload_sums\.py (sums|buildinfo) ")
+        with open(os.path.join(ROOT, ".github", "workflows", "android-ci.yml"), encoding="utf-8") as fh:
+            ci = fh.read()
+        self.assertIn('python3 scripts/unsigned_payload_sums.py both reference-android '
+                      '"$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt"', ci)
+        self.assertNotRegex(ci, r"unsigned_payload_sums\.py (sums|buildinfo) ")
 
 
 if __name__ == "__main__":

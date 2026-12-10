@@ -1312,6 +1312,9 @@ jobs:
       # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
       # produce from the same commit (label reference-android). android.yml
       # publishes the release's own lines in UNSIGNED-SHA256SUMS.txt.
+      # MR-2922: only a push to main makes a reference. On a pull request this
+      # job builds GitHub's temporary merge commit with the pull request's own
+      # code; BUILDINFO's ci_ref names the event and ref, and the docs say so.
       - name: Unsigned-payload checksums (reference build) and their self-test
         run: |
           set -euo pipefail
@@ -1333,8 +1336,7 @@ jobs:
             rel=${so#app/build/intermediates/stripped_native_libs/release/*/out/lib/}
             args+=("stripped/$rel=$so")
           done
-          python3 scripts/unsigned_payload_sums.py sums reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "${args[@]}"
-          python3 scripts/unsigned_payload_sums.py buildinfo reference-android "$out/BUILDINFO-reference-android.txt"
+          python3 scripts/unsigned_payload_sums.py both reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt" "${args[@]}"
           cat "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt"
 
       - name: Upload the unsigned-payload checksums

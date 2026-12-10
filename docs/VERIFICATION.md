@@ -70,6 +70,10 @@ Each Android release also carries `UNSIGNED-SHA256SUMS.txt` and `BUILDINFO.txt`
 
 Use them to compare a rebuild, not to check a download; see
 [`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md#rebuild-the-native-engine-and-compare).
+Compare only against a release's files or a CI artifact from a push to `main`
+(`BUILDINFO.txt` says which run made it, in `ci_ref`). A pull request's CI run builds a
+temporary merge commit with the pull request's own code, so its artifacts prove nothing
+about a release.
 
 ## Source of the Stealth Mode engine (Android)
 
