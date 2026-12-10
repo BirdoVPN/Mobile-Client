@@ -310,20 +310,43 @@ jobs:
       # of them in fourteen places, and one had survived four Dependabot bumps
       # (Dependabot rewrites the SHA and leaves the comment alone). This resolves
       # every pin against the upstream tags API so that cannot recur silently.
+      # Its offline self-test (a stub gh) runs first (MR-2882).
       - name: Action pin comments match their SHAs
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/check-action-pins.sh
+        run: |
+          bash scripts/tests/check-action-pins-test.sh
+          bash scripts/check-action-pins.sh
 
       # The composite actions under .github/actions pin their own actions, and
       # Dependabot bumps them in pull requests of their own (#714 came three
       # days after #690), so a batch of the workflow bumps (#704) left
       # android-native-libs on an older setup-go than every workflow. One pin per
       # action repository, everywhere; offline, with its self-test (MR-2857).
+      # On a pull request the BASE commit's copy of the guard runs as well as
+      # the pull request's, as for the dependency-verification guard above
+      # (MR-2881): a pull request cannot loosen the check it is judged by.
       - name: Every action has one pin, in workflows and composite actions
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          guard=scripts/check_action_pins_agree.py
           python3 scripts/tests/check_action_pins_agree_test.py
-          python3 -I scripts/check_action_pins_agree.py --root .
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-pins-agree.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-pins-agree.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
 
       # ios.yml, macos.yml and apple-ci.yml run scripts under Apple's /bin/bash
       # 3.2. android-v1.4.29's iOS build died on `mapfile: command not found`
