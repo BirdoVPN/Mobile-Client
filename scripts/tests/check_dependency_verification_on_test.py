@@ -474,6 +474,45 @@ class GuardTest(unittest.TestCase):
             "Get-Content gradle\\verification-metadata.xml | Select-String component\n"})
         self.assertEqual(rc, 0, out)
 
+    def test_a_copy_option_that_names_no_directory_fails(self):
+        # MR-2918 review r3: only cp's, install's and ln's -t (and
+        # --target-directory) name the directory copied into, and the letter's
+        # case matters: GNU -T says the last word is the file itself; rsync's
+        # -t keeps times and scp's -T skips a name check.
+        self.assert_edits("cp -T x gradle/verification-metadata.xml",
+                          "install -T x gradle/verification-metadata.xml",
+                          "ln -s -f -T /dev/null gradle/verification-metadata.xml",
+                          "rsync -t src gradle/verification-metadata.xml",
+                          "scp -T ci:/tmp/v.xml gradle/verification-metadata.xml")
+
+    def test_a_command_continued_on_the_next_line_fails(self):
+        # MR-2918 review r3: a line that ends in |, || or && goes on on the
+        # next line, and so does one before a line that starts with |
+        # (PowerShell 7); the command is reported at its first line. A YAML
+        # block scalar's own "run: |" is not a pipe.
+        self.assert_edits("git ls-files gradle | grep verification-metadata.xml |\n  xargs rm -f",
+                          "git ls-files gradle |\n  grep verification-metadata.xml |\n\n  xargs rm -f",
+                          "cd gradle &&\n  rm verification-metadata.xml",
+                          "test -s gradle/verification-metadata.xml ||\n  rm -f gradle/verification-metadata.xml")
+        self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml |\n  Remove-Item",
+                          "Get-ChildItem gradle -Filter verification-metadata.xml\n  | Remove-Item", path="scripts/fix.ps1")
+        with self.subTest(run="run: | block"):
+            self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                               + "      - run: |\n          git ls-files gradle | grep verification-metadata.xml |\n"
+                               "            xargs rm -f\n"},
+                              "android-ci.yml:9 deletes, moves or edits gradle/verification-metadata.xml")
+
+    def test_mr2918_r3_shapes_that_pass(self):
+        # rsync's -t and scp's -T copying the file elsewhere; install's -t into
+        # another directory; its contents piped on over two lines.
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "rsync -t gradle/verification-metadata.xml \"$RUNNER_TEMP/\"\n"
+            "scp -T gradle/verification-metadata.xml ci:/tmp/\n"
+            "install -t \"$RUNNER_TEMP\" -m 644 gradle/verification-metadata.xml\n"
+            "grep -c '<component ' gradle/verification-metadata.xml |\n  tee \"$RUNNER_TEMP/count.txt\"\n"})
+        self.assertEqual(rc, 0, out)
+
     def test_the_baseline_profile_line_passes_once_only(self):
         twice = CLEAN[".github/workflows/baseline-profile.yml"] + f"          {BASELINE_LINE}\n            help\n"
         self.assert_fails({".github/workflows/baseline-profile.yml": twice},
