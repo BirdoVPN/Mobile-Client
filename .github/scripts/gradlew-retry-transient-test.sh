@@ -201,8 +201,12 @@ check "GRADLE_RETRY_SLEEP names a command: it never runs, and sleep waits the 30
 # MR-2919: a try that fails on a refusal has first let Gradle retry that
 # request: gradle.properties gives each request max.tentatives tries, waiting
 # initial.backoff ms before the second and twice as long before each next one
-# (8 tries from 2 s: 2 + 4 + ... + 128 = 254 s). Every write in every try is
-# counted with that backoff.
+# (8 tries from 2 s: 2 + 4 + ... + 128 = 254 s, rounded up to whole seconds).
+# Every write in every try is counted with that backoff. A request that times
+# out, rather than being refused at once, also waits out Gradle's HTTP
+# timeouts on each of its tries: this sum does not count that time. The sum
+# reads gradle.properties only, so the workflow and the retry script may not
+# set these properties themselves (-D, GRADLE_OPTS); checked below.
 read -r -a default_waits <<<"$(sed -n 's/.*GRADLE_RETRY_WAITS-\([0-9 ]*\)}.*/\1/p' "$script" | head -n 1)"
 check "the script's default waits are read" eval '[ "${#default_waits[@]}" -gt 0 ]'
 wait_s=0
@@ -213,7 +217,9 @@ tentatives=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.max\.tent
 backoff_ms=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.initial\.backoff=\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$properties")
 check "gradle.properties' request retries are read (max.tentatives, initial.backoff)" \
   eval '[ -n "$tentatives" ] && [ -n "$backoff_ms" ] && [ "$tentatives" -ge 1 ]'
-backoff_s=$(( ${backoff_ms:-0} * ((1 << (${tentatives:-1} - 1)) - 1) / 1000 ))
+backoff_s=$(( (${backoff_ms:-0} * ((1 << (${tentatives:-1} - 1)) - 1) + 999) / 1000 ))
+check "the workflow and the retry script set no request retries of their own (org.gradle.internal.repository.*)" \
+  eval '! grep -hvE "^[[:space:]]*#" "$workflow" "$script" | grep -q "org\.gradle\.internal\.repository\."'
 job_lines() { # <job id>: that job's lines of the workflow
   awk -v job="$1" '$0 ~ "^  " job ":" { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { on = 0 } on' "$workflow"
 }

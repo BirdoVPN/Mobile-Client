@@ -346,9 +346,10 @@ class GuardTest(unittest.TestCase):
         action = ("inputs:\n  gradle-args:\n    description: more flags\n    default: -F off\n"
                   "runs:\n  using: composite\n  steps:\n"
                   "    - run: ./gradlew ${{ inputs.gradle-args }} assembleDebug\n      shell: bash\n")
-        self.assert_fails({".github/actions/build/action.yml": action},
-                          "action.yml:8 expands $gradle-args on a Gradle command",
-                          "set at .github/actions/build/action.yml:4")
+        with self.subTest(trigger="composite action"):
+            self.assert_fails({".github/actions/build/action.yml": action},
+                              "action.yml:8 expands $gradle-args on a Gradle command",
+                              "set at .github/actions/build/action.yml:4")
         for trigger in ("workflow_call", "workflow_dispatch"):
             with self.subTest(trigger=trigger):
                 self.assert_fails({".github/workflows/build.yml": (
@@ -374,6 +375,103 @@ class GuardTest(unittest.TestCase):
             ".github/actions/build/action.yml": "description: >-\n  Builds -F nothing.\ninputs:\n"
             "  xcode:\n    default: '26.6'\nruns:\n  using: composite\n  steps:\n"
             "    - run: ./gradlew ${{ inputs.xcode }} help\n      shell: bash\n"})
+        self.assertEqual(rc, 0, out)
+
+    def assert_edits(self, *runs: str, path: str = "scripts/fix.sh") -> None:
+        # Each run alone on line 2 of path (line 1 is a comment) must fail.
+        for run in runs:
+            with self.subTest(run=run):
+                self.assert_fails({path: "# fix\n" + run + "\n"},
+                                  f"{path}:2 deletes, moves or edits gradle/verification-metadata.xml")
+
+    def test_copying_onto_the_metadata_fails(self):
+        # MR-2918 review: a copy's destination is its last word once a trailing
+        # comment, its redirections and its options are dropped, or the word
+        # after -t or -Destination; a copy into gradle/ under the file's own
+        # name replaces it too.
+        self.assert_edits("cp -f x gradle/verification-metadata.xml 2>/dev/null",
+                          "cp x gradle/verification-metadata.xml  # restore",
+                          "cp x gradle/verification-metadata.xml > cp.log",
+                          "cp \"$T/verification-metadata.xml\" gradle/",
+                          "cp -t gradle \"$T/verification-metadata.xml\"",
+                          "rsync -a \"$T/v.xml\" gradle/verification-metadata.xml",
+                          "scp ci:/tmp/verification-metadata.xml ./gradle")
+        self.assert_edits("Copy-Item base.xml gradle\\verification-metadata.xml -Force",
+                          "Copy-Item -Path a -Destination gradle\\verification-metadata.xml",
+                          "Copy-Item -Destination gradle\\verification-metadata.xml -Path base.xml",
+                          "Copy-Item -Path $env:TEMP\\verification-metadata.xml -Dest .\\gradle",
+                          "cpi base.xml gradle\\verification-metadata.xml", path="scripts/fix.ps1")
+
+    def test_a_noclobber_redirection_onto_the_metadata_fails(self):
+        # MR-2918 review: >| is a redirection (it writes even under set -C),
+        # not a pipe.
+        self.assert_edits("echo '<verification-metadata/>' >| gradle/verification-metadata.xml",
+                          "cat \"$T/v.xml\" >|gradle/verification-metadata.xml")
+
+    def test_more_ways_to_delete_or_write_the_metadata_fail(self):
+        # MR-2918 review: the name handed down a pipe to xargs or a PowerShell
+        # cmdlet, find -delete, PowerShell's aliases and New-Item, a download
+        # onto the file, xmlstarlet -L.
+        self.assert_edits("git ls-files gradle | grep verification-metadata.xml | xargs rm -f",
+                          "find gradle -name verification-metadata.xml -delete",
+                          "curl -fsSLo gradle/verification-metadata.xml \"$URL\"",
+                          "curl --output gradle/verification-metadata.xml \"$URL\"",
+                          "wget -O gradle/verification-metadata.xml \"$URL\"",
+                          "wget -q --output-document=gradle/verification-metadata.xml \"$URL\"",
+                          "xmlstarlet ed -L -d '//component' gradle/verification-metadata.xml")
+        self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | Remove-Item",
+                          "Get-Item gradle\\verification-metadata.xml | ri",
+                          "Get-Item gradle\\verification-metadata.xml | ForEach-Object { Remove-Item $_ }",
+                          "ri gradle\\verification-metadata.xml",
+                          "mi gradle\\verification-metadata.xml $env:TEMP",
+                          "rni gradle\\verification-metadata.xml old.xml",
+                          "clc gradle\\verification-metadata.xml",
+                          "sc gradle\\verification-metadata.xml '<verification-metadata/>'",
+                          "ac gradle\\verification-metadata.xml '<x/>'",
+                          "New-Item -Force -ItemType File gradle\\verification-metadata.xml",
+                          "Invoke-WebRequest $url -OutFile gradle\\verification-metadata.xml",
+                          "iwr $url -OutFile:gradle\\verification-metadata.xml", path="scripts/fix.ps1")
+
+    def test_the_metadata_name_in_any_case_or_quoting_fails(self):
+        # MR-2918 review: a Windows runner finds the file in any case, and the
+        # shell removes quotes before rm gets the name.
+        self.assert_edits("rm -f gradle/verification-metadata\".xml\"",
+                          "rm -f gradle/'verification'-metadata.xml",
+                          "rm -f GRADLE/Verification-Metadata.XML")
+        self.assert_edits("Remove-Item GRADLE\\VERIFICATION-METADATA.XML", path="scripts/fix.ps1")
+
+    def test_the_metadata_allowance_passes_once_only(self):
+        # The cache self-test renames the file inside its throwaway repository:
+        # that one line, once, in that one file.
+        allowed = 'git_ -C "$repo" mv gradle/verification-metadata.xml docs/verification-metadata.xml'
+        test = ".github/scripts/gradle-cache-write-test.sh"
+        rc, out = self.run_guard({test: f"#!/bin/bash\n  {allowed}\n"})
+        self.assertEqual(rc, 0, out)
+        with self.subTest(case="twice"):
+            self.assert_fails({test: f"#!/bin/bash\n  {allowed}\n  {allowed}\n"},
+                              f"{test}:3 deletes, moves or edits gradle/verification-metadata.xml")
+        with self.subTest(case="in another file"):
+            self.assert_fails({".github/scripts/other-test.sh": f"#!/bin/bash\n{allowed}\n"},
+                              ".github/scripts/other-test.sh:2 deletes, moves or edits")
+        with self.subTest(case="with more on the line"):
+            self.assert_fails({test: f"#!/bin/bash\n{allowed} && rm -f gradle/verification-metadata.xml\n"},
+                              f"{test}:2 deletes, moves or edits")
+
+    def test_mr2918_review_shapes_that_pass(self):
+        # Reading the file, copying it elsewhere, piping its contents on: the
+        # copy rule reads past options and comments, and only xargs or a
+        # cmdlet takes names from a pipe.
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "cp gradle/verification-metadata.xml \"$RUNNER_TEMP/\" -v  # keep a copy\n"
+            "cp -t \"$RUNNER_TEMP\" gradle/verification-metadata.xml\n"
+            "grep -c '<component ' gradle/verification-metadata.xml | tee \"$RUNNER_TEMP/count.txt\"\n"
+            "cat gradle/verification-metadata.xml >| \"$RUNNER_TEMP/copy.xml\"\n"
+            "sha256sum gradle/verification-metadata.xml | cut -d' ' -f1 > \"$RUNNER_TEMP/sum\"\n"
+            "curl -fsSo \"$RUNNER_TEMP/v.xml\" \"$URL\" && cmp \"$RUNNER_TEMP/v.xml\" gradle/verification-metadata.xml\n",
+            "scripts/keep.ps1": "# keep\n"
+            "Copy-Item gradle\\verification-metadata.xml -Destination $env:RUNNER_TEMP -Force\n"
+            "Get-Content gradle\\verification-metadata.xml | Select-String component\n"})
         self.assertEqual(rc, 0, out)
 
     def test_the_baseline_profile_line_passes_once_only(self):
