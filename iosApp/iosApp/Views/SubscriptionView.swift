@@ -497,11 +497,13 @@ struct SubscriptionView: View {
                 // MR-2383 review (L2): never cut, never broken mid-word. On one
                 // line when it fits; otherwise the period ("/yr") takes its own
                 // line under the amount. No lineLimit: a truncated period
-                // reads as unclear pricing (App Review 3.1.2).
+                // reads as unclear pricing (App Review 3.1.2). MR-2874: the
+                // amount is one token, never broken inside the number; if it
+                // is too wide it gets smaller as a whole (UnbrokenAmount).
                 let price = ViewThatFits(in: .horizontal) {
                     Text(parts.whole)
                     VStack(alignment: .leading, spacing: 0) {
-                        Text(parts.amount)
+                        UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading)
                         if !parts.period.isEmpty {
                             Text(parts.period)
                         }

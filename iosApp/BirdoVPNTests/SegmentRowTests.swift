@@ -127,7 +127,10 @@ final class SegmentRowTests: XCTestCase {
         let plans = try source("iosApp/Views/SubscriptionView.swift")
         let price = chain(after: "let price = ViewThatFits(in: .horizontal) {", in: plans)
         XCTAssertTrue(price.contains("Text(parts.whole)"), price)
-        XCTAssertTrue(price.contains("Text(parts.amount)") && price.contains("Text(parts.period)"), price)
+        // MR-2874: the amount is one token (UnbrokenAmountTests), never a
+        // plain Text that breaks a long amount inside the number.
+        XCTAssertTrue(price.contains("UnbrokenAmount(text: parts.amount") && price.contains("Text(parts.period)"), price)
+        XCTAssertFalse(price.contains("Text(parts.amount)"), price)
         XCTAssertFalse(price.contains(".lineLimit("), "a price must never be cut (App Review 3.1.2)")
         XCTAssertFalse(price.contains(".minimumScaleFactor("), price)
         XCTAssertTrue(plans.contains("let parts = priceParts(for: plan, product: product)"))

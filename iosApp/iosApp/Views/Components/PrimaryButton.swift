@@ -70,7 +70,7 @@ struct PrimaryButton: View {
                         .birdoFont(18, weight: .semibold)
                 }
                 if !isLoading, let price {
-                    PricedTitle(title: title, price: price)
+                    PricedTitle(title: title, price: price, size: fontSize, weight: .semibold)
                         .birdoFont(fontSize, weight: .semibold)
                 } else {
                     Text(isLoading ? (loadingTitle ?? title) : title)
@@ -134,10 +134,14 @@ struct PrimaryButton: View {
 /// the amount, as in the plan card's price (MR-2383). No lineLimit and no
 /// scaling: as one Text under the button's two-line limit, a long localised
 /// price lost its period at AX5, and a price without its period is unclear
-/// pricing (App Review 3.1.2). The font comes from the button.
+/// pricing (App Review 3.1.2). The amount is one token (`UnbrokenAmount`,
+/// MR-2874). `size` and `weight` are the button's font, which the rest of
+/// the label takes from the button.
 struct PricedTitle: View {
     let title: String
     let price: StorePriceParts
+    var size: CGFloat = 14
+    var weight: Font.Weight = .semibold
 
     /// The one-line form, which is also what VoiceOver reads.
     static func oneLine(_ title: String, _ price: StorePriceParts) -> String {
@@ -152,7 +156,7 @@ struct PricedTitle: View {
                 ViewThatFits(in: .horizontal) {
                     Text(price.whole)
                     VStack(spacing: 0) {
-                        Text(price.amount)
+                        UnbrokenAmount(text: price.amount, size: size, weight: weight)
                         if !price.period.isEmpty {
                             Text(price.period)
                         }
@@ -161,6 +165,60 @@ struct PricedTitle: View {
             }
         }
         .multilineTextAlignment(.center)
+    }
+}
+
+/// A price's amount, never broken inside the number (MR-2874). A long
+/// amount with no ordinary space ("₫1.234.567.890.123", or digits grouped
+/// with no-break spaces) is one word, and a Text wraps a word wider than its
+/// line between two of its characters. Here the amount is never wrapped.
+/// The first of these that fits is drawn:
+/// 1. the whole amount on one line at full size;
+/// 2. at full size, one line per part split at an ordinary space only, so
+///    "CHF 1,099.00" is "CHF" over "1,099.00" as #647 drew it;
+/// 3. the whole amount on one line, one step smaller each time (`steps`).
+/// Never cut, no lineLimit, and no scale factor that could shrink part of a
+/// price: the amount changes size only as a whole. At the last step an AX5
+/// amount is about the default text size. `size` is the size at the default
+/// category; every step follows its Dynamic Type curve.
+struct UnbrokenAmount: View {
+    let text: String
+    let size: CGFloat
+    let weight: Font.Weight
+    var alignment: HorizontalAlignment = .center
+
+    /// The sizes the amount may take, as fractions of `size`, largest first.
+    /// The body draws one candidate per step: keep the two in step.
+    static let steps: [CGFloat] = [1, 0.85, 0.7, 0.55, 0.4, 0.3]
+
+    /// The amount's parts between ordinary spaces (U+0020). A no-break space
+    /// (U+00A0, U+202F) holds a number together, so it never splits one.
+    static func tokens(_ text: String) -> [String] {
+        text.split(separator: " ").map(String.init)
+    }
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            line(text, at: Self.steps[0])
+            VStack(alignment: alignment, spacing: 0) {
+                ForEach(Array(Self.tokens(text).enumerated()), id: \.offset) { part in
+                    line(part.element, at: Self.steps[0])
+                }
+            }
+            line(text, at: Self.steps[1])
+            line(text, at: Self.steps[2])
+            line(text, at: Self.steps[3])
+            line(text, at: Self.steps[4])
+            line(text, at: Self.steps[5])
+        }
+    }
+
+    /// `text` on one line, never wrapped, at `step` of `size`.
+    private func line(_ text: String, at step: CGFloat) -> some View {
+        Text(text)
+            .birdoFont(size * step, weight: weight,
+                       relativeTo: BirdoFontToken.nearestTextStyle(for: size))
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
