@@ -203,6 +203,79 @@ class PinsAgreeTest(unittest.TestCase):
         rc, out = self.repo.run()
         self.assertEqual(rc, 0, out)
 
+    def test_a_quote_inside_a_flow_step_hides_no_step(self) -> None:
+        # MR-2921: in YAML a quote opens a string only where a value begins.
+        # Read as a quote anywhere, the apostrophe in "Bob's" (or a quote after
+        # a space inside a plain value) ran to the next ' and took the step
+        # with it, and an escaped \" closed a string early, so the next " did.
+        for step in ("- {name: Bob's Go, uses: actions/cache@v5, with: {key: 'x'}}",
+                     "- {name: Go 'fast, uses: actions/cache@v5, with: {key: 'x'}}",
+                     r'- {name: "a \" b", uses: actions/cache@v5, with: {key: "x"}}',
+                     r'- {name: "a \\", uses: actions/cache@v5, with: {key: "x"}}'):
+            with self.subTest(step=step):
+                self.repo.write(".github/workflows/ci.yml", workflow())
+                self.repo.write(".github/actions/native-libs/action.yml",
+                                "runs:\n  using: composite\n  steps:\n    " + step + "\n")
+                rc, out = self.repo.run()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(".github/actions/native-libs/action.yml:4: actions/cache@v5 is not pinned "
+                              "to a 40-hex commit SHA", out)
+
+    def test_a_string_with_escaped_quotes_is_still_one_string(self) -> None:
+        # MR-2921: \" inside "..." and '' inside '...' do not end the string, so
+        # a uses inside it is still text; so is one after a mid-word apostrophe
+        # on a line of a run: block.
+        for step in (r'- {name: "say \"{uses: actions/cache@v5}\"", uses: actions/checkout@'
+                     + CHECKOUT + "} # v7.0.1",
+                     "- {name: 'it''s {uses: actions/cache@v5}', uses: actions/checkout@"
+                     + CHECKOUT + "} # v7.0.1",
+                     "- run: |\n        echo don't \"{uses: actions/cache@v5}\""):
+            with self.subTest(step=step):
+                self.repo.write(".github/workflows/ci.yml", workflow())
+                self.repo.write(".github/actions/native-libs/action.yml",
+                                "runs:\n  using: composite\n  steps:\n    " + step + "\n")
+                rc, out = self.repo.run()
+                self.assertEqual(rc, 0, out)
+
+    def test_an_apostrophe_keeps_the_version_comment(self) -> None:
+        # MR-2921: an unclosed ' read as a quote hid the comment after it, so the
+        # step failed for a missing comment and --list left it out.
+        self.repo.write(".github/workflows/ci.yml", f"""\
+            jobs:
+              build:
+                steps:
+                  - {{name: Bob's Go, uses: actions/setup-go@{GO_NEW}}} # v7.1.0
+            """)
+        rc, out = self.repo.run()
+        self.assertEqual(rc, 0, out)
+        listed = io.StringIO()
+        with contextlib.redirect_stdout(listed):
+            guard.main(["--root", self.repo.root, "--list"])
+        self.assertEqual(listed.getvalue(), f"actions/setup-go {GO_NEW} v7.1.0\n")
+
+    def test_a_reference_not_on_the_uses_line_fails_loudly(self) -> None:
+        # MR-2921: a block scalar, an anchor, an alias, a tag, or a reference on
+        # a line after uses: is not read. Each one fails, by design; a bare
+        # uses:, one with only a comment, and a quoted reference holding a
+        # space used to pass without a word.
+        for step in (f"- uses: |\n        actions/setup-go@{GO_OLD}",
+                     f"- uses: >-\n        actions/setup-go@{GO_OLD}",
+                     f"- uses: &go actions/setup-go@{GO_NEW} # v7.1.0",
+                     "- uses: *go",
+                     f"- uses: !!str actions/setup-go@{GO_NEW} # v7.1.0",
+                     "- uses:\n        actions/cache@v5",
+                     f"- uses: # v7.0.0\n        actions/setup-go@{GO_OLD}",
+                     "- {name: Go, uses:\n        actions/cache@v5}",
+                     f"- uses: \"actions/setup-go@{GO_NEW} \" # v7.1.0"):
+            with self.subTest(step=step):
+                self.repo.write(".github/workflows/ci.yml", workflow())
+                self.repo.write(".github/actions/native-libs/action.yml",
+                                "runs:\n  using: composite\n  steps:\n    " + step + "\n")
+                rc, out = self.repo.run()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(".github/actions/native-libs/action.yml:4: uses: is followed by ", out)
+                self.assertIn("this guard reads a reference only on the uses: line", out)
+
     def test_local_and_docker_references_are_skipped(self) -> None:
         self.repo.write(".github/workflows/ci.yml", workflow())
         self.repo.write(".github/actions/native-libs/action.yml", """\

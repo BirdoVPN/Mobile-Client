@@ -24,15 +24,24 @@ WHAT IT CHECKS, offline, in .github/workflows/*.yml|yaml and
 Local actions (./...) and docker:// references are not GitHub Action pins and
 are skipped.
 
-HOW A STEP IS READ (MR-2882). A `uses` key is found in block style
+HOW A STEP IS READ (MR-2882, MR-2921). A `uses` key is found in block style
 (`uses:`, `- uses:`) and in flow style (`- {name: Go, uses: ...}`), with or
 without quotes around the key ("uses":, 'uses':) or the reference, and with
-a space before the colon (`uses :`). The version comment is the line's YAML
-comment: the first `#` outside quotes, after whitespace. A `uses` inside a
-quoted string or a comment is not a step. Not read: a reference on a line
-of its own after `uses:` (a block scalar or a continued plain scalar), a
-flow mapping that runs over several lines, YAML anchors and aliases, and a
-key spelled with YAML escapes.
+a space before the colon (`uses :`). A quote opens a string only where YAML
+starts a quoted value, so the apostrophe in `{name: Bob's Go, uses: ...}` is
+a character; a backslash escape stays inside a "..." string, and '' inside a
+'...' one. The version comment is the line's YAML comment: the first `#`
+outside strings, after whitespace. A `uses` inside a string or a comment is
+not a step.
+
+WHAT FAILS BY DESIGN. The guard reads one line at a time, and reads the
+reference only when it is written on the uses: line, plain or quoted. A
+reference written as a block scalar (`uses: |`), behind an anchor or a tag
+(`uses: &go ...`, `uses: !!str ...`), as an alias (`uses: *go`), or on a later
+line (`uses:` alone, or with only a comment) is not read, and FAILS rather
+than pass unseen. Not read reliably: a flow mapping or a quoted value that
+runs over several lines (each later line is read as if it began a line of
+its own), and a key spelled with YAML escapes.
 
 --list prints each SHA-pinned reference that carries a comment as
 `<owner>/<repo> <sha> <comment>`, one per line, sorted and unique, and
@@ -55,9 +64,11 @@ import sys
 from collections import defaultdict
 
 USES = re.compile(r"""(?:^\s*(?:-\s+)?|(?<=[{,])\s*)(?P<kq>['"]?)uses(?P=kq)\s*:\s*"""
-                  r"""(?P<q>['"]?)(?P<ref>[^\s'"#,{}\[\]]+)(?P=q)""")
+                  r"""(?P<q>['"]?)(?P<ref>[^\s'"#,{}\[\]]*)(?P=q)""")
 COMMENT = re.compile(r"#\s*(?P<comment>\S+)")
 SHA = re.compile(r"^[0-9a-f]{40}$")
+FLOW = ",[]{}"          # YAML flow indicators
+NOT_READ = "|>&*!"      # a block scalar, an anchor, an alias or a tag
 
 
 def files_to_scan(root: str) -> list[str]:
@@ -68,20 +79,74 @@ def files_to_scan(root: str) -> list[str]:
     return sorted(set(found))
 
 
+def _string_end(line: str, start: int) -> int:
+    """Just past the quoted string that opens at line[start], or -1 when it
+    does not close on this line. In a double-quoted string a backslash escapes
+    the next character; in a single-quoted one a doubled quote is a quote."""
+    quote, i = line[start], start + 1
+    while i < len(line):
+        if quote == '"' and line[i] == "\\":
+            i += 2
+        elif line[i] != quote:
+            i += 1
+        elif quote == "'" and line[i + 1:i + 2] == "'":
+            i += 2
+        else:
+            return i + 1
+    return -1
+
+
 def _quoted_spans_and_comment(line: str) -> tuple[list[tuple[int, int]], int]:
     """The [start, end) spans of the line's quoted strings, and where its YAML
-    comment starts (len(line) when it has none)."""
-    spans, quote, start = [], "", 0
-    for i, c in enumerate(line):
-        if quote:
-            if c == quote:
-                spans.append((start, i + 1))
-                quote = ""
-        elif c in "\"'":
-            quote, start = c, i
-        elif c == "#" and (i == 0 or line[i - 1].isspace()):
+    comment starts (len(line) when it has none).
+
+    A quote opens a string where YAML starts a quoted value: where a node
+    begins, that is at the start of the line, after "- ", "? " or "key: ",
+    after "{", "[" or "," in a flow collection, and after an anchor or a tag.
+    In a flow collection, a quote inside a plain value is a character (MR-2921:
+    read as a quote, the apostrophe in `{name: Bob's Go, uses: ...}` ran to
+    the next ' and hid the step). Outside one, nothing after a plain value has
+    begun can be a step, so a quote there still opens a string unless it
+    follows a letter or digit: a line of a run: block, which this line reader
+    cannot tell from YAML, keeps the text of its "..." out of the steps.
+    A string that does not close on its line adds no span, and the rest of
+    the line has no comment.
+    """
+    spans: list[tuple[int, int]] = []
+    depth = 0      # flow collections opened on this line and not yet closed
+    node = True    # the next non-blank character begins a node
+    plain = False  # inside a plain (unquoted) value
+    i, n = 0, len(line)
+    while i < n:
+        c, after = line[i], line[i + 1:i + 2]
+        if c in " \t":
+            i += 1
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
             return spans, i
-    return spans, len(line)
+        elif c in "\"'" and (node or (not depth and not line[i - 1].isalnum())):
+            end = _string_end(line, i)
+            if end < 0:
+                return spans, n
+            spans.append((i, end))
+            i, node, plain = end, False, False
+        else:
+            i += 1
+            if node and c in "-?" and after in ("", " ", "\t"):
+                pass  # a sequence entry or an explicit key: a node follows
+            elif node and c in "&!":
+                while i < n and line[i] not in " \t" and not (depth and line[i] in FLOW):
+                    i += 1  # an anchor or a tag: the node follows it
+            elif c in "{[" and (node or depth):
+                depth, node, plain = depth + 1, True, False
+            elif depth and c in "]}":
+                depth, node, plain = depth - 1, False, False
+            elif depth and c == ",":
+                node, plain = True, False
+            elif c == ":" and (after in ("", " ", "\t") or (depth and (after in FLOW or not plain))):
+                node, plain = True, False  # a value follows
+            elif node:
+                node, plain = False, True  # a plain value begins
+    return spans, n
 
 
 def uses_in(line: str) -> list[tuple[str, str]]:
@@ -118,6 +183,12 @@ def scan(root: str):
     references = 0
     for where, ref, comment in references_in(root):
         references += 1
+        if not ref or ref[0] in NOT_READ:
+            shown = repr(ref) if ref else "nothing readable"
+            problems.append(f"{where}: uses: is followed by {shown}, not owner/repo@<sha>; this guard reads a "
+                            "reference only on the uses: line, plain or quoted, never a block scalar, anchor, "
+                            "alias or tag, or a reference on the next line")
+            continue
         if "@" not in ref:
             problems.append(f"{where}: {ref} has no @<ref> at all")
             continue
