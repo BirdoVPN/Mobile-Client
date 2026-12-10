@@ -1,0 +1,251 @@
+import XCTest
+
+/// MR-953 F1 (MR-2339): the heartbeat's call sites, which this bundle cannot
+/// compile.
+///
+/// The PacketTunnel extension (NetworkExtension) is not linked into this
+/// un-hosted bundle, so the heartbeat's helpers are tested directly
+/// (HeartbeatHTTPTests, HeartbeatExchangeTests, HeartbeatTrustTests) and this
+/// file reads the sources to check the helpers are actually WIRED: a refactor
+/// of the provider that drops a call site fails here instead of shipping
+/// quietly.
+///
+/// The F1 part of #621, recut on top of #605 (MR-1622/MR-1623). F2 and F3 are
+/// #658's and F4 is #707's; their guards travel with them.
+final class TunnelRouteContractGuardTests: XCTestCase {
+
+    /// iosApp/, from this file's own path (iosApp/BirdoVPNTests/...).
+    private let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    /// The file's text, CRLF read as LF (PacketTunnelProvider.swift is CRLF).
+    private func source(_ relative: String) throws -> String {
+        let url = iosRoot.appendingPathComponent(relative)
+        return try String(contentsOf: url, encoding: .utf8)
+            .replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
+    /// Code only: line comments dropped, so prose about the old behaviour
+    /// cannot satisfy or trip a check.
+    private func code(_ relative: String) throws -> String {
+        try source(relative)
+            .components(separatedBy: .newlines)
+            .map { line -> String in
+                guard let range = line.range(of: "//") else { return line }
+                return String(line[..<range.lowerBound])
+            }
+            .joined(separator: "\n")
+    }
+
+    /// From `start` to the end of that member (`\n    }`), failing when absent.
+    private func member(_ start: String, in text: String,
+                        file: StaticString = #filePath, line: UInt = #line) throws -> String {
+        let from = try XCTUnwrap(text.range(of: start), "not found: \(start)", file: file, line: line)
+        let to = try XCTUnwrap(text.range(of: "\n    }", range: from.upperBound..<text.endIndex),
+                               "no end after: \(start)", file: file, line: line)
+        return String(text[from.lowerBound..<to.upperBound])
+    }
+
+    /// Everything after `marker`, failing when it is absent (where a bare
+    /// `components(separatedBy:).last` would hand back the whole text).
+    private func after(_ marker: String, in text: String,
+                       file: StaticString = #filePath, line: UInt = #line) throws -> String {
+        let at = try XCTUnwrap(text.range(of: marker), "not found: \(marker)", file: file, line: line)
+        return String(text[at.upperBound...])
+    }
+
+    private func count(_ needle: String, in text: String) -> Int {
+        text.components(separatedBy: needle).count - 1
+    }
+
+    // MARK: F1
+
+    /// The extension's 30 s heartbeat goes through `heartbeatTransport`; it is
+    /// never a URLSession request, which would leave outside the tunnel.
+    func testTheProviderSendsTheHeartbeatThroughTheTunnelTransport() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        XCTAssertTrue(provider.contains("TunnelHeartbeatTransport(provider: self)"))
+        let beat = try member("private func sendHeartbeat(", in: provider)
+        XCTAssertTrue(beat.contains("try await heartbeatTransport.send(request)"))
+        XCTAssertTrue(beat.contains("catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {"),
+                      "no way into the tunnel must skip the beat, never send it around the tunnel")
+        XCTAssertFalse(beat.contains(".data(for:"), "a URLSession request in the beat leaves outside the tunnel")
+        XCTAssertFalse(beat.contains("deadKeyProbeSession"), "the beat uses the probe's outside session")
+        XCTAssertFalse(provider.contains("heartbeatSession"), "the beat's old URLSession is back")
+        // #605 review NIT: main's comments said the heartbeat's URLSession
+        // "rides the live tunnel". It never did.
+        XCTAssertFalse(try source("PacketTunnel/PacketTunnelProvider.swift").contains("rides the live tunnel"))
+    }
+
+    /// Owner decision, 2026-12-05 (MR-2339, option (a)): the MR-1623 dead-key
+    /// probe is the ONE request this extension sends outside its tunnel, on a
+    /// direct, pinned URLSession. It runs right after the tunnel is judged
+    /// dead and must be answered then, which only a connection outside the
+    /// tunnel can be: that is how a revoked or reaped key is found on a dead
+    /// tunnel. The beat goes through the tunnel (above).
+    ///
+    /// One switch point: the probe's send is the provider's only URLSession
+    /// request, and the session serves nothing else. Moving the probe into the
+    /// tunnel (option (b)) changes that one line, and
+    /// DeadTunnelWiringTests.testTheProbeGoesOutsideTheTunnel then asks for
+    /// `DeadTunnelProbe.decision` to be revisited.
+    func testTheDeadKeyProbeIsTheOneRequestOutsideTheTunnel() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let probe = try member("private func probeDeadKey(", in: provider)
+        XCTAssertTrue(probe.contains("try await deadKeyProbeSession.data(for: request)"),
+                      "the dead-key probe no longer goes outside the tunnel on its own session")
+        XCTAssertFalse(probe.contains("heartbeatTransport"))
+
+        XCTAssertEqual(count(".data(for:", in: provider), 1, "the probe's send is the one URLSession request")
+        XCTAssertEqual(count("deadKeyProbeSession", in: provider), 2, "declared once, used once: by the probe")
+        XCTAssertEqual(count("URLSession(", in: provider), 1, "the probe's session is the only URLSession")
+
+        let session = try member("private lazy var deadKeyProbeSession: URLSession = {", in: provider)
+        XCTAssertTrue(session.contains("URLSession(configuration: config,"))
+        XCTAssertTrue(session.contains("delegate: DeadKeyProbePinningDelegate(),"))
+        XCTAssertTrue(session.contains("URLSessionConfiguration.ephemeral"))
+        for through in ["virtualInterface", "requiredInterface", "ThroughTunnel"] {
+            XCTAssertFalse(session.contains(through), "the probe's session is bound to the tunnel: \(through)")
+        }
+
+        // Pinned with the beat's own pin set and decision, failing closed.
+        let delegate = try after("private final class DeadKeyProbePinningDelegate: NSObject, URLSessionDelegate {",
+                                 in: provider)
+        XCTAssertTrue(delegate.contains("if HeartbeatPins.isTrusted(trust, host: challenge.protectionSpace.host) {"))
+        XCTAssertTrue(delegate.contains("completionHandler(.useCredential, URLCredential(trust: trust))"))
+        XCTAssertTrue(delegate.contains("completionHandler(.cancelAuthenticationChallenge, nil)"))
+        XCTAssertFalse(delegate.contains("SecTrustEvaluateWithError"),
+                       "a second trust decision next to PinnedTrust's")
+        XCTAssertEqual(count("HeartbeatPins.isTrusted(", in: provider), 1)
+    }
+
+    /// Both ways into the tunnel are Apple's, there is no third, and the beat
+    /// is skipped (never sent around the tunnel) when neither is available.
+    func testTheTransportOnlyEverConnectsThroughTheTunnel() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        XCTAssertTrue(transport.contains("parameters.requiredInterface = interface"))
+        XCTAssertTrue(transport.contains("provider.virtualInterface"))
+        XCTAssertTrue(transport.contains("createTCPConnectionThroughTunnel(to: endpoint, enableTLS: true"))
+        XCTAssertTrue(transport.contains("throw TransportError.tunnelUnavailable"))
+        XCTAssertFalse(transport.contains("URLSession"))
+        XCTAssertFalse(transport.contains("createTCPConnection(to:"),
+                       "NEProvider.createTCPConnection goes OUTSIDE the tunnel")
+        XCTAssertFalse(transport.contains("createUDPSession(to:"),
+                       "NEProvider.createUDPSession goes OUTSIDE the tunnel")
+        XCTAssertEqual(transport.components(separatedBy: "NWConnection(").count - 1, 1,
+                       "every NWConnection must be the one built on the tunnel's interface")
+    }
+
+    /// The pin check runs on both ways in, before a byte is written.
+    func testTheTransportIsPinned() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        XCTAssertEqual(transport.components(separatedBy: "HeartbeatPins.isTrusted(").count - 1, 2)
+        XCTAssertTrue(transport.contains("sec_protocol_options_set_verify_block"))
+        // iOS 17 path: the write waits for the gate, and only this pin check opens it.
+        XCTAssertTrue(transport.contains("switch writeGate.connected() {"))
+        XCTAssertEqual(transport.components(separatedBy: "writeGate.approve()").count - 1, 1)
+        let approval = try XCTUnwrap(transport.range(of: "writeGate.approve()"))
+        let check = try XCTUnwrap(transport.range(of: "if HeartbeatPins.isTrusted(trust, host: host) {"))
+        XCTAssertLessThan(check.lowerBound, approval.lowerBound, "approval must follow the pin check")
+        XCTAssertEqual(transport.components(separatedBy: "connection.write(").count - 1, 1,
+                       "the one write is the one behind the gate")
+        // The decision both paths end in is PinnedTrust's, run by HeartbeatTrustTests;
+        // the provider only supplies the production pin set.
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        XCTAssertTrue(provider.contains("static func isTrusted(_ trust: SecTrust, host: String) -> Bool"))
+        XCTAssertTrue(provider.contains("PinnedTrust.isTrusted(trust, host: host, pins: pins)"))
+        let trust = try code("PacketTunnel/HeartbeatTrust.swift")
+        let evaluate = try XCTUnwrap(trust.range(of: "SecTrustEvaluateWithError(trust, &trustError)"))
+        let match = try XCTUnwrap(trust.range(of: "pins.contains(hash)"))
+        XCTAssertLessThan(evaluate.lowerBound, match.lowerBound, "standard validation must run before the pin match")
+    }
+
+    /// TLS 1.2 is the floor on BOTH ways in. The iOS 17 / macOS 14 path used
+    /// to pass no TLS parameters at all, i.e. the system's default floor.
+    func testBothPathsRefuseTLSBelow12() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        XCTAssertTrue(transport.contains("sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)"))
+        XCTAssertTrue(transport.contains("tls.minimumSSLProtocolVersion = Self.minimumTLSVersion"))
+        // kTLSProtocol12 == 8 in Security's SSLProtocol.
+        XCTAssertTrue(transport.contains("private static let minimumTLSVersion = 8"))
+        XCTAssertTrue(transport.contains("tlsParameters: tls, delegate: self"))
+        XCTAssertFalse(transport.contains("tlsParameters: nil"),
+                       "nil TLS parameters leave the minimum version to the system default")
+    }
+
+    /// The iOS 18 / macOS 15 path: ATS cipher suites only, and no TLS session
+    /// resumption, so the verify block (the pin check) runs on every connection.
+    func testTheInterfacePathUsesATSCiphersAndNoResumption() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        let modern = try XCTUnwrap(transport.components(separatedBy: "private final class InterfaceExchange").last)
+        XCTAssertTrue(modern.contains("sec_protocol_options_append_tls_ciphersuite_group(options, .ats)"))
+        XCTAssertTrue(modern.contains("sec_protocol_options_set_tls_resumption_enabled(options, false)"))
+        let verify = try XCTUnwrap(modern.range(of: "sec_protocol_options_set_verify_block"))
+        let noResume = try XCTUnwrap(modern.range(of: "sec_protocol_options_set_tls_resumption_enabled"))
+        XCTAssertLessThan(noResume.lowerBound, verify.lowerBound, "set on the same options, before the connection")
+    }
+
+    /// The request's own timeout reaches the exchange (HeartbeatExchangeTests
+    /// runs the rule and the completion): a request that asks for less than
+    /// the beat's 20 s gets it, not the 20 s.
+    func testTheTransportHonoursTheRequestsTimeout() throws {
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        XCTAssertTrue(transport.contains("let deadline = HeartbeatExchangeTimeout.seconds(for: request, cap: timeout)"))
+        XCTAssertTrue(transport.contains("try await completion.run(timeout: deadline,"))
+        XCTAssertFalse(transport.contains("completion.run(timeout: timeout,"), "the fixed 20 s is back")
+        XCTAssertTrue(transport.contains("timeout: TimeInterval = HeartbeatExchangeTimeout.cap"))
+    }
+
+    /// No connection is opened after the exchange was stopped, on either path;
+    /// the iOS 17 delegate outlives its connection; and a close right after a
+    /// complete answer is the answer. HeartbeatExchangeTests runs the slot, the
+    /// start guard and the close rule; this pins that the exchanges use them.
+    func testTheExchangesNeverOpenAfterAStop() throws {
+        let exchange = try code("PacketTunnel/HeartbeatExchange.swift")
+        XCTAssertTrue(exchange.contains("guard !isFinished else { return }"))
+        let transport = try code("PacketTunnel/TunnelHeartbeatTransport.swift")
+        let legacy = try XCTUnwrap(transport.components(separatedBy: "private final class LegacyTunnelExchange").last)
+        XCTAssertTrue(legacy.contains("guard let connection = slot.open(retaining: self, {"))
+        // A connection a stop raced while it was being made is cancelled by
+        // the open; the slot's release fallback runs on the exchange's queue.
+        XCTAssertTrue(legacy.contains("}, cancel: { $0.cancel() }) else { return }"))
+        XCTAssertTrue(legacy.contains("self.slot = HeartbeatConnectionSlot(queue: queue)"))
+        XCTAssertTrue(legacy.contains("slot.stop()?.cancel()"))
+        XCTAssertEqual(legacy.components(separatedBy: "slot.ended()").count - 1, 1)
+        let cancelled = try XCTUnwrap(legacy.components(separatedBy: "case .cancelled:").last)
+        XCTAssertTrue(cancelled.prefix(200).contains("ended()"), "the delegate is let go only at .cancelled")
+        XCTAssertFalse(legacy.contains("__NWTCPConnection?"), "a connection outside the slot is back")
+        let disconnected = try XCTUnwrap(legacy.components(separatedBy: "case .disconnected:").last)
+        XCTAssertTrue(disconnected.prefix(400).contains("HeartbeatExchangeOutcome.atClose("))
+        let modern = try XCTUnwrap(transport.components(separatedBy: "private final class InterfaceExchange").last)
+        XCTAssertTrue(modern.contains("guard !stopped else { return }"))
+    }
+
+    // MARK: vpn-88 review LOW-1
+
+    /// A beat the transport failed is logged with its cause: the
+    /// `HeartbeatTransportError` case by name, `%{public}`, so Console tells
+    /// `connectionFailed` from `untrusted` or `timedOut`. Only that closed
+    /// vocabulary is logged. The enum is payload-free, and `CaseIterable`
+    /// keeps it so at compile time. An error that is not one of its cases is
+    /// logged as "unclassified", never by its own description.
+    func testATransportFailureIsLoggedByItsCaseOnly() throws {
+        let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
+        let beat = try member("private func sendHeartbeat(", in: provider)
+        let failed = try after("catch TunnelHeartbeatTransport.TransportError.tunnelUnavailable {", in: beat)
+        let other = try after("} catch {", in: failed)
+        XCTAssertTrue(other.contains("let cause = (error as? TunnelHeartbeatTransport.TransportError)"
+                                     + ".map { String(describing: $0) } ?? \"unclassified\""),
+                      "the failure's cause is not read from its case")
+        XCTAssertTrue(other.contains(
+            "os_log(\"Heartbeat transport failure (ignored): %{public}@\", log: log, type: .info, cause)"),
+            "a failed beat is logged without its cause")
+        for leak in ["String(describing: error)", "error.localizedDescription", "\\(error)", ".info, error)"] {
+            XCTAssertFalse(beat.contains(leak), "the beat logs the error itself: \(leak)")
+        }
+        let exchange = try code("PacketTunnel/HeartbeatExchange.swift")
+        XCTAssertTrue(exchange.contains("enum HeartbeatTransportError: Error, Equatable, CaseIterable {"),
+                      "the transport's errors could carry a payload, which the beat's log would make public")
+    }
+}
