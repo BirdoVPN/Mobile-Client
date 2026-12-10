@@ -6,8 +6,9 @@
 set -uo pipefail
 
 script="$(cd "$(dirname "$0")" && pwd)/gradlew-offline-first.sh"
-retry_script="$(cd "$(dirname "$0")" && pwd)/gradlew-retry-transient.sh"
-release_workflow="$(cd "$(dirname "$0")/../workflows" && pwd)/android.yml"
+workflows="$(cd "$(dirname "$0")/../workflows" && pwd)"
+actions="$(cd "$(dirname "$0")/../actions" && pwd)"
+release_workflow="$workflows/android.yml"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
@@ -171,36 +172,61 @@ check "quoting kept on the offline and the online call" \
 # of 40 main pushes (runs 47457375633, 47467227312, 47583878049, 48457066168,
 # 48460960739) Maven Central refused the runner past gradle.properties' 8
 # tries: the kotlin.multiplatform marker "was not found", 4m 27s to 4m 30s in.
-# Run with no cache, the command now goes through gradlew-retry-transient.sh,
-# which waits and runs it again. GRADLE_RETRY_PLUGIN_MIN_SECONDS=0 stands for
-# a try that used up Gradle's retries, as the stub answers at once.
+# With no cache, a job that sets GRADLE_RETRY_WAITS gets the command run
+# through gradlew-retry-transient.sh, which waits and runs it again; a job
+# that does not runs it once, as before. Only the release job sets it, and its
+# timeout-minutes is checked below to cover the waits. Android CI's jobs (20
+# to 40 min) would not cover them, nor would gradle-verification-metadata.yml's
+# Linux writer, whose 120 min its writes' own retries use (MR-2880).
+# GRADLE_RETRY_PLUGIN_MIN_SECONDS=0 stands for a try that used up Gradle's
+# retries, as the stub answers at once.
 plugin_refused=$(failure "Plugin [id: 'org.jetbrains.kotlin.multiplatform', version: '2.4.10', apply: false] was not found in any of the following sources:
 - Plugin Repositories (could not resolve plugin artifact 'org.jetbrains.kotlin.multiplatform:org.jetbrains.kotlin.multiplatform.gradle.plugin:2.4.10')")
 export GRADLE_RETRY_PLUGIN_MIN_SECONDS=0
 run_case no 0 "" 0 "" "$plugin_refused"
+check "no restored cache, no GRADLE_RETRY_WAITS: the refused plugin marker fails the one online run, no wait" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" = "testDebugUnitTest --no-daemon" ] && [ -z "$waits" ]'
+
+export GRADLE_RETRY_WAITS="300 600"
+run_case no 0 "" 0 "" "$plugin_refused"
 unset GRADLE_RETRY_PLUGIN_MIN_SECONDS
-check "no restored cache, the plugin marker refused past Gradle's retries: waits 300 s, runs online again, exit 0" \
+check "no restored cache, GRADLE_RETRY_WAITS set, the plugin marker refused past Gradle's retries: waits 300 s, runs online again, exit 0" \
   eval '[ "$rc" -eq 0 ] && [ "$calls" = "$(printf "%s\n%s" "testDebugUnitTest --no-daemon" "testDebugUnitTest --no-daemon")" ] && [ "$waits" = 300 ]'
 
 run_case no 0 "" 0 "" "$plugin_refused"
-check "no restored cache, a plugin failure that comes at once (a version that does not exist): no second run" \
+unset GRADLE_RETRY_WAITS
+check "no restored cache, GRADLE_RETRY_WAITS set, a plugin failure that comes at once (a version that does not exist): no second run" \
   eval '[ "$rc" -eq 1 ] && [ "$(wc -l <"$work/calls.log")" -eq 1 ] && [ -z "$waits" ]'
 
-# The release job runs the action's no-cache path, and its timeout-minutes
-# covers the retries: its longest green run (21 min, run 48458180384), plus 5
-# min for each refused try run again (the five failures ended 4m 27s to 4m 30s
-# in, when Gradle's back-off ran out) and every wait the retry script makes.
+# The release job sets GRADLE_RETRY_WAITS, android-native-libs is its only
+# Gradle run through these scripts, and its timeout-minutes covers the
+# retries: its longest green run (21 min, run 48458180384), plus 5 min for
+# each refused try run again (the five failures ended 4m 27s to 4m 30s in,
+# when Gradle's back-off ran out) and every wait.
 check "android-native-libs runs :app:buildRustLibs through gradlew-offline-first.sh" \
-  grep -q 'bash .github/scripts/gradlew-offline-first.sh :app:buildRustLibs' \
-  "$(cd "$(dirname "$0")/../actions/android-native-libs" && pwd)/action.yml"
-read -r -a default_waits <<<"$(sed -n 's/.*GRADLE_RETRY_WAITS-\([0-9 ]*\)}.*/\1/p' "$retry_script" | head -n 1)"
+  grep -q 'bash .github/scripts/gradlew-offline-first.sh :app:buildRustLibs' "$actions/android-native-libs/action.yml"
+release_lines=$(awk '/^  release:/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { on = 0 } on' "$release_workflow")
+read -r -a release_waits <<<"$(sed -n 's/^ *GRADLE_RETRY_WAITS: *"\([0-9 ]*\)".*/\1/p' <<<"$release_lines" | head -n 1)"
 wait_s=0
-for w in ${default_waits[@]+"${default_waits[@]}"}; do wait_s=$((wait_s + w)); done
-release_timeout=$(awk '/^  release:/ { on = 1; next } on && /^  [A-Za-z0-9_-]+:/ { on = 0 } on' "$release_workflow" |
-  sed -n 's/^    timeout-minutes: *\([0-9][0-9]*\).*/\1/p')
-need=$(( 21 + ${#default_waits[@]} * 5 + wait_s / 60 ))
-check "android.yml release: timeout-minutes ${release_timeout:-?} covers 21 min + ${#default_waits[@]} tries again x 5 min + $((wait_s / 60)) min of waits = $need min" \
-  eval '[ "${#default_waits[@]}" -gt 0 ] && [ -n "$release_timeout" ] && [ "$release_timeout" -ge "$need" ]'
+for w in ${release_waits[@]+"${release_waits[@]}"}; do wait_s=$((wait_s + w)); done
+release_timeout=$(sed -n 's/^    timeout-minutes: *\([0-9][0-9]*\).*/\1/p' <<<"$release_lines")
+release_runs=$(grep -vE '^[[:space:]]*#' <<<"$release_lines" |
+  grep -cE 'actions/android-native-libs|gradlew-offline-first\.sh|gradlew-retry-transient\.sh')
+need=$(( 21 + ${#release_waits[@]} * 5 + (wait_s + 59) / 60 ))
+check "android.yml release sets GRADLE_RETRY_WAITS for its one run ($release_runs), and timeout-minutes ${release_timeout:-?} covers 21 min + ${#release_waits[@]} tries again x 5 min + $(((wait_s + 59) / 60)) min of waits = $need min" \
+  eval '[ "${#release_waits[@]}" -gt 0 ] && [ "$release_runs" -eq 1 ] && [ -n "$release_timeout" ] && [ "$release_timeout" -ge "$need" ]'
+
+# No other job, and no composite action, sets it: with no cache, Android CI's
+# jobs and the verification-metadata writers run Gradle once.
+setters=$(cat "$workflows"/*.yml "$actions"/*/action.yml | grep -cE '^[^#]*GRADLE_RETRY_WAITS[:=]')
+release_setters=$(grep -cE '^[^#]*GRADLE_RETRY_WAITS[:=]' <<<"$release_lines")
+check "only android.yml's release job sets GRADLE_RETRY_WAITS (workflows and composite actions: $setters, release: $release_setters)" \
+  eval '[ "$setters" -eq 1 ] && [ "$release_setters" -eq 1 ]'
+
+# gradle-verification-metadata.yml's Linux writer runs this script through
+# android-native-libs, so a change to it runs the writers on a pull request.
+check "gradle-verification-metadata.yml's changes filter names gradlew-offline-first.sh" \
+  eval 'grep -E "^[[:space:]]*pattern\+=" "$workflows/gradle-verification-metadata.yml" | grep -qF "gradlew-offline-first\.sh"'
 
 if [ "$fails" -ne 0 ]; then
   echo "::error::gradlew-offline-first-test: $fails check(s) failed"

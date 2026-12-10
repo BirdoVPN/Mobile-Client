@@ -184,6 +184,26 @@ run
 check "a plugin failure that comes at once (under the default 120 s): no second try" \
   eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
 
+# A dependency verification failure is never run again, even beside a
+# refusal: the same files fail the same check on every try.
+verification_failed=$(failure "Dependency verification failed for configuration ':app:debugRuntimeClasspath'
+One artifact failed verification: lib-1.0.jar (com.example:lib:1.0) from repository MavenRepo
+If the artifacts are trustworthy, you will need to update the gradle/verification-metadata.xml file.")
+verification_unreadable=$(failure "Unable to read dependency verification metadata from /w/gradle/verification-metadata.xml")
+new_case; answer 1 1 "" "$refused_429
+$verification_failed"; answer 2 0 "BUILD SUCCESSFUL"
+run
+check "a 429 beside a dependency verification failure: no second try" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
+
+export GRADLE_RETRY_PLUGIN_MIN_SECONDS=0
+new_case; answer 1 1 "" "$plugin_refused
+$verification_unreadable"; answer 2 0 "BUILD SUCCESSFUL"
+run
+unset GRADLE_RETRY_PLUGIN_MIN_SECONDS
+check "a refused plugin marker beside a failure that names verification-metadata: no second try" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
+
 export GRADLE_RETRY_PLUGIN_MIN_SECONDS=2m
 new_case
 run
@@ -273,6 +293,14 @@ timeout_covers() { # <job id> <setup minutes> <minutes of all its writes togethe
 }
 timeout_covers linux 4 21
 timeout_covers windows 1 3
+
+# MR-2925: the Linux job's android-native-libs step runs Gradle through
+# gradlew-offline-first.sh with no cache, which waits and runs it again only
+# when GRADLE_RETRY_WAITS is set (gradlew-offline-first-test.sh checks that).
+# The sums above give that step one try, inside its setup minutes, so this
+# workflow must not set it.
+check "gradle-verification-metadata.yml sets no GRADLE_RETRY_WAITS: android-native-libs runs Gradle there once, as the sums above count it" \
+  eval '! grep -qE "^[^#]*GRADLE_RETRY_WAITS[:=]" "$workflow"'
 
 if [ "$fails" -ne 0 ]; then
   echo "::error::gradlew-retry-transient-test: $fails check(s) failed"
