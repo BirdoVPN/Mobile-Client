@@ -16,7 +16,7 @@ workflow="$(cd "$(dirname "$0")/../workflows" && pwd)/gradle-verification-metada
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
-unset GRADLE_RETRY_SLEEP
+unset GRADLE_RETRY_SLEEP GRADLE_RETRY_PLUGIN_MIN_SECONDS
 
 check() { # <description> <command...>
   local what="$1"; shift
@@ -144,6 +144,83 @@ new_case; answer 1 1 "" "$forbidden"
 run
 check "HTTP 403: no second try" eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ]'
 
+# MR-2925: Gradle's plugin resolver reports ANY failure as "could not resolve
+# plugin artifact", never with the status code. android.yml's release (no
+# Gradle cache) failed that way in 5 of 40 main pushes (runs 47457375633,
+# 47467227312, 47583878049, 48457066168, 48460960739), each "BUILD FAILED in
+# 4m 27s" to "4m 30s": gradle.properties' 8 tries ran out, so Maven Central
+# refused the runner the whole time. A definite answer (a version that does
+# not exist) fails in seconds and is never tried again. So the plugin failure
+# buys another run only when the try took GRADLE_RETRY_PLUGIN_MIN_SECONDS
+# (default 120) or more. The stub answers at once, so the cases that stand
+# for a try that used up Gradle's retries set it to 0.
+plugin_refused=$(failure "Plugin [id: 'org.jetbrains.kotlin.multiplatform', version: '2.4.10', apply: false] was not found in any of the following sources:
+
+- Gradle Core Plugins (plugin is not in 'org.gradle' namespace)
+- Included Builds (No included builds contain this plugin)
+- Plugin Repositories (could not resolve plugin artifact 'org.jetbrains.kotlin.multiplatform:org.jetbrains.kotlin.multiplatform.gradle.plugin:2.4.10')
+  Searched in the following repositories:
+    Google
+    MavenRepo")
+
+export GRADLE_RETRY_PLUGIN_MIN_SECONDS=0
+new_case; answer 1 1 "" "$plugin_refused"; answer 2 0 "BUILD SUCCESSFUL"
+run
+check "plugin marker refused past Gradle's retries, then success: exit 0 after two tries, one 300 s wait" \
+  eval '[ "$rc" -eq 0 ] && [ "$calls" -eq 2 ] && [ "$waits" = 300 ]'
+check "plugin marker: the retry is announced as a warning annotation" \
+  eval 'grep -q "^::warning::gradlew-retry-transient: the plugin resolver could not resolve a plugin artifact" "$work/out.log"'
+
+new_case; answer 1 1 "" "$plugin_refused"; answer 2 1 "" "$plugin_refused"; answer 3 1 "" "$plugin_refused"
+run
+check "plugin marker refused on every try: gives up after 3 tries, having waited 300 s, then 600 s" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 3 ] && [ "$waits" = "300 600" ]'
+check "plugin marker on every try: the give-up is an error annotation" \
+  eval 'grep -q "^::error::gradlew-retry-transient: the plugin resolver still could not resolve a plugin artifact after 3 tries" "$work/out.log"'
+unset GRADLE_RETRY_PLUGIN_MIN_SECONDS
+
+new_case; answer 1 1 "" "$plugin_refused"
+run
+check "a plugin failure that comes at once (under the default 120 s): no second try" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
+
+# A dependency verification failure is never run again, even beside a
+# refusal: the same files fail the same check on every try.
+verification_failed=$(failure "Dependency verification failed for configuration ':app:debugRuntimeClasspath'
+One artifact failed verification: lib-1.0.jar (com.example:lib:1.0) from repository MavenRepo
+If the artifacts are trustworthy, you will need to update the gradle/verification-metadata.xml file.")
+verification_unreadable=$(failure "Unable to read dependency verification metadata from /w/gradle/verification-metadata.xml")
+new_case; answer 1 1 "" "$refused_429
+$verification_failed"; answer 2 0 "BUILD SUCCESSFUL"
+run
+check "a 429 beside a dependency verification failure: no second try" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
+
+export GRADLE_RETRY_PLUGIN_MIN_SECONDS=0
+new_case; answer 1 1 "" "$plugin_refused
+$verification_unreadable"; answer 2 0 "BUILD SUCCESSFUL"
+run
+unset GRADLE_RETRY_PLUGIN_MIN_SECONDS
+check "a refused plugin marker beside a failure that names verification-metadata: no second try" \
+  eval '[ "$rc" -eq 1 ] && [ "$calls" -eq 1 ] && [ -z "$waits" ]'
+
+export GRADLE_RETRY_PLUGIN_MIN_SECONDS=2m
+new_case
+run
+unset GRADLE_RETRY_PLUGIN_MIN_SECONDS
+check "GRADLE_RETRY_PLUGIN_MIN_SECONDS not whole seconds: exit 2, Gradle never runs" \
+  eval '[ "$rc" -eq 2 ] && [ "$calls" -eq 0 ]'
+
+# The default gate sits well inside what Gradle's own retries take before a
+# file fails: gradle.properties' tries and first back-off, doubling each time.
+props="$(cd "$(dirname "$0")/../.." && pwd)/gradle.properties"
+tentatives=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.max\.tentatives=\([0-9][0-9]*\).*/\1/p' "$props")
+backoff_ms=$(sed -n 's/^systemProp\.org\.gradle\.internal\.repository\.initial\.backoff=\([0-9][0-9]*\).*/\1/p' "$props")
+gate=$(sed -n 's/.*GRADLE_RETRY_PLUGIN_MIN_SECONDS-\([0-9][0-9]*\)}.*/\1/p' "$script" | head -n 1)
+budget_s=$(( ${backoff_ms:-0} * ((1 << (${tentatives:-1} - 1)) - 1) / 1000 ))
+check "the plugin gate (${gate:-?} s) is at most half of Gradle's back-off budget ($budget_s s: ${tentatives:-?} tries, ${backoff_ms:-?} ms first)" \
+  eval '[ -n "$gate" ] && [ "$gate" -gt 0 ] && [ $((gate * 2)) -le "$budget_s" ]'
+
 # A 429 that Gradle logged and then got past is printed above the failure
 # section, not in it: it must not buy a compile error a second run.
 new_case; answer 1 1 "Could not GET 'https://repo.maven.apache.org/x.pom'. Received status code 429 from server: Too Many Requests
@@ -216,6 +293,14 @@ timeout_covers() { # <job id> <setup minutes> <minutes of all its writes togethe
 }
 timeout_covers linux 4 21
 timeout_covers windows 1 3
+
+# MR-2925: the Linux job's android-native-libs step runs Gradle through
+# gradlew-offline-first.sh with no cache, which waits and runs it again only
+# when GRADLE_RETRY_WAITS is set (gradlew-offline-first-test.sh checks that).
+# The sums above give that step one try, inside its setup minutes, so this
+# workflow must not set it.
+check "gradle-verification-metadata.yml sets no GRADLE_RETRY_WAITS: android-native-libs runs Gradle there once, as the sums above count it" \
+  eval '! grep -qE "^[^#]*GRADLE_RETRY_WAITS[:=]" "$workflow"'
 
 if [ "$fails" -ne 0 ]; then
   echo "::error::gradlew-retry-transient-test: $fails check(s) failed"

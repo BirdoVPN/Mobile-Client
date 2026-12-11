@@ -2,7 +2,9 @@
 #
 # Runs ./gradlew <args>, and runs it again after a wait when it failed only
 # because a repository refused it for a while: HTTP 429 (Too Many Requests),
-# 408 or 5xx. Used by gradle-verification-metadata.yml's writes (MR-2856).
+# 408 or 5xx. Used by gradle-verification-metadata.yml's writes (MR-2856),
+# and by gradlew-offline-first.sh for a build with no restored cache in a job
+# that sets GRADLE_RETRY_WAITS (android.yml's release, MR-2925).
 #
 # WHY. Those writes download every dependency from Maven Central with no
 # Gradle cache, on purpose: each checksum is computed from a fresh download.
@@ -44,12 +46,32 @@
 # a test) is returned as it is, with no second run. A 429 that Gradle logged
 # and then got past is outside those sections and buys nothing.
 #
+# THE PLUGIN RESOLVER (MR-2925). Gradle's plugin resolver reports ANY failure
+# to fetch a plugin marker as "could not resolve plugin artifact", never with
+# the status code (see gradle.properties). android.yml's release, which
+# restores no Gradle cache, failed that way in 5 of 40 main pushes (runs
+# 47457375633, 47467227312, 47583878049, 48457066168, 48460960739), each
+# "BUILD FAILED in 4m 27s" to "4m 30s": gradle.properties' 8 tries and 254 s
+# of back-off ran out, so Maven Central refused the runner the whole time. A
+# definite answer, such as a plugin version that does not exist, fails within
+# seconds, since Gradle never retries it. So this message buys another run
+# only when the failed try took GRADLE_RETRY_PLUGIN_MIN_SECONDS or more: long
+# enough to have used up Gradle's own retries. The self-test checks that this
+# gate stays at most half of the back-off budget gradle.properties sets.
+#
+# NEVER A VERIFICATION FAILURE. A failure section that says "Dependency
+# verification failed" or names verification-metadata gets no second run,
+# even beside a refusal: the same files fail the same check on every try.
+#
 # Dependency verification is untouched: this only repeats the command.
 #
 # Usage: bash .github/scripts/gradlew-retry-transient.sh <gradle arguments>
 #        (from the repository root, where ./gradlew is)
 #   GRADLE_RETRY_WAITS  seconds to wait before each further try, in order
 #                       (default "300 600": 3 tries; "" means 1 try)
+#   GRADLE_RETRY_PLUGIN_MIN_SECONDS  how long a try that ended in "could not
+#                       resolve plugin artifact" must have run to be tried
+#                       again (default 120)
 # The wait is sleep. No variable names the command to run (MR-2880: an
 # environment that did would run its own command); the self-test puts a stub
 # sleep first on PATH instead.
@@ -63,6 +85,10 @@ for w in ${waits[@]+"${waits[@]}"}; do
   esac
 done
 tries=$(( ${#waits[@]} + 1 ))
+plugin_min="${GRADLE_RETRY_PLUGIN_MIN_SECONDS-120}"
+case "$plugin_min" in
+  ''|*[!0-9]*) echo "::error::gradlew-retry-transient: GRADLE_RETRY_PLUGIN_MIN_SECONDS must be whole seconds, got '$plugin_min'"; exit 2 ;;
+esac
 
 log=$(mktemp "${TMPDIR:-/tmp}/gradlew-retry.XXXXXX") || {
   echo "gradlew-retry-transient: cannot create a log file: running once, without retries"
@@ -72,25 +98,43 @@ trap 'rm -f "$log"' EXIT
 
 try=1
 while :; do
+  started=$SECONDS
   ./gradlew "$@" 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
+  took=$((SECONDS - started))
   if [ "$status" -eq 0 ]; then
     exit 0
   fi
 
   # Every "* What went wrong:" section, up to its "* Try:".
   wrong=$(awk '/^\* What went wrong:/ { on = 1 } /^\* Try:/ { on = 0 } on' "$log")
+  if grep -qE 'Dependency verification failed|verification-metadata' <<<"$wrong"; then
+    echo "gradlew-retry-transient: dependency verification failed (exit $status, ${took}s); not running it again"
+    exit "$status"
+  fi
   code=$(grep -oE 'Received status code (408|429|5[0-9][0-9]) from server' <<<"$wrong" | head -n 1 | grep -oE '[0-9]{3}')
-  if [ -z "$code" ]; then
-    echo "gradlew-retry-transient: the build failed for a reason other than an HTTP refusal (exit $status); not running it again"
+  plugin=""
+  if [ -z "$code" ] && [ "$took" -ge "$plugin_min" ] && grep -q 'could not resolve plugin artifact' <<<"$wrong"; then
+    plugin="after ${took}s"
+  fi
+  if [ -z "$code" ] && [ -z "$plugin" ]; then
+    echo "gradlew-retry-transient: the build failed for a reason other than an HTTP refusal, or a plugin artifact refused past Gradle's own retries (exit $status, ${took}s); not running it again"
     exit "$status"
   fi
   if [ "$try" -ge "$tries" ]; then
-    echo "::error::gradlew-retry-transient: a repository still answered HTTP $code after $tries tries; giving up (exit $status)"
+    if [ -n "$code" ]; then
+      echo "::error::gradlew-retry-transient: a repository still answered HTTP $code after $tries tries; giving up (exit $status)"
+    else
+      echo "::error::gradlew-retry-transient: the plugin resolver still could not resolve a plugin artifact after $tries tries; giving up (exit $status)"
+    fi
     exit "$status"
   fi
   wait_s="${waits[$((try - 1))]}"
   try=$((try + 1))
-  echo "::warning::gradlew-retry-transient: a repository answered HTTP $code after Gradle's own retries; waiting ${wait_s}s, then try $try of $tries"
+  if [ -n "$code" ]; then
+    echo "::warning::gradlew-retry-transient: a repository answered HTTP $code after Gradle's own retries; waiting ${wait_s}s, then try $try of $tries"
+  else
+    echo "::warning::gradlew-retry-transient: the plugin resolver could not resolve a plugin artifact $plugin, past Gradle's own retries; waiting ${wait_s}s, then try $try of $tries"
+  fi
   sleep "$wait_s"
 done
