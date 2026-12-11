@@ -22,13 +22,13 @@ that off, and before this check none of the required checks would notice:
     ri, mi, rni, clc, sc, ac, ni); a >, >> or >| redirection onto it; an
     output option onto it (curl -o, wget -O, Invoke-WebRequest -OutFile); cp,
     install, ln, rsync, scp or Copy-Item onto it (its last word once options,
-    redirections and a trailing comment are dropped, every word after -- a
-    name, or the directory after cp's, install's or ln's -t, or the word
-    after -Destination) or into gradle/ under its name; or a pipeline that
-    names it and then hands what it prints to xargs rm or the like, or to a
-    PowerShell cmdlet such as Remove-Item. Named outright, in any case or
-    quoting, or through a variable assigned a value that names it (NAME=...,
-    an env: key).
+    redirections and a trailing comment are dropped, every word after the
+    copy's own -- a name, or the directory after cp's, install's or ln's -t,
+    or the word after -Destination) or into gradle/ under its name; or a
+    pipeline that names it and then hands what it prints to xargs rm or the
+    like, or to a PowerShell cmdlet such as Remove-Item. Named outright, in
+    any case or quoting, or through a variable assigned a value that names
+    it (NAME=..., an env: key).
 
 Every tracked file is read except Markdown (prose; nothing runs it) and this
 check's own two files. Whole-line comments are skipped ('#' in YAML, shell,
@@ -51,13 +51,13 @@ workflow_dispatch's; MR-2918).
 A command is read as the shell gets it (MR-2918): lines continued with \\,
 or with a PowerShell ` or a cmd ^ after a space, or ending in |, || or &&
 (or followed by a line that starts with |, as PowerShell 7 allows; a
-trailing # comment and comment lines between do not end it), are one
-command, reported at its first line; YAML's folded lines (a > block, or a
-plain or quoted value continued on more-indented lines) are one line; and a
-;, &, |, && or || ends a command only outside quotes, never the & of a
-redirection (2>&1, &>) nor the | of >|. The wrapper counts as Gradle however
-it is started: ./gradlew, gradle, .\\gradlew.bat, .\\gradlew, or a path
-ending in either (/ or \\).
+trailing # comment, a \\ or ` at its end included, and blank or comment
+lines between do not end it), are one command, reported at its first line;
+YAML's folded lines (a > block, or a plain or quoted value continued on
+more-indented lines) are one line; and a ;, &, |, && or || ends a command
+only outside quotes, never the & of a redirection (2>&1, &>) nor the | of
+>|. The wrapper counts as Gradle however it is started: ./gradlew, gradle,
+.\\gradlew.bat, .\\gradlew, or a path ending in either (/ or \\).
 
 Not seen (a reviewer still reads these): a flag put together while the job
 runs (from pieces, a file, a command's output, eval, read or mapfile); one
@@ -71,8 +71,10 @@ sponge, awk -i inplace, ruby -pi, yq -i, [IO.File]::WriteAllText or Delete,
 (Get-Item ...).Delete(), Start-BitsTransfer, a Python or Kotlin program, a
 script fed to sed -f, git sparse-checkout leaving it out, a find-and-replace
 action given it under with:), a variable that gets its name some other way
-(a for or while read loop, F=$(git ls-files ...)), a path put together
-from pieces or matched by a glob (gradle/*.xml), a copy or download into
+(a for or while read loop, F=$(git ls-files ...)), a heredoc that feeds
+its name to a pipe (cat <<EOF | xargs rm), a # inside an unquoted ${...}
+(${X:- #}), which is read as a comment, a path put together from pieces
+or matched by a glob (gradle/*.xml), a copy or download into
 the gradle directory not named as such (after cd gradle; curl -O, wget -P),
 the gradle directory removed or replaced as a whole, and a command that
 changes files without naming this one (patch, git apply, git reset, switch
@@ -142,7 +144,7 @@ GRADLE_COMMAND = re.compile(
     r"(?:^|[\s(\"'])(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh|gradlew-retry-transient\.sh)[\"']?(?=\s|$)")
 SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
 # A line continued with \ (shell), or with ` or ^ after a space (PowerShell,
-# cmd; MR-2918).
+# cmd; MR-2918), tested on the line without its trailing # comment.
 CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
 # MR-2918: a line ending in |, || or && goes on too, and a line starting with |
 # goes on from the one before; a YAML block scalar's "key: |" or "- |" is not
@@ -290,9 +292,10 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """Continued lines joined into one command line, numbered by its first:
     a line ending in \\ (or ` or ^ after a space), or in |, || or && outside
     quotes, goes on on the next (past blank lines and lines that are only a #
-    comment, its own trailing comment dropped), and a line starting with |
-    (PowerShell 7) goes on from the last one before it that is not only a
-    comment."""
+    comment); either is read with the line's trailing # comment dropped, so a
+    \\ or ` at the end of the comment is part of it. A line starting with |
+    (PowerShell 7) goes on from the last one before it that is not blank or
+    only a comment."""
     joined: list[tuple[int, str]] = []
     pending: tuple[int, str, bool] | None = None  # (number, text, continued after an operator)
     for number, line in lines:
@@ -302,15 +305,16 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
             number, line = pending[0], pending[1] + " " + line.strip()
         elif LEADING_PIPE.match(line) and joined:
             k = len(joined) - 1
-            while k and joined[k][1].lstrip().startswith("#"):
+            while k and (not joined[k][1].strip() or joined[k][1].lstrip().startswith("#")):
                 k -= 1
             number, before = joined.pop(k)
             line = _without_comment(before).rstrip() + " " + line.strip()
         stripped = line.rstrip()
-        if CONTINUATION.search(stripped):
-            pending = (number, stripped[:-1], False)
+        code = _without_comment(stripped).rstrip()
+        if CONTINUATION.search(code):
+            pending = (number, code[:-1], False)
         elif _ends_in_operator(stripped):
-            pending = (number, _without_comment(stripped).rstrip(), True)
+            pending = (number, code, True)
         else:
             pending = None
             joined.append((number, line))
@@ -388,14 +392,17 @@ def _copy_targets(segment: str) -> list[str]:
     from --t) if any, case kept (-T says the last word is the file itself);
     else its last word once a trailing comment, redirections and options are
     dropped; and the word after PowerShell's -Destination (or a prefix of it,
-    from -Des). rsync's -t and scp's -T name no directory. After a -- word,
-    every word is a name, never an option."""
+    from -Des). rsync's -t and scp's -T name no directory. After a -- that
+    follows the copy command, every word is a name, never an option; a --
+    before it (sudo's, env's, nice's or timeout's own) ends only that
+    command's options."""
     text = REDIRECTION.sub(" ", _without_comment(segment))
     command = COPY_COMMAND.search(text)
     gnu = bool(command) and command.group(1) in ("cp", "install", "ln")
-    words = text.split()
-    end = words.index("--") if "--" in words else len(words)
-    words, names = words[:end], words[end + 1:]
+    start = command.end() if command else 0
+    words, after = text[:start].split(), text[start:].split()
+    end = after.index("--") if "--" in after else len(after)
+    words, names = words + after[:end], after[end + 1:]
     targets: list[str] = []
     directories: list[str] = []
     for k, word in enumerate(words):
