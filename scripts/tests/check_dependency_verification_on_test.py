@@ -521,6 +521,7 @@ class GuardTest(unittest.TestCase):
         # command; nor does a ": |" that is not a YAML key's own block.
         self.assert_edits("git ls-files gradle | grep verification-metadata.xml | # the file\n  xargs rm -f",
                           "ls gradle/verification-metadata.xml | tr -d : |\n  xargs rm -f")
+        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | # the file\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml |\n  # the file\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml\n  # the file\n  | Remove-Item",
@@ -549,6 +550,40 @@ class GuardTest(unittest.TestCase):
             "scripts/keep.sh": "#!/bin/bash\ncp -- verification-metadata.xml -tgradle\n",
             ".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
             + "      - \"run\": |\n          ./gradlew help\n      - |\n        ./gradlew help\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_copy_after_a_wrappers_own_double_dash_fails(self):
+        # MR-2918 review r5: a -- before the copy command (sudo's, env's,
+        # nice's or timeout's own) ends only that command's options; cp's -t
+        # after it still names the directory.
+        self.assert_edits("sudo -- cp -t gradle \"$T/verification-metadata.xml\" \"$T/other.xml\"",
+                          "env -- cp -t gradle \"$T/verification-metadata.xml\" \"$T/other.xml\"",
+                          "nice -- cp -t gradle \"$T/verification-metadata.xml\" \"$T/other.xml\"",
+                          "timeout -- 60 cp -t gradle \"$T/verification-metadata.xml\" \"$T/other.xml\"")
+
+    def test_a_comment_ending_in_a_continuation_mark_fails(self):
+        # MR-2918 review r5: a \ (or a ` after a space) at the end of a
+        # trailing comment is part of the comment, not a continuation; the |
+        # before the comment still goes on to the next line.
+        self.assert_edits("git ls-files gradle | grep verification-metadata.xml | # the file\\\n  xargs rm -f")
+        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
+        self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | # note `\n  Remove-Item",
+                          path="scripts/fix.ps1")
+
+    def test_a_blank_line_before_a_line_starting_with_a_pipe_fails(self):
+        # MR-2918 review r5: blank lines between a PowerShell command and a
+        # line that starts with | do not end the command either.
+        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
+        self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml\n\n  | Remove-Item",
+                          path="scripts/fix.ps1")
+
+    def test_mr2918_r5_shapes_that_pass(self):
+        # A wrapper's own -- does not hide cp's -t (here the file is copied
+        # elsewhere), and cp's own -- still makes every word after it a name.
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "sudo -- cp -t \"$RUNNER_TEMP\" gradle/verification-metadata.xml\n"
+            "sudo -- cp -- verification-metadata.xml -tgradle\n"})
         self.assertEqual(rc, 0, out)
 
     def test_the_baseline_profile_line_passes_once_only(self):
