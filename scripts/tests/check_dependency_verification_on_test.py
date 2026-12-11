@@ -419,6 +419,7 @@ class GuardTest(unittest.TestCase):
                           "wget -O gradle/verification-metadata.xml \"$URL\"",
                           "wget -q --output-document=gradle/verification-metadata.xml \"$URL\"",
                           "xmlstarlet ed -L -d '//component' gradle/verification-metadata.xml")
+        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | Remove-Item",
                           "Get-Item gradle\\verification-metadata.xml | ri",
                           "Get-Item gradle\\verification-metadata.xml | ForEach-Object { Remove-Item $_ }",
@@ -494,6 +495,7 @@ class GuardTest(unittest.TestCase):
                           "git ls-files gradle |\n  grep verification-metadata.xml |\n\n  xargs rm -f",
                           "cd gradle &&\n  rm verification-metadata.xml",
                           "test -s gradle/verification-metadata.xml ||\n  rm -f gradle/verification-metadata.xml")
+        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml |\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml\n  | Remove-Item", path="scripts/fix.ps1")
         with self.subTest(run="run: | block"):
@@ -511,6 +513,42 @@ class GuardTest(unittest.TestCase):
             "scp -T gradle/verification-metadata.xml ci:/tmp/\n"
             "install -t \"$RUNNER_TEMP\" -m 644 gradle/verification-metadata.xml\n"
             "grep -c '<component ' gradle/verification-metadata.xml |\n  tee \"$RUNNER_TEMP/count.txt\"\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_comment_inside_a_continued_command_fails(self):
+        # MR-2918 review r4: a trailing comment after the |, and a comment line
+        # between the two halves (kept in a PowerShell script), do not end the
+        # command; nor does a ": |" that is not a YAML key's own block.
+        self.assert_edits("git ls-files gradle | grep verification-metadata.xml | # the file\n  xargs rm -f",
+                          "ls gradle/verification-metadata.xml | tr -d : |\n  xargs rm -f")
+        self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | # the file\n  Remove-Item",
+                          "Get-ChildItem gradle -Filter verification-metadata.xml |\n  # the file\n  Remove-Item",
+                          "Get-ChildItem gradle -Filter verification-metadata.xml\n  # the file\n  | Remove-Item",
+                          path="scripts/fix.ps1")
+        with self.subTest(run="run: | block"):
+            self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                               + "      - run: |\n          git ls-files gradle | grep verification-metadata.xml |  # then\n"
+                               "            xargs rm -f\n"},
+                              "android-ci.yml:9 deletes, moves or edits gradle/verification-metadata.xml")
+
+    def test_every_form_of_a_copy_target_directory_is_read(self):
+        # MR-2918 review r4: -tDIR, --target-directory=DIR and a prefix of it
+        # (--targ DIR) name the directory as -t DIR does.
+        self.assert_edits("ln --targ gradle \"$T/verification-metadata.xml\"")
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "cp -t\"$RUNNER_TEMP\" gradle/verification-metadata.xml\n"
+            "install --target-directory=\"$RUNNER_TEMP\" -m 644 gradle/verification-metadata.xml\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_mr2918_r4_shapes_that_pass(self):
+        # After --, words are names, not options: cp -- NAME -tgradle copies
+        # NAME onto a file called -tgradle. YAML block scalars under a quoted
+        # key or a list item are not pipes.
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\ncp -- verification-metadata.xml -tgradle\n",
+            ".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+            + "      - \"run\": |\n          ./gradlew help\n      - |\n        ./gradlew help\n"})
         self.assertEqual(rc, 0, out)
 
     def test_the_baseline_profile_line_passes_once_only(self):
