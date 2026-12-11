@@ -22,11 +22,12 @@ that off, and before this check none of the required checks would notice:
     ri, mi, rni, clc, sc, ac, ni); a >, >> or >| redirection onto it; an
     output option onto it (curl -o, wget -O, Invoke-WebRequest -OutFile); cp,
     install, ln, rsync, scp or Copy-Item onto it (its last word once options,
-    redirections and a trailing comment are dropped, or the word after -t or
-    -Destination) or into gradle/ under its name; or a pipeline that names it
-    and then hands what it prints to xargs rm or the like, or to a
-    PowerShell cmdlet such as Remove-Item. Named outright, in any case or
-    quoting, or through a variable that holds its name.
+    redirections and a trailing comment are dropped, or the directory after
+    cp's, install's or ln's -t, or the word after -Destination) or into
+    gradle/ under its name; or a pipeline that names it and then hands what
+    it prints to xargs rm or the like, or to a PowerShell cmdlet such as
+    Remove-Item. Named outright, in any case or quoting, or through a
+    variable assigned a value that names it (NAME=..., an env: key).
 
 Every tracked file is read except Markdown (prose; nothing runs it) and this
 check's own two files. Whole-line comments are skipped ('#' in YAML, shell,
@@ -47,13 +48,14 @@ an input's default: (a composite action's, workflow_call's or
 workflow_dispatch's; MR-2918).
 
 A command is read as the shell gets it (MR-2918): lines continued with \\,
-or with a PowerShell ` or a cmd ^ after a space, are one command; YAML's
-folded lines (a > block, or a plain or quoted value continued on
-more-indented lines) are one line; and a ;, &, |, && or || ends a command
-only outside quotes, never the & of a redirection (2>&1, &>) nor the | of
->|. The wrapper
-counts as Gradle however it is started: ./gradlew, gradle, .\\gradlew.bat,
-.\\gradlew, or a path ending in either (/ or \\).
+or with a PowerShell ` or a cmd ^ after a space, or ending in |, || or &&
+(or followed by a line that starts with |, as PowerShell 7 allows), are one
+command, reported at its first line; YAML's folded lines (a > block, or a
+plain or quoted value continued on more-indented lines) are one line; and a
+;, &, |, && or || ends a command only outside quotes, never the & of a
+redirection (2>&1, &>) nor the | of >|. The wrapper counts as Gradle however
+it is started: ./gradlew, gradle, .\\gradlew.bat, .\\gradlew, or a path
+ending in either (/ or \\).
 
 Not seen (a reviewer still reads these): a flag put together while the job
 runs (from pieces, a file, a command's output, eval, read or mapfile); one
@@ -61,14 +63,19 @@ held by a repository or organisation variable, a step output or a YAML list
 written one item per line; one passed through a shell function, an alias,
 "$@" or set --, or to Gradle started through a variable; a Gradle command
 built by a program (a Python or Kotlin argument list); escapes other than
-shell quoting (YAML's or Kotlin's "\\u0061"); and, for the metadata file, a
-program that deletes or writes it (Python, Kotlin, a script fed to sed -f),
-a path put together from pieces or matched by a glob (gradle/*.xml), a copy
-or download into the gradle directory not named as such (after cd gradle;
-curl -O, wget -P), the gradle directory removed or replaced as a whole, and
-a command that changes files without naming this one (patch, git apply,
-git reset, switch or stash, an archive unpacked, actions/download-artifact
-with path: gradle).
+shell quoting (YAML's or Kotlin's "\\u0061"); and, for the metadata file,
+any command or action not listed above that deletes or writes it (gzip,
+sponge, awk -i inplace, ruby -pi, yq -i, [IO.File]::WriteAllText or Delete,
+(Get-Item ...).Delete(), Start-BitsTransfer, a Python or Kotlin program, a
+script fed to sed -f, git sparse-checkout leaving it out, a find-and-replace
+action given it under with:), a variable that gets its name some other way
+(a for or while read loop, F=$(git ls-files ...)), a path put together
+from pieces or matched by a glob (gradle/*.xml), a copy or download into
+the gradle directory not named as such (after cd gradle; curl -O, wget -P),
+the gradle directory removed or replaced as a whole, and a command that
+changes files without naming this one (patch, git apply, git reset, switch
+or stash, an archive unpacked, actions/download-artifact with path:
+gradle).
 
 Only the file's name is matched, not its path, so a command that deletes or
 writes a copy of it elsewhere ($RUNNER_TEMP/verification-metadata.xml), or
@@ -135,6 +142,11 @@ SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
 # A line continued with \ (shell), or with ` or ^ after a space (PowerShell,
 # cmd; MR-2918).
 CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
+# MR-2918: a line ending in |, || or && goes on too, and a line starting with |
+# goes on from the one before; a YAML block scalar's "key: |" or "- |" is not
+# a pipe.
+LEADING_PIPE = re.compile(r"^\s*\|(?!\|)")
+YAML_BLOCK_START = re.compile(r"(?:^|:|^\s*-)\s*\|$")
 
 # MR-2918: what deletes, moves or rewrites the metadata file. EDIT_COMMAND
 # changes every file it names; COPY_COMMAND only its destination (_copy_targets);
@@ -148,7 +160,7 @@ EDIT_COMMAND = re.compile(
     r"|(?:^|[\s(`])(?:sed|perl)\s(?:.*\s)?(?:-[A-Za-z]*i\S*|--in-place\S*)(?=\s|$)"
     r"|(?:^|[\s(`])xmlstarlet\s(?:.*\s)?(?:-L|--inplace)(?=\s|$)"
     r"|(?:^|[\s(`])find\s(?:.*\s)?-delete(?=\s|$)", re.IGNORECASE)
-COPY_COMMAND = re.compile(r"(?:^|[\s(`])(?:cp|cpi|install|ln|Copy-Item|copy|xcopy|robocopy|rsync|scp)(?=\s|$)",
+COPY_COMMAND = re.compile(r"(?:^|[\s(`])(cp|cpi|install|ln|Copy-Item|copy|xcopy|robocopy|rsync|scp)(?=\s|$)",
                           re.IGNORECASE)
 # >| before > and >>: it writes even under set -C (noclobber).
 REDIRECT_TARGET = re.compile(r"(?:>\||>>?|\bof=)\s*(\S+)")
@@ -262,16 +274,33 @@ def _code_lines(path: str, text: str) -> list[tuple[int, str]]:
             if marker is None or not line.lstrip().startswith(marker)]
 
 
+def _ends_in_operator(stripped: str) -> bool:
+    """stripped ends in |, || or && outside quotes, so the command goes on on
+    the next line (MR-2918). Not a YAML block scalar's own "key: |" or "- |",
+    nor the | of >|."""
+    if not stripped.endswith(("|", "&&")) or YAML_BLOCK_START.search(stripped):
+        return False
+    return not _pipelines(stripped)[-1][-1].strip()
+
+
 def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
-    """Continued lines (\\, or ` or ^ after a space) joined into one command line."""
+    """Continued lines joined into one command line, numbered by its first:
+    a line ending in \\ (or ` or ^ after a space), or in |, || or && outside
+    quotes, goes on on the next (past blank lines), and a line starting with |
+    (PowerShell 7) goes on from the one before."""
     joined: list[tuple[int, str]] = []
     pending: tuple[int, str] | None = None
     for number, line in lines:
         if pending is not None:
             number, line = pending[0], pending[1] + " " + line.strip()
+        elif LEADING_PIPE.match(line) and joined:
+            number, before = joined.pop()
+            line = before.rstrip() + " " + line.strip()
         stripped = line.rstrip()
         if CONTINUATION.search(stripped):
             pending = (number, stripped[:-1])
+        elif _ends_in_operator(stripped):
+            pending = (number, stripped)
         else:
             pending = None
             joined.append((number, line))
@@ -344,20 +373,28 @@ def _without_comment(text: str) -> str:
 
 
 def _copy_targets(segment: str) -> list[str]:
-    """The words a copy command may write to: the word after -t or
-    --target-directory if given (GNU cp), else its last word once a trailing
-    comment, redirections and options are dropped; and the word after
-    PowerShell's -Destination (or a prefix of it, from -Des)."""
-    words = REDIRECTION.sub(" ", _without_comment(segment)).split()
+    """The words a copy command may write to: for cp, install and ln, the
+    directory given by -t DIR, -tDIR or --target-directory (or a prefix of it,
+    from --t) if any, case kept (-T says the last word is the file itself);
+    else its last word once a trailing comment, redirections and options are
+    dropped; and the word after PowerShell's -Destination (or a prefix of it,
+    from -Des). rsync's -t and scp's -T name no directory."""
+    text = REDIRECTION.sub(" ", _without_comment(segment))
+    command = COPY_COMMAND.search(text)
+    gnu = bool(command) and command.group(1) in ("cp", "install", "ln")
+    words = text.split()
     targets: list[str] = []
     directories: list[str] = []
     for k, word in enumerate(words):
         name, sep, value = word.partition("=" if word.startswith("--") else ":")
-        lower = name.lower()
         given = value if sep else (words[k + 1] if k + 1 < len(words) else "")
-        if lower in ("-t", "--target-directory"):
+        if gnu and word == "-t":
             directories.append(given)
-        elif len(lower) >= 4 and "-destination".startswith(lower):
+        elif gnu and word.startswith("-t") and not word.startswith("--"):
+            directories.append(word[2:])
+        elif gnu and name.startswith("--t") and "--target-directory".startswith(name):
+            directories.append(given)
+        elif len(name) >= 4 and "-destination".startswith(name.lower()):
             targets.append(given)
     plain = [w for w in words if not w.startswith("-") and w not in NOT_A_DESTINATION]
     if directories:
