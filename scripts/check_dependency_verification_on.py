@@ -22,12 +22,13 @@ that off, and before this check none of the required checks would notice:
     ri, mi, rni, clc, sc, ac, ni); a >, >> or >| redirection onto it; an
     output option onto it (curl -o, wget -O, Invoke-WebRequest -OutFile); cp,
     install, ln, rsync, scp or Copy-Item onto it (its last word once options,
-    redirections and a trailing comment are dropped, or the directory after
-    cp's, install's or ln's -t, or the word after -Destination) or into
-    gradle/ under its name; or a pipeline that names it and then hands what
-    it prints to xargs rm or the like, or to a PowerShell cmdlet such as
-    Remove-Item. Named outright, in any case or quoting, or through a
-    variable assigned a value that names it (NAME=..., an env: key).
+    redirections and a trailing comment are dropped, every word after -- a
+    name, or the directory after cp's, install's or ln's -t, or the word
+    after -Destination) or into gradle/ under its name; or a pipeline that
+    names it and then hands what it prints to xargs rm or the like, or to a
+    PowerShell cmdlet such as Remove-Item. Named outright, in any case or
+    quoting, or through a variable assigned a value that names it (NAME=...,
+    an env: key).
 
 Every tracked file is read except Markdown (prose; nothing runs it) and this
 check's own two files. Whole-line comments are skipped ('#' in YAML, shell,
@@ -49,7 +50,8 @@ workflow_dispatch's; MR-2918).
 
 A command is read as the shell gets it (MR-2918): lines continued with \\,
 or with a PowerShell ` or a cmd ^ after a space, or ending in |, || or &&
-(or followed by a line that starts with |, as PowerShell 7 allows), are one
+(or followed by a line that starts with |, as PowerShell 7 allows; a
+trailing # comment and comment lines between do not end it), are one
 command, reported at its first line; YAML's folded lines (a > block, or a
 plain or quoted value continued on more-indented lines) are one line; and a
 ;, &, |, && or || ends a command only outside quotes, never the & of a
@@ -146,7 +148,7 @@ CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
 # goes on from the one before; a YAML block scalar's "key: |" or "- |" is not
 # a pipe.
 LEADING_PIPE = re.compile(r"^\s*\|(?!\|)")
-YAML_BLOCK_START = re.compile(r"(?:^|:|^\s*-)\s*\|$")
+YAML_BLOCK_START = re.compile(r"""^\s*(?:-\s+)?(?:[\w.-]+|"[^"]*"|'[^']*')[ \t]*:\s*\|$|^\s*-\s*\|$""")
 
 # MR-2918: what deletes, moves or rewrites the metadata file. EDIT_COMMAND
 # changes every file it names; COPY_COMMAND only its destination (_copy_targets);
@@ -275,37 +277,45 @@ def _code_lines(path: str, text: str) -> list[tuple[int, str]]:
 
 
 def _ends_in_operator(stripped: str) -> bool:
-    """stripped ends in |, || or && outside quotes, so the command goes on on
-    the next line (MR-2918). Not a YAML block scalar's own "key: |" or "- |",
-    nor the | of >|."""
-    if not stripped.endswith(("|", "&&")) or YAML_BLOCK_START.search(stripped):
+    """stripped, without a trailing comment, ends in |, || or && outside
+    quotes, so the command goes on on the next line (MR-2918). Not a YAML
+    block scalar's own "key: |" or "- |" line, nor the | of >|."""
+    code = _without_comment(stripped).rstrip()
+    if not code.endswith(("|", "&&")) or YAML_BLOCK_START.match(code):
         return False
-    return not _pipelines(stripped)[-1][-1].strip()
+    return not _pipelines(code)[-1][-1].strip()
 
 
 def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """Continued lines joined into one command line, numbered by its first:
     a line ending in \\ (or ` or ^ after a space), or in |, || or && outside
-    quotes, goes on on the next (past blank lines), and a line starting with |
-    (PowerShell 7) goes on from the one before."""
+    quotes, goes on on the next (past blank lines and lines that are only a #
+    comment, its own trailing comment dropped), and a line starting with |
+    (PowerShell 7) goes on from the last one before it that is not only a
+    comment."""
     joined: list[tuple[int, str]] = []
-    pending: tuple[int, str] | None = None
+    pending: tuple[int, str, bool] | None = None  # (number, text, continued after an operator)
     for number, line in lines:
         if pending is not None:
+            if pending[2] and line.lstrip().startswith("#"):
+                continue
             number, line = pending[0], pending[1] + " " + line.strip()
         elif LEADING_PIPE.match(line) and joined:
-            number, before = joined.pop()
-            line = before.rstrip() + " " + line.strip()
+            k = len(joined) - 1
+            while k and joined[k][1].lstrip().startswith("#"):
+                k -= 1
+            number, before = joined.pop(k)
+            line = _without_comment(before).rstrip() + " " + line.strip()
         stripped = line.rstrip()
         if CONTINUATION.search(stripped):
-            pending = (number, stripped[:-1])
+            pending = (number, stripped[:-1], False)
         elif _ends_in_operator(stripped):
-            pending = (number, stripped)
+            pending = (number, _without_comment(stripped).rstrip(), True)
         else:
             pending = None
             joined.append((number, line))
     if pending is not None:
-        joined.append(pending)
+        joined.append((pending[0], pending[1]))
     return joined
 
 
@@ -378,11 +388,14 @@ def _copy_targets(segment: str) -> list[str]:
     from --t) if any, case kept (-T says the last word is the file itself);
     else its last word once a trailing comment, redirections and options are
     dropped; and the word after PowerShell's -Destination (or a prefix of it,
-    from -Des). rsync's -t and scp's -T name no directory."""
+    from -Des). rsync's -t and scp's -T name no directory. After a -- word,
+    every word is a name, never an option."""
     text = REDIRECTION.sub(" ", _without_comment(segment))
     command = COPY_COMMAND.search(text)
     gnu = bool(command) and command.group(1) in ("cp", "install", "ln")
     words = text.split()
+    end = words.index("--") if "--" in words else len(words)
+    words, names = words[:end], words[end + 1:]
     targets: list[str] = []
     directories: list[str] = []
     for k, word in enumerate(words):
@@ -397,6 +410,7 @@ def _copy_targets(segment: str) -> list[str]:
         elif len(name) >= 4 and "-destination".startswith(name.lower()):
             targets.append(given)
     plain = [w for w in words if not w.startswith("-") and w not in NOT_A_DESTINATION]
+    plain += [w for w in names if w not in NOT_A_DESTINATION]
     if directories:
         targets += directories
     elif plain:
