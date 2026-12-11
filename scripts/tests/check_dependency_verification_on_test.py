@@ -586,6 +586,22 @@ class GuardTest(unittest.TestCase):
             "sudo -- cp -- verification-metadata.xml -tgradle\n"})
         self.assertEqual(rc, 0, out)
 
+    def test_a_copy_after_a_wrappers_own_options_fails(self):
+        # MR-2918 review r6: only the words after the copy command are its
+        # own; a wrapper's -t before it (xargs's, ionice's, sudo's) is not
+        # cp's, so the copy's last word is still its destination.
+        self.assert_edits("xargs -t cp foo gradle/verification-metadata.xml",
+                          "ionice -t cp foo gradle/verification-metadata.xml",
+                          "sudo -t T cp foo gradle/verification-metadata.xml")
+
+    def test_mr2918_r6_shapes_that_pass(self):
+        # A wrapper's own -t before cp does not hide cp's own -t (here the
+        # file is copied elsewhere).
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "xargs -t cp -t \"$RUNNER_TEMP\" gradle/verification-metadata.xml\n"})
+        self.assertEqual(rc, 0, out)
+
     def test_the_baseline_profile_line_passes_once_only(self):
         twice = CLEAN[".github/workflows/baseline-profile.yml"] + f"          {BASELINE_LINE}\n            help\n"
         self.assert_fails({".github/workflows/baseline-profile.yml": twice},
