@@ -200,7 +200,7 @@ class HomeConnectionModelTest {
     }
 
     /**
-     * MR-2492 round 2 (lead vpn-c6, as Desktop #464): a location the user
+     * MR-2492 round 2 (as Desktop #464): a location the user
      * picked whose server went offline, with nothing reachable left in its
      * country, stops and offers the server list. Only that sentence: other
      * refusals keep no remedy, and a plan with nothing it can use is no

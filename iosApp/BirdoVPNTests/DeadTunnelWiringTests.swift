@@ -1,6 +1,6 @@
 import XCTest
 
-/// #605 review round 1 (vpn-88, 2026-12-05): where the dead-tunnel probe meets
+/// #605 review round 1 (2026-12-05): where the dead-tunnel probe meets
 /// the extension's heartbeat (MR-2524), and the host's lapsed-trip fail-open.
 ///
 /// Source pins: PacketTunnelProvider (NetworkExtension, WireGuardKit) and

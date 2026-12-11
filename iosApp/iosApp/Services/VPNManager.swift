@@ -116,7 +116,7 @@ final class VPNManager: @unchecked Sendable {
     var onKillSwitchStateChange: ((KillSwitchSystemState?) -> Void)?
 
     /// Read the kill-switch state from a FRESH copy of the system's
-    /// configuration and report it (vpn-d3 review). The in-memory `manager`
+    /// configuration and report it (from a review). The in-memory `manager`
     /// only knows this app's own edits: turning the VPN off in iOS Settings
     /// (which also turns On Demand off) or choosing another VPN there never
     /// reaches it, and a failed save leaves it edited while the system kept the

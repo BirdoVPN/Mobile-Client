@@ -346,7 +346,7 @@ class IosConnectRefusalWiringTest {
 
     @Test
     fun `the refusal copy is Android's, word for word`() {
-        // vpn-d8's parity decision: no per-reason sentences of iOS's own.
+        // The parity decision: no per-reason sentences of iOS's own.
         val swift = source(refusalPath)
         assertEquals(
             "$refusalPath: genericMessage vs Android's error_connect_failed",

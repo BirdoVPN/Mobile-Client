@@ -105,7 +105,7 @@ run_case yes 1 "$(failure "Execution failed for task ':app:compileDebugKotlin'."
 check "the offline build's output still reaches the log" \
   eval 'grep -q "Execution failed for task" "$work/out.log"'
 
-# Review fold (vpn-9d on #687: M1, L1, L2). Each case below fails against the
+# Review fold (#687: M1, L1, L2). Each case below fails against the
 # version it guards: the old bare-word trigger, a dropped 2>&1, an unquoted
 # "$@".
 
