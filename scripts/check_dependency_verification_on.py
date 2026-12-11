@@ -24,7 +24,8 @@ that off, and before this check none of the required checks would notice:
     install, ln, rsync, scp or Copy-Item onto it (its last word once options,
     redirections and a trailing comment are dropped, every word after the
     copy's own -- a name, or the directory after cp's, install's or ln's -t,
-    or the word after -Destination) or into gradle/ under its name; or a
+    or the word after -Destination; only the words after the copy command
+    count, never a wrapper's before it) or into gradle/ under its name; or a
     pipeline that names it and then hands what it prints to xargs rm or the
     like, or to a PowerShell cmdlet such as Remove-Item. Named outright, in
     any case or quoting, or through a variable assigned a value that names
@@ -70,12 +71,13 @@ any command or action not listed above that deletes or writes it (gzip,
 sponge, awk -i inplace, ruby -pi, yq -i, [IO.File]::WriteAllText or Delete,
 (Get-Item ...).Delete(), Start-BitsTransfer, a Python or Kotlin program, a
 script fed to sed -f, git sparse-checkout leaving it out, a find-and-replace
-action given it under with:), a variable that gets its name some other way
-(a for or while read loop, F=$(git ls-files ...)), a heredoc that feeds
-its name to a pipe (cat <<EOF | xargs rm), a # inside an unquoted ${...}
-(${X:- #}), which is read as a comment, a path put together from pieces
-or matched by a glob (gradle/*.xml), a copy or download into
-the gradle directory not named as such (after cd gradle; curl -O, wget -P),
+action given it under with:), a command named by its path (/bin/rm,
+/usr/bin/cp, xcopy.exe by its full path), a variable that gets its name some
+other way (a for or while read loop, F=$(git ls-files ...)), a heredoc that
+feeds its name to a pipe (cat <<EOF | xargs rm), a # inside an unquoted
+${...} (${X:- #}), which is read as a comment, a path put together from
+pieces or matched by a glob (gradle/*.xml), a copy or download into the
+gradle directory not named as such (after cd gradle; curl -O, wget -P),
 the gradle directory removed or replaced as a whole, and a command that
 changes files without naming this one (patch, git apply, git reset, switch
 or stash, an archive unpacked, actions/download-artifact with path:
@@ -392,22 +394,22 @@ def _copy_targets(segment: str) -> list[str]:
     from --t) if any, case kept (-T says the last word is the file itself);
     else its last word once a trailing comment, redirections and options are
     dropped; and the word after PowerShell's -Destination (or a prefix of it,
-    from -Des). rsync's -t and scp's -T name no directory. After a -- that
-    follows the copy command, every word is a name, never an option; a --
-    before it (sudo's, env's, nice's or timeout's own) ends only that
-    command's options."""
+    from -Des). rsync's -t and scp's -T name no directory. Only the words
+    after the copy command are its own: the words before it (a wrapper such
+    as sudo, env, xargs, ionice or timeout, its options and its own --)
+    name nothing. After a -- among the copy's own words, every word is a
+    name, never an option."""
     text = REDIRECTION.sub(" ", _without_comment(segment))
     command = COPY_COMMAND.search(text)
     gnu = bool(command) and command.group(1) in ("cp", "install", "ln")
-    start = command.end() if command else 0
-    words, after = text[:start].split(), text[start:].split()
+    after = text[command.end() if command else 0:].split()
     end = after.index("--") if "--" in after else len(after)
-    words, names = words + after[:end], after[end + 1:]
+    own, names = after[:end], after[end + 1:]
     targets: list[str] = []
     directories: list[str] = []
-    for k, word in enumerate(words):
+    for k, word in enumerate(own):
         name, sep, value = word.partition("=" if word.startswith("--") else ":")
-        given = value if sep else (words[k + 1] if k + 1 < len(words) else "")
+        given = value if sep else (own[k + 1] if k + 1 < len(own) else "")
         if gnu and word == "-t":
             directories.append(given)
         elif gnu and word.startswith("-t") and not word.startswith("--"):
@@ -416,7 +418,7 @@ def _copy_targets(segment: str) -> list[str]:
             directories.append(given)
         elif len(name) >= 4 and "-destination".startswith(name.lower()):
             targets.append(given)
-    plain = [w for w in words if not w.startswith("-") and w not in NOT_A_DESTINATION]
+    plain = [w for w in own if not w.startswith("-") and w not in NOT_A_DESTINATION]
     plain += [w for w in names if w not in NOT_A_DESTINATION]
     if directories:
         targets += directories
