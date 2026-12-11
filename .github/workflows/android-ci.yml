@@ -303,6 +303,33 @@ jobs:
           python3 -I "$guard" --root . || rc=1
           exit "$rc"
 
+      # MR-2959: no internal handles (vpn- and two hex digits) in tracked
+      # files. This repository is public, so review notes cite the pull
+      # request, the row or the review round. As above, the self-test runs
+      # first and the BASE commit's copy runs too, so a pull request cannot
+      # loosen the pattern. Runs on every pull request, iOS-only ones included.
+      - name: No internal handles in tracked files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_no_internal_ids.py
+          python3 scripts/tests/check_no_internal_ids_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-ids-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-ids-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no

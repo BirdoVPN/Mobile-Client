@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/check_no_internal_ids.py (MR-2959).
+
+On a pull request that adds no internal handle the guard has nothing to find,
+so a guard that could never fail would look the same. Each fixture puts a
+handle into a tracked text file and must fail; the fixture tree it starts from
+(text that comes close without being one, and a binary file) must pass. The
+handles are put together here at run time from made-up hex digits, so this
+file never holds one itself.
+Run: python3 scripts/tests/check_no_internal_ids_test.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_spec = importlib.util.spec_from_file_location(
+    "check_no_internal_ids", os.path.join(ROOT, "scripts", "check_no_internal_ids.py"))
+guard = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(guard)
+
+PREFIX = "vpn" + "-"
+HANDLE = PREFIX + "0f"       # a made-up handle: the prefix and two hex digits
+OTHER = PREFIX + "a7"
+
+CLEAN = {
+    "app/src/main/java/app/birdo/vpn/Fixture.kt":
+        b"package app.birdo.vpn\n\n// Review round 2 (#687): nothing here names anyone.\nclass Fixture\n",
+    "iosApp/iosApp/Fixture.swift": b"import Foundation\n\n/// MR-2524 review F1 (2026-11-25).\nstruct Fixture {}\n",
+    # Close, but not a handle: no word boundary before or after it, a digit
+    # that is not hex, upper case, three hex digits, or the prefix alone.
+    "docs/near-misses.md": ("open" + HANDLE + " " + HANDLE + "x " + PREFIX + "0g " + HANDLE.upper() + " "
+                            + PREFIX + "0fa " + PREFIX + " app.birdo.vpn birdo-vpn\n").encode(),
+    # Binary, as git counts it (a NUL in the first 8000 bytes): skipped.
+    "store-assets/fixture.png": b"\x89PNG\r\n\x1a\n\0\0\0" + HANDLE.encode() + b"\0",
+}
+
+
+class GuardTest(unittest.TestCase):
+    def run_guard(self, changes: dict[str, bytes]) -> tuple[int, str]:
+        files = dict(CLEAN)
+        files.update(changes)
+        with tempfile.TemporaryDirectory() as tmp:
+            for path, content in files.items():
+                full = os.path.join(tmp, path)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as f:
+                    f.write(content)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = guard.main(["--root", tmp])
+            return rc, out.getvalue()
+
+    def assert_fails(self, changes: dict[str, bytes], *needles: str) -> str:
+        rc, out = self.run_guard(changes)
+        self.assertEqual(rc, 1, out)
+        for needle in needles:
+            self.assertIn(needle, out)
+        for handle in (HANDLE, OTHER):
+            self.assertNotIn(handle, out, "the log must not repeat the handle")
+        return out
+
+    def test_clean_tree_passes(self):
+        rc, out = self.run_guard({})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok: no internal handle in 3 tracked text files (1 binary files skipped)", out)
+        self.assertNotIn("::error", out)
+
+    def test_a_handle_in_a_kotlin_comment_fails(self):
+        self.assert_fails({"app/src/test/java/app/birdo/vpn/FixtureTest.kt":
+                           f"package app.birdo.vpn\n\n// ── {HANDLE} review M1: a fixture ──\nclass FixtureTest\n".encode()},
+                          "::error file=app/src/test/java/app/birdo/vpn/FixtureTest.kt,line=3::")
+
+    def test_a_handle_in_a_swift_doc_comment_fails(self):
+        self.assert_fails({"iosApp/iosApp/Fixture.swift":
+                           f"import Foundation\n\n/// configuration and report it ({HANDLE} review).\n".encode()},
+                          "::error file=iosApp/iosApp/Fixture.swift,line=3::")
+
+    def test_a_possessive_or_hyphenated_handle_fails(self):
+        out = self.assert_fails({"docs/a.md": f"{HANDLE}'s decision\n".encode(),
+                                 "docs/b.md": f"see {HANDLE}-review\n".encode()})
+        self.assertEqual(out.count("::error"), 2, out)
+
+    def test_a_handle_in_a_shell_comment_or_a_workflow_fails(self):
+        out = self.assert_fails({".github/scripts/fixture.sh": f"#!/usr/bin/env bash\n# Review fold ({HANDLE} on #1)\n".encode(),
+                                 ".github/workflows/fixture.yml": f"name: x\n# {OTHER}\n".encode()},
+                                "::error file=.github/scripts/fixture.sh,line=2::",
+                                "::error file=.github/workflows/fixture.yml,line=2::")
+        self.assertEqual(out.count("::error"), 2, out)
+
+    def test_a_handle_on_the_first_or_last_line_without_a_newline_fails(self):
+        self.assert_fails({"docs/first.md": f"{HANDLE} first".encode()}, "::error file=docs/first.md,line=1::")
+        self.assert_fails({"docs/last.md": f"one\ntwo\n({OTHER})".encode()}, "::error file=docs/last.md,line=3::")
+
+    def test_every_handle_is_reported(self):
+        out = self.assert_fails({"docs/many.md": f"{HANDLE} and {OTHER}\n\n{HANDLE}\n".encode()})
+        self.assertEqual(out.count("::error"), 3, out)
+        self.assertIn("3 internal handle(s)", out)
+
+    def test_the_git_index_is_read_not_the_working_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
+
+            def write(path: str, data: bytes) -> None:
+                with open(os.path.join(tmp, path), "wb") as f:
+                    f.write(data)
+
+            git("init", "-q")
+            write("staged.md", f"({HANDLE})\n".encode())
+            git("add", "staged.md")
+            write("staged.md", b"clean in the working tree only\n")
+            write("untracked.md", f"({OTHER})\n".encode())
+            errors, read, _skipped = guard.check(tmp)
+            self.assertEqual(read, 1)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("file=staged.md,line=1", errors[0])
+
+    def test_this_repository_passes(self):
+        # The real tree, read from git's index the way CI reads it.
+        if not os.path.exists(os.path.join(ROOT, ".git")):
+            self.skipTest("not a git checkout")
+        errors, read, _skipped = guard.check(ROOT)
+        self.assertEqual(errors, [], "\n".join(errors))
+        self.assertGreater(read, 400)
+
+
+if __name__ == "__main__":
+    sys.exit(0 if unittest.main(exit=False, verbosity=1).result.wasSuccessful() else 1)

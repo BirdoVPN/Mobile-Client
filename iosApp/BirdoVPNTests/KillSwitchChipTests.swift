@@ -59,7 +59,7 @@ final class KillSwitchChipTests: XCTestCase {
         XCTAssertTrue(armed.isArmed)
     }
 
-    /// vpn-d3 review: the VPN switched off in iOS Settings, or another app's
+    /// From a review: the VPN switched off in iOS Settings, or another app's
     /// VPN chosen there, clears `isEnabled` while the rule and the flag stay
     /// in the profile. Nothing is blocked or held then, so neither chip may
     /// claim it.

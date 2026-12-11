@@ -1759,7 +1759,7 @@ class VpnManager @Inject constructor(
         // Counts only: whether it moves and how far, never which relay.
         android.util.Log.i("VpnManager", RelayRetry.logLine(planned, spentBefore))
         if (planned == null) {
-            // Round 2 (lead vpn-c6): nothing this plan can use is left anywhere
+            // Review round 2: nothing this plan can use is left anywhere
             // is a plan matter, said as a quick connect says it. Otherwise it
             // is reachability: a location the user picked has nothing left in
             // its country, or a deleted server's country is unknown; Home

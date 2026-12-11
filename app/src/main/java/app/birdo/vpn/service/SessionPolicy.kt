@@ -750,7 +750,7 @@ internal object SessionCopy {
      * never leaves its country without a tap), or the server is no longer
      * listed at all. Home offers Choose server beside it (homeRemedy). The
      * call to action is Desktop #464's. When nothing the plan can use is left
-     * anywhere, it is [NO_SERVERS] instead (lead vpn-c6, round 2).
+     * anywhere, it is [NO_SERVERS] instead (review round 2).
      * Owner wording sign-off pending; this is the one place the sentence lives.
      */
     const val SERVER_UNREACHABLE = "This server isn't reachable right now. Choose a server to connect."

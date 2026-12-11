@@ -89,7 +89,7 @@ final class ConnectRefusalTests: XCTestCase {
         }
     }
 
-    /// Android's `error_connect_failed`, word for word (vpn-d8's parity
+    /// Android's `error_connect_failed`, word for word (the parity
     /// decision): the one sentence for a refusal with nothing showable.
     private static let androidConnectFailed =
         "Couldn't connect to this server. Try again, or choose another location."

@@ -29,7 +29,7 @@ struct KillSwitchSystemState: Equatable, Sendable {
     /// `NEVPNManager.isEnabled`: this app's configuration is the one the system
     /// will use. Turning the VPN off in iOS Settings, or choosing another
     /// app's VPN there, clears it, and then none of the flags below does
-    /// anything (vpn-d3 review).
+    /// anything (from a review).
     var configurationEnabled: Bool
     /// `NEVPNManager.isOnDemandEnabled`.
     var onDemandEnabled: Bool
