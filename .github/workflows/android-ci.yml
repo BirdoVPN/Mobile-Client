@@ -583,7 +583,6 @@ jobs:
       - name: Build Android for CodeQL
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
-            -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
       - name: Perform CodeQL Analysis

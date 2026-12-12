@@ -208,7 +208,7 @@ x86-64: `native/build.ps1` (Windows) does not remap paths.
   one repository (Google's Maven or Maven Central; `settings.gradle.kts` says why the
   Gradle Plugin Portal is not listed). `.github/workflows/gradle-verification-metadata.yml`
   writes it from fresh downloads on a cold cache (Linux with every CI and release
-  task, then Windows for its own `aapt2` and Kotlin/Native compiler; no workflow
+  task, then Windows for its own `aapt2`; no workflow
   builds the Android app on macOS, so a Gradle build on a Mac first adds those osx
   entries, see the workflow header). On a pull request it fails when the committed
   file differs from that fresh write, when a checksum changed for a version the base

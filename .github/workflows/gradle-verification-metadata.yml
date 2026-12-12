@@ -20,9 +20,10 @@ name: Gradle verification metadata
 # its own invocation: -PplayBuild=true flips BuildConfig.IS_PLAY_BUILD for
 # EVERY variant, and the unit tests assert the default build is not a Play
 # build (run 44216762860 ran them with it: 62 failed, then the worker OOMed).
-# aapt2 and the Kotlin/Native compiler (kotlin-native-prebuilt) are per-OS
-# artifacts, so the Windows job adds its own on top: a build there needs those
-# entries. It runs resource processing only. Lint and the unit tests resolve
+# aapt2 is a per-OS artifact (kotlin-native-prebuilt was one too, until
+# :shared dropped its Apple targets in MR-2858), so the Windows job adds its
+# own on top: a build there needs those entries. It runs resource processing
+# only. Lint and the unit tests resolve
 # no per-OS artifact on Linux, so a Windows run of them is expected to need
 # nothing more, but that is not exercised here (Windows minutes cost double);
 # a Windows build that does stop on a missing entry adds it with the local
