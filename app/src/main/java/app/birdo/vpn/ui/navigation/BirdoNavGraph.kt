@@ -762,6 +762,7 @@ fun BirdoNavGraph(
                             vpnViewModel.fetchSubscription()
                             navController.navigate(Screen.Subscription.route)
                         },
+                        onOpenUrl = { settingsViewModel.openUrl(it) },
                     )
                 }
             }
