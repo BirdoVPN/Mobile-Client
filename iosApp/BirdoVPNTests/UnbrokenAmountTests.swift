@@ -398,7 +398,7 @@ final class UnbrokenAmountTests: XCTestCase {
     /// break a name or a chip at .large, and that break must show in its size,
     /// or this check could not see one.
     func testThePlanCardAtTheDefaultSizeWithTopOfRangePrices() {
-        var rows: [(label: String, before: AnyView, after: AnyView)] = []
+        var rows: [(price: String, label: String, before: AnyView, after: AnyView)] = []
         var brokenBefore = 0
         for size: DynamicTypeSize in [.large, .xxxLarge] {
             for entry in TopOfRangePrices.all {
@@ -431,7 +431,8 @@ final class UnbrokenAmountTests: XCTestCase {
                         }
                         print("MR-2917 CARD \(label): before, broken \(broken) | now \(expected.name)")
                         if size == .large && !plan.chips.isEmpty {
-                            rows.append(("\(entry.name), \(plan.name) \(plan.chips.count), \(Int(width)) pt",
+                            rows.append((entry.name,
+                                         "\(entry.name), \(plan.name) \(plan.chips.count), \(Int(width)) pt",
                                          AnyView(old.frame(width: width, alignment: .leading)),
                                          AnyView(new.frame(width: width, alignment: .leading))))
                         }
@@ -440,19 +441,24 @@ final class UnbrokenAmountTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(brokenBefore, 0, "the old row broke nothing at .large: this test shows nothing")
-        keep(VStack(alignment: .leading, spacing: 14) {
-                 ForEach(Array(rows.enumerated()), id: \.offset) { row in
-                     Text(row.element.label + ": before, then MR-2917")
-                         .birdoFont(11, weight: .semibold)
-                         .foregroundStyle(Color.white.opacity(0.6))
-                     row.element.before
-                     row.element.after
+        // One picture per price. All 24 cards in one picture could not be
+        // written as a PNG in Apple CI.
+        for entry in TopOfRangePrices.all {
+            let cards = rows.filter { $0.price == entry.name }
+            keep(VStack(alignment: .leading, spacing: 14) {
+                     ForEach(Array(cards.enumerated()), id: \.offset) { row in
+                         Text(row.element.label + ": before, then MR-2917")
+                             .birdoFont(11, weight: .semibold)
+                             .foregroundStyle(Color.white.opacity(0.6))
+                         row.element.before
+                         row.element.after
+                     }
                  }
-             }
-             .padding(16)
-             .background(Color.black)
-             .environment(\.dynamicTypeSize, .large),
-             as: "mr2917-plan-card-large-top-of-range")
+                 .padding(16)
+                 .background(Color.black)
+                 .environment(\.dynamicTypeSize, .large),
+                 as: "mr2917-plan-card-large-" + entry.name.replacingOccurrences(of: " ", with: "-"))
+        }
     }
 
     /// An everyday price keeps the row as it was, to the point.
@@ -508,7 +514,9 @@ final class UnbrokenAmountTests: XCTestCase {
             return XCTFail("\(name): no PNG encoder")
         }
         CGImageDestinationAddImage(png, image, nil)
-        guard CGImageDestinationFinalize(png) else { return XCTFail("\(name): PNG not written") }
+        guard CGImageDestinationFinalize(png) else {
+            return XCTFail("\(name): PNG not written, \(image.width)x\(image.height) px")
+        }
         let attachment = XCTAttachment(data: data as Data, uniformTypeIdentifier: UTType.png.identifier)
         attachment.name = name
         attachment.lifetime = .keepAlways
