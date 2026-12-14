@@ -303,6 +303,33 @@ jobs:
           python3 -I "$guard" --root . || rc=1
           exit "$rc"
 
+      # MR-2959: no internal handles (vpn- and two hex digits) in tracked
+      # files. This repository is public, so review notes cite the pull
+      # request, the row or the review round. As above, the self-test runs
+      # first and the BASE commit's copy runs too, so a pull request cannot
+      # loosen the pattern. Runs on every pull request, iOS-only ones included.
+      - name: No internal handles in tracked files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_no_internal_ids.py
+          python3 scripts/tests/check_no_internal_ids_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-ids-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-ids-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no
@@ -365,7 +392,8 @@ jobs:
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
       # (MR-2536), and the build asc-create-version.yml attaches to a version,
-      # which runs only by hand (MR-2691), and the wait-and-retry of
+      # which runs only by hand (MR-2691), and the release signing values, which
+      # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
       # Play listing's one language, published only by hand (MR-3008), and that a
@@ -379,6 +407,7 @@ jobs:
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
           python3 scripts/tests/asc_create_version_test.py
+          python3 scripts/tests/check_release_workflow_gates_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
           bash .github/scripts/gradle-cache-write-test.sh
           bash scripts/tests/self_tests_keep_to_their_own_repo_test.sh
@@ -588,7 +617,6 @@ jobs:
       - name: Build Android for CodeQL
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
-            -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
       - name: Perform CodeQL Analysis
