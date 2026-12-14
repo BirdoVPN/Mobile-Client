@@ -1,6 +1,6 @@
 import Foundation
 
-/// MR-2833 (vpn-88's #710 NIT): what the source-text guards read.
+/// MR-2833 (from #710's review): what the source-text guards read.
 ///
 /// `code` blanks comments the way the compiler sees them (line comments, block
 /// comments, nested ones) and keeps string literals whole, so a `//` in a URL

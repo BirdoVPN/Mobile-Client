@@ -106,7 +106,7 @@ arrives only while the node still carries the peer. A node that has already
 dropped the peer carries nothing; the dead-tunnel check (MR-1622) and the
 dead-key probe find that instead.
 
-#### Bounds and accepted costs (MR-2833, vpn-88's #710 NITs)
+#### Bounds and accepted costs (MR-2833, from #710's review)
 
 - **How often the probe leaves the tunnel.** Only after a dead-tunnel verdict.
   When the answer hands the session to the host and the verdict was the fast

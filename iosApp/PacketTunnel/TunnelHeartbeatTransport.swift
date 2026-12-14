@@ -73,7 +73,7 @@ final class TunnelHeartbeatTransport: @unchecked Sendable {
         let start: @Sendable () -> Void
         let stop: @Sendable () -> Void
         if #available(iOS 18.0, macOS 15.0, *) {
-            // MR-2833 (vpn-88's #710 NIT): `virtualInterface` is nil until the
+            // MR-2833 (from #710's review): `virtualInterface` is nil until the
             // tunnel's network settings are applied, and again once it stops.
             // The beat is then skipped, by design: the provider logs "Heartbeat
             // skipped: no route into the tunnel" and the next beat 30 s later

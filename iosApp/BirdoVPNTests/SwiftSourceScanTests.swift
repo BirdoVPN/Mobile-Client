@@ -1,6 +1,6 @@
 import XCTest
 
-/// MR-2833 (vpn-88's #710 NIT): the source-text guards read code, not prose,
+/// MR-2833 (from #710's review): the source-text guards read code, not prose,
 /// and the PacketTunnel guards read every Swift file the target compiles.
 ///
 /// TunnelRouteContractGuardTests dropped everything after the first `//` on a

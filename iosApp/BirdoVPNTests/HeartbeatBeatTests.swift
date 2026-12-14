@@ -3,7 +3,7 @@ import XCTest
 /// The extension's 30 s beat around its exchange, RUN rather than read
 /// (HeartbeatBeat.swift).
 ///
-/// MR-2831 (vpn-88 LOW-3): the liveness loop hands each beat to a
+/// MR-2831 (#710's review, LOW-3): the liveness loop hands each beat to a
 /// `HeartbeatSingleFlight` and goes straight on. The beat goes through the
 /// tunnel (MR-953 F1), so on a dead tunnel, the one MR-1622 exists to catch,
 /// it runs to its 20 s deadline; awaited, it held the 10 s liveness sample
@@ -142,7 +142,7 @@ final class HeartbeatBeatTests: XCTestCase {
 
     // MARK: - MR-2832: what one beat's result means
 
-    // vpn-88 LOW-4: only a 2xx whose body decodes as the host's
+    // #710's review, LOW-4: only a 2xx whose body decodes as the host's
     // HeartbeatResult reaches `actOnHeartbeat`; every transport failure,
     // non-2xx and decode failure is ignored, so a missed beat never ends a
     // live tunnel. That rule lived inline in the provider, which this bundle
@@ -177,7 +177,7 @@ final class HeartbeatBeatTests: XCTestCase {
     }
 
     /// Every other transport error is ignored and logged by its case's name
-    /// (vpn-88 LOW-1), the closed vocabulary `HeartbeatTransportError` is.
+    /// (#710's review, LOW-1), the closed vocabulary `HeartbeatTransportError` is.
     func testEveryTransportErrorIsIgnoredAndNamedByItsCase() {
         for error in HeartbeatTransportError.allCases where error != .tunnelUnavailable {
             XCTAssertEqual(HeartbeatBeatOutcome.of(.failure(error)), .transportFailed(cause: String(describing: error)), "\(error)")

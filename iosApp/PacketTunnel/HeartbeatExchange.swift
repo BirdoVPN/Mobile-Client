@@ -15,7 +15,7 @@ import Foundation
 /// is this type under its old name.
 ///
 /// Payload-free, and `CaseIterable` keeps it so: the provider logs a failed
-/// beat by its case's name, `%{public}` (vpn-88 LOW-1), so a case may never
+/// beat by its case's name, `%{public}` (#710's review, LOW-1), so a case may never
 /// carry a host, a URL or anything else.
 enum HeartbeatTransportError: Error, Equatable, CaseIterable {
     /// No way into the tunnel right now. The beat was not sent anywhere.
@@ -74,7 +74,7 @@ final class HeartbeatExchangeCompletion: @unchecked Sendable {
         return finished
     }
 
-    /// Where every exchange's deadline fires (MR-2830, vpn-88 LOW-2).
+    /// Where every exchange's deadline fires (MR-2830: #710's review, LOW-2).
     ///
     /// Not the exchange's own queue: that one also runs the iOS 18 verify
     /// block, whose `SecTrustEvaluateWithError` is synchronous and may block
@@ -270,7 +270,7 @@ enum HeartbeatExchangeOutcome {
     }
 }
 
-/// What one read did to an exchange (MR-2833, vpn-88's #710 NIT). Both
+/// What one read did to an exchange (MR-2833, from #710's review). Both
 /// exchanges read with `ResponseReader.step` and do what it says.
 enum HeartbeatReadStep: Equatable {
     /// The answer: stop reading.

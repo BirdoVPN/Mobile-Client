@@ -79,7 +79,7 @@ final class HeartbeatExchangeTests: XCTestCase {
         XCTAssertEqual(calls.count("stop"), 1)
     }
 
-    /// MR-2830 (vpn-88 LOW-2): the exchange's queue also runs the iOS 18
+    /// MR-2830 (#710's review, LOW-2): the exchange's queue also runs the iOS 18
     /// verify block, whose `SecTrustEvaluateWithError` is synchronous and may
     /// block on the network, and every connection callback. The deadline must
     /// fire on time while that queue is busy: here a block the connection put
@@ -487,7 +487,7 @@ final class HeartbeatExchangeTests: XCTestCase {
         }
     }
 
-    // MARK: - Only a clean close ends the stream (MR-2833, vpn-88's #710 NIT)
+    // MARK: - Only a clean close ends the stream (MR-2833, from #710's review)
 
     /// A body with no length, not chunked: only the server's close ends it.
     private let untilClose = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"valid\":tr".utf8)

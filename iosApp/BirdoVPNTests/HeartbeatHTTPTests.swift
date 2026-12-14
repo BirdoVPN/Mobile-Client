@@ -89,7 +89,7 @@ final class HeartbeatHTTPTests: XCTestCase {
         }
     }
 
-    /// MR-2833 (vpn-88's #710 NIT): the method is the request line's first
+    /// MR-2833 (from #710's review): the method is the request line's first
     /// word, so it must be an RFC 9110 token. A space or a line break in it
     /// would write a different request line, or a header of its own.
     func testAMethodThatIsNotATokenIsRefused() {
@@ -348,7 +348,7 @@ final class HeartbeatHTTPTests: XCTestCase {
         }
     }
 
-    /// MR-2833 (vpn-88's #710 NIT): a chunked answer that arrives in small
+    /// MR-2833 (from #710's review): a chunked answer that arrives in small
     /// reads is decoded once overall. The old reader decoded the whole body
     /// again on every read, quadratic in the body: near the 64 KiB cap in
     /// 64-byte reads, about 30 million bytes walked and copied.

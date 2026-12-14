@@ -49,7 +49,7 @@ enum HeartbeatHTTP {
         var target = components.percentEncodedPath.isEmpty ? "/" : components.percentEncodedPath
         if let query = components.percentEncodedQuery { target += "?\(query)" }
         let method = request.httpMethod ?? "GET"
-        // MR-2833 (vpn-88's #710 NIT): the method is the request line's first
+        // MR-2833 (from #710's review): the method is the request line's first
         // word, an RFC 9110 token; a space or a line break in it would write
         // another request line or a header of its own.
         guard isToken(Substring(method)) else { return nil }

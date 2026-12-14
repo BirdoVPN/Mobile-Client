@@ -660,7 +660,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let tick = DeadTunnelDetector.checkInterval
         let beatEvery = max(1, Int((Self.heartbeatInterval / tick).rounded()))
         heartbeatTask = Task { [weak self] in
-            // MR-2831 (vpn-88 LOW-3): the beat runs beside this loop, never
+            // MR-2831 (#710's review, LOW-3): the beat runs beside this loop, never
             // awaited by it, one at a time (`HeartbeatSingleFlight`). Through
             // the tunnel, a beat on a dead tunnel runs to its 20 s deadline,
             // and awaiting it held the liveness sample below back by those
@@ -737,7 +737,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         } catch {
             result = .failure(error)
         }
-        // MR-2832 (vpn-88 LOW-4): what the result means is
+        // MR-2832 (#710's review, LOW-4): what the result means is
         // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
         // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
         // judged; everything else is logged and ignored.
@@ -753,7 +753,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
         case .transportFailed(let cause):
             // Transient transport failure — NEVER tear down over a missed beat.
-            // vpn-88 LOW-1: say why, by the case's name only. The enum is
+            // #710's review, LOW-1: say why, by the case's name only. The enum is
             // payload-free (CaseIterable keeps it so), and anything else is
             // "unclassified", never its own description.
             os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)

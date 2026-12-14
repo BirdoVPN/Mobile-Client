@@ -5,7 +5,7 @@ import Foundation
 /// it (HeartbeatBeatTests); PacketTunnelProvider, which calls it, cannot be
 /// compiled into that bundle.
 
-/// MR-2831 (vpn-88 LOW-3): the liveness loop's beat, launched and never
+/// MR-2831 (#710's review, LOW-3): the liveness loop's beat, launched and never
 /// awaited, at most one at a time.
 ///
 /// The beat goes THROUGH the tunnel (MR-953 F1), so on a dead tunnel, exactly
@@ -73,7 +73,7 @@ final class HeartbeatSingleFlight: @unchecked Sendable {
     }
 }
 
-/// MR-2832 (vpn-88 LOW-4): what one beat's result means.
+/// MR-2832 (#710's review, LOW-4): what one beat's result means.
 ///
 /// Only a 2xx whose body decodes as the host's `HeartbeatResult` (the host's
 /// decoder too, MR-2524) is judged by `actOnHeartbeat`. Everything else is
@@ -89,7 +89,7 @@ enum HeartbeatBeatOutcome: Equatable, Sendable {
     case skipped
     /// The transport failed; ignored. `cause` is the `HeartbeatTransportError`
     /// case's name, or "unclassified" for any other error, never the error's
-    /// own description (vpn-88 LOW-1): the provider logs it `%{public}`.
+    /// own description (#710's review, LOW-1): the provider logs it `%{public}`.
     case transportFailed(cause: String)
     /// Not a 2xx (a stale-token 401, a 5xx); ignored whatever the body says.
     case ignoredStatus(Int)

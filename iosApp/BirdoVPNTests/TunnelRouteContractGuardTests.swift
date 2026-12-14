@@ -27,7 +27,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
     }
 
     /// Code only: comments blanked, so prose about the old behaviour cannot
-    /// satisfy or trip a check. MR-2833 (vpn-88's #710 NIT): SwiftSourceScan
+    /// satisfy or trip a check. MR-2833 (from #710's review): SwiftSourceScan
     /// reads comments as the compiler does. The line-based cut it replaced
     /// dropped the rest of a line at a `//` inside a string, a URL's, and kept
     /// block comments.
@@ -147,7 +147,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
                        "every NWConnection must be the one built on the tunnel's interface")
     }
 
-    /// MR-2833 (vpn-88's #710 NIT): the checks above read two files by name.
+    /// MR-2833 (from #710's review): the checks above read two files by name.
     /// This one reads every Swift file the PacketTunnel target compiles
     /// (`SwiftSourceScan.packetTunnelSources`, from project.yml), so a file
     /// added to the target cannot open a connection outside the tunnel unseen:
@@ -261,7 +261,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertTrue(modern.contains("guard !stopped else { return }"))
     }
 
-    /// MR-2833 (vpn-88's #710 NIT): both exchanges read with
+    /// MR-2833 (from #710's review): both exchanges read with
     /// `ResponseReader.step` (HeartbeatExchangeTests runs it), so only a clean
     /// close ends the stream; a read error never completes a body that only
     /// the close could end. The iOS 17 path's `.disconnected` passes the
@@ -281,7 +281,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertTrue(disconnected.prefix(600).contains("HeartbeatExchangeOutcome.atClose(reader.received, failed: slot.current?.error != nil)"))
     }
 
-    // MARK: vpn-88 review LOW-1
+    // MARK: #710's review, LOW-1
 
     /// A beat the transport failed is logged with its cause: the
     /// `HeartbeatTransportError` case by name, `%{public}`, so Console tells
@@ -309,7 +309,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
                       "the transport's errors could carry a payload, which the beat's log would make public")
     }
 
-    // MARK: MR-2831 (vpn-88 LOW-3)
+    // MARK: MR-2831 (#710's review, LOW-3)
 
     /// The liveness loop never awaits a beat. On a dead tunnel the beat runs
     /// to its 20 s deadline, and an awaited beat held the 10 s liveness sample
@@ -338,7 +338,7 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertEqual(count("sendHeartbeat(keyId:", in: provider), 2, "a beat is sent from somewhere other than the launch")
     }
 
-    // MARK: MR-2832 (vpn-88 LOW-4)
+    // MARK: MR-2832 (#710's review, LOW-4)
 
     /// What a beat's result means is `HeartbeatBeatOutcome.of` (Foundation-only,
     /// run per class by HeartbeatBeatTests); the provider only carries it out.
