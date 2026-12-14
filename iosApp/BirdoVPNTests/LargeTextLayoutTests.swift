@@ -13,12 +13,12 @@ final class LargeTextLayoutTests: XCTestCase {
     private let screens: [CGFloat] = [375, 320]
     private let largeSizes: [DynamicTypeSize] = [.accessibility3, .accessibility5]
 
-    /// `view`'s laid-out size when offered `width` (nil: as wide as it likes).
-    private func laidOut<V: View>(_ view: V, width: CGFloat?, size: DynamicTypeSize) -> CGSize {
+    /// `view`'s laid-out size when offered `width` and `height` (nil: as much as it likes).
+    private func laidOut<V: View>(_ view: V, width: CGFloat?, height: CGFloat? = nil, size: DynamicTypeSize) -> CGSize {
         let box = Box()
         let probe = view
             .background(reader(box))
-            .frame(width: width)
+            .frame(width: width, height: height)
             .environment(\.dynamicTypeSize, size)
         _ = ImageRenderer(content: probe).cgImage
         guard let found = box.size else {
@@ -216,6 +216,34 @@ final class LargeTextLayoutTests: XCTestCase {
         XCTAssertLessThan(before, needed - 1, "two lines hold the whole title: this case no longer shows the bug")
     }
 
+    // MARK: - Text fields
+
+    /// The sign-in sheet on an iPhone 17 Pro at the largest size showed
+    /// "Enter the 24-digit…" under the account number.
+    func testAFieldsLabelAndHelpAreNeverCut() {
+        let label = "Password (if you set one)"
+        let help = "Enter the 24-digit number of your anonymous account"
+        for size in largeSizes {
+            for screen in screens + [402] {
+                let width = screen - 2 * 32
+                let helpText = Text(help).font(BirdoTheme.Fonts.bodySmall)
+                let whole = laidOut(helpText, width: width - 4, size: size).height
+                XCTAssertLessThan(laidOut(helpText, width: width - 4, height: 1, size: size).height, whole - 1,
+                                  "a squeezed Text is no longer cut in \(width) pt at \(size)")
+                // Over and under the box, which is at least 48 pt high.
+                let needed = laidOut(Text(label).birdoFont(13, weight: .medium), width: width - 4, size: size).height
+                    + 6 + 48 + 6 + whole
+                for field in [
+                    BirdoTextField(label, placeholder: "", text: .constant(""), supportingText: help),
+                    BirdoTextField(label, placeholder: "", text: .constant(""), error: help),
+                ] {
+                    XCTAssertGreaterThanOrEqual(laidOut(field, width: width, height: 1, size: size).height, needed - 0.5,
+                                                "\(width) pt at \(size)")
+                }
+            }
+        }
+    }
+
     // MARK: - The screens use them (they cannot be compiled into this bundle)
 
     func testEachScreenUsesThePieces() throws {
@@ -235,6 +263,8 @@ final class LargeTextLayoutTests: XCTestCase {
         let sso = try slice("iosApp/Views/LoginView.swift", from: "private func ssoButton(", to: ".frame(maxWidth: .infinity, minHeight: 48)")
         XCTAssertTrue(sso.contains(".fixedSize(horizontal: false, vertical: true)"), sso)
         XCTAssertFalse(sso.contains(".lineLimit("), sso)
+        XCTAssertTrue(try source("iosApp/Views/LoginView.swift").contains(
+            "header content } .fixedSize(horizontal: false, vertical: true) .frame(maxWidth: 480)"))
 
         let home = try source("iosApp/Views/HomeView.swift")
         XCTAssertTrue(home.contains("if twoLines { HStack(spacing: 10) { brandLockup"))

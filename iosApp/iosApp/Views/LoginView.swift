@@ -72,6 +72,9 @@ struct LoginView: View {
                         header
                         content
                     }
+                    // MR-2486: its own full height. The minHeight below is also
+                    // an offer, and the stack would cut texts to keep to it.
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 480) // iPad parity (Android AdaptiveContainer)
                     .padding(.horizontal, 32)
                     .padding(.vertical, 24)
