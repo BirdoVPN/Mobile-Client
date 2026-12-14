@@ -124,16 +124,16 @@ final class SegmentRowTests: XCTestCase {
         XCTAssertTrue(pill.contains(".lineLimit(dynamicTypeSize.isAccessibilitySize ? 1 : nil)"), pill)
         XCTAssertTrue(pill.contains(".minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 0.7 : 1)"), pill)
 
-        let plans = try source("iosApp/Views/SubscriptionView.swift")
-        let price = chain(after: "let price = ViewThatFits(in: .horizontal) {", in: plans)
-        XCTAssertTrue(price.contains("Text(parts.whole)"), price)
+        let header = try source("iosApp/Views/Components/PlanCardHeader.swift")
+        XCTAssertTrue(header.contains("Text(parts.whole)"))
         // MR-2874: the amount is one token (UnbrokenAmountTests), never a
         // plain Text that breaks a long amount inside the number.
-        XCTAssertTrue(price.contains("UnbrokenAmount(text: parts.amount") && price.contains("Text(parts.period)"), price)
-        XCTAssertFalse(price.contains("Text(parts.amount)"), price)
-        XCTAssertFalse(price.contains(".lineLimit("), "a price must never be cut (App Review 3.1.2)")
-        XCTAssertFalse(price.contains(".minimumScaleFactor("), price)
-        XCTAssertTrue(plans.contains("let parts = priceParts(for: plan, product: product)"))
+        XCTAssertTrue(header.contains("UnbrokenAmount(text: parts.amount") && header.contains("Text(parts.period)"))
+        XCTAssertFalse(header.contains("Text(parts.amount)"))
+        XCTAssertFalse(header.contains(".lineLimit("), "a price must never be cut (App Review 3.1.2)")
+        XCTAssertFalse(header.contains(".minimumScaleFactor("))
+        let plans = try source("iosApp/Views/SubscriptionView.swift")
+        XCTAssertTrue(plans.contains("parts: priceParts(for: plan, product: product)"))
     }
 
     /// The split behind it (StoreCatalog.swift).

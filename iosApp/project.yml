@@ -373,6 +373,10 @@ targets:
       # price never cut at AX5). SwiftUI + BirdoTheme + StoreCatalog only,
       # pinned by PricedTitleTests at AX3/AX5.
       - path: iosApp/Views/Components/PrimaryButton.swift
+      # MR-2917: the top of a paywall plan card (name, chips, price: no word or
+      # amount ever broken). SwiftUI + BirdoTheme + StoreCatalog only, laid out
+      # by UnbrokenAmountTests.
+      - path: iosApp/Views/Components/PlanCardHeader.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift

@@ -264,29 +264,105 @@ final class UnbrokenAmountTests: XCTestCase {
 
     // MARK: - The plan card at the default text size
 
-    /// The plan card's top row below the accessibility sizes, as
-    /// SubscriptionView builds it (name and chips over the tagline, a spacer,
-    /// then the price), with `amount` as the price's amount. SubscriptionView
-    /// cannot be compiled into this bundle, so this is a copy, held to the
-    /// source by `testTheCardRowCopyMatchesTheSource`. `probe` gets the
-    /// price's laid-out size.
-    private func cardRow<Amount: View>(name: String, chips: [String], tagline: String, parts: StorePriceParts,
-                                       probe: Box, @ViewBuilder amount: () -> Amount) -> some View {
+    private typealias CardPlan = (name: String, chips: [String], tagline: String)
+
+    /// The catalog's paid plans as their cards show them: Operative with its
+    /// POPULAR chip (and with CURRENT too, the widest name row), Sovereign.
+    private let cardPlans: [CardPlan] = [
+        ("Operative", ["POPULAR"], "Most popular"),
+        ("Operative", ["POPULAR", "CURRENT"], "Most popular"),
+        ("Sovereign", [], "Full control"),
+    ]
+
+    /// The two phone widths, and the narrowest card of three side by side
+    /// (iPad, Mac): planCardMinWidth, 300 pt, less the card's padding.
+    private var cardWidths: [CGFloat] { widths + [300 - 40] }
+
+    private let nameFont: PriceFont = (16, .bold)
+    private let chipFont: PriceFont = (10, .bold)
+
+    /// The paywall's own view, PlanCardHeader.
+    private func header(_ plan: CardPlan, _ parts: StorePriceParts) -> PlanCardHeader {
+        PlanCardHeader(name: plan.name, chips: plan.chips.map { .init(text: $0, color: .white) },
+                       tagline: plan.tagline, parts: parts, priceColor: .white)
+    }
+
+    /// A chip alone on one line: its text and its padding.
+    private func chipAlone(_ chip: String, size: DynamicTypeSize) -> CGSize {
+        let text = oneLine(chip, chipFont, step: 1, size: size)
+        return CGSize(width: text.width + 12, height: text.height + 6)
+    }
+
+    /// What PlanCardHeader must draw in `width`, and its size, with the name,
+    /// each chip and the amount whole: worked out from the pieces laid out
+    /// alone, never from the header. Nil when the name, a chip or the tagline
+    /// alone is wider than the card.
+    private func wholeHeader(_ plan: CardPlan, _ parts: StorePriceParts, width: CGFloat,
+                             size: DynamicTypeSize) -> Candidate? {
+        let name = oneLine(plan.name, nameFont, step: 1, size: size)
+        let chips = plan.chips.map { chipAlone($0, size: size) }
+        let tagline = laidOut(Text(plan.tagline).font(BirdoTheme.Fonts.bodySmall).fixedSize(),
+                              width: nil, size: size)
+        guard ([name, tagline] + chips).allSatisfy({ $0.width <= width }) else { return nil }
+        let whole = oneLine(parts.whole, card, step: 1, size: size)
+        let amount = oneLine(parts.amount, card, step: 1, size: size)
+        let period = parts.period.isEmpty ? .zero : oneLine(parts.period, card, step: 1, size: size)
+
+        // Beside the name, the price on one line or its period under it.
+        let chipWidths = chips.map(\.width).reduce(0, +)
+        let tallestChip = chips.map(\.height).max() ?? 0
+        let nameRow = CGSize(width: name.width + chipWidths + 8 * CGFloat(chips.count),
+                             height: max(name.height, tallestChip))
+        let left = CGSize(width: max(nameRow.width, tagline.width), height: nameRow.height + 3 + tagline.height)
+        let stacked = CGSize(width: max(amount.width, period.width), height: amount.height + period.height)
+        if !size.isAccessibilitySize {
+            let beside: [Candidate] = [("beside", whole), ("beside, period under the amount", stacked)]
+            for price in beside where left.width + 24 + price.size.width <= width {
+                return (price.name, CGSize(width: width, height: max(left.height, price.size.height)))
+            }
+        }
+
+        // One per line.
+        var lines = [name]
+        if !chips.isEmpty {
+            let chipRow = CGSize(width: chipWidths + 8 * CGFloat(chips.count - 1), height: tallestChip)
+            let chipColumn = CGSize(width: chips.map(\.width).max() ?? 0,
+                                    height: chips.map(\.height).reduce(0, +) + 6 * CGFloat(chips.count - 1))
+            lines.append(chipRow.width <= width ? chipRow : chipColumn)
+        }
+        lines.append(tagline)
+        if whole.width <= width {
+            lines.append(whole)
+        } else {
+            let drawnAmount = drawn(candidates(parts.amount, card, size: size), in: width).size
+            lines.append(CGSize(width: max(drawnAmount.width, period.width),
+                                height: drawnAmount.height + period.height))
+        }
+        return ("one per line", CGSize(width: lines.map(\.width).max() ?? 0,
+                                       height: lines.map(\.height).reduce(0, +) + 6 * CGFloat(lines.count - 1)))
+    }
+
+    /// The card's top row before MR-2917, kept to show the break: the price
+    /// took its width and left the name and chips the rest. `probes` gets the
+    /// laid-out size of the name, then of each chip.
+    private func oldCardRow(_ plan: CardPlan, _ parts: StorePriceParts, probes: [Box]) -> some View {
         HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(name)
+                    Text(plan.name)
                         .birdoFont(16, weight: .bold)
-                    ForEach(chips, id: \.self) { chip in
-                        Text(chip)
+                        .background(probe(probes[0]))
+                    ForEach(Array(plan.chips.enumerated()), id: \.offset) { chip in
+                        Text(chip.element)
                             .birdoFont(10, weight: .bold)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 3)
                             .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.white.opacity(0.15)))
+                            .background(probe(probes[chip.offset + 1]))
                     }
                 }
-                Text(tagline)
+                Text(plan.tagline)
                     .font(BirdoTheme.Fonts.bodySmall)
                     .foregroundStyle(Color.white.opacity(0.6))
             }
@@ -296,91 +372,77 @@ final class UnbrokenAmountTests: XCTestCase {
             ViewThatFits(in: .horizontal) {
                 Text(parts.whole)
                 VStack(alignment: .leading, spacing: 0) {
-                    amount()
+                    UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading)
                     if !parts.period.isEmpty {
                         Text(parts.period)
                     }
                 }
             }
             .birdoFont(18, weight: .bold)
-            .background(GeometryReader { proxy -> Color in
-                probe.size = proxy.size
-                return Color.clear
-            })
         }
         .foregroundStyle(Color.white)
     }
 
-    /// The catalog's paid plans as their cards show them: Operative with its
-    /// POPULAR chip (and with CURRENT too, the widest name row), Sovereign.
-    private let cardPlans: [(name: String, chips: [String], tagline: String)] = [
-        ("Operative", ["POPULAR"], "Most popular"),
-        ("Operative", ["POPULAR", "CURRENT"], "Most popular"),
-        ("Sovereign", [], "Full control"),
-    ]
-
-    /// Where a card's price landed, from its laid-out size: on one line
-    /// ("one line"), or with the period under the amount and the amount at
-    /// one of UnbrokenAmount's candidates ("stacked whole@0.85"). `oldAmount`:
-    /// the amount was a plain Text (main before #718), so "stacked" with a
-    /// line count when it wrapped.
-    private func cardPrice(_ got: CGSize, _ parts: StorePriceParts, oldAmount: Bool) -> String {
-        if same(got, oneLine(parts.whole, card, step: 1, size: .large)) { return "one line" }
-        let period = oneLine(parts.period, card, step: 1, size: .large)
-        if oldAmount {
-            let line = oneLine(parts.amount, card, step: 1, size: .large)
-            let lines = Int(((got.height - period.height) / line.height).rounded())
-            return lines > 1 ? "stacked, amount WRAPPED to \(lines) lines" : "stacked whole@1"
+    private func probe(_ box: Box) -> some View {
+        GeometryReader { proxy -> Color in
+            box.size = proxy.size
+            return Color.clear
         }
-        for candidate in candidates(parts.amount, card, size: .large) {
-            let stacked = CGSize(width: max(candidate.size.width, period.width),
-                                 height: candidate.size.height + period.height)
-            if same(got, stacked) { return "stacked \(candidate.name)" }
-        }
-        return "UNKNOWN \(got)"
     }
 
-    /// MR-2874's done-when (lead 03:50Z) and the review of #718 (REQUIRED 3):
-    /// the plan card at the default text size (.large) on the narrowest
-    /// iPhone, with the top-of-range prices. Before #718 the amount was a
-    /// plain Text; this records, for each, whether the price stayed on one
-    /// line, wrapped (main) or stepped down (#718), keeps a screenshot of
-    /// both from the same renderer, and asserts the amount is never broken.
+    /// The plan card's top at the default text size (.large) and at the
+    /// largest size below the accessibility ones, with the top-of-range
+    /// prices. MR-2874: the amount is never broken. MR-2917: neither is the
+    /// plan's name or a chip. The header must be exactly the size that only
+    /// whole pieces give. The row it replaced is laid out beside it: it must
+    /// break a name or a chip at .large, and that break must show in its size,
+    /// or this check could not see one.
     func testThePlanCardAtTheDefaultSizeWithTopOfRangePrices() {
         var rows: [(label: String, before: AnyView, after: AnyView)] = []
-        for entry in TopOfRangePrices.all {
-            let parts = entry.parts
-            for plan in cardPlans {
-                for width in widths {
-                    let label = "\(entry.name), \(plan.name) \(plan.chips), \(width) pt, .large"
-                    let oldBox = Box(), newBox = Box()
-                    let old = cardRow(name: plan.name, chips: plan.chips, tagline: plan.tagline, parts: parts,
-                                      probe: oldBox) { Text(parts.amount) }
-                    let new = cardRow(name: plan.name, chips: plan.chips, tagline: plan.tagline, parts: parts,
-                                      probe: newBox) {
-                        UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading)
-                    }
-                    _ = laidOut(old, width: width, size: .large)
-                    _ = laidOut(new, width: width, size: .large)
-                    guard let before = oldBox.size, let after = newBox.size else {
-                        XCTFail("\(label): the price was not laid out")
-                        continue
-                    }
-                    let was = cardPrice(before, parts, oldAmount: true)
-                    let now = cardPrice(after, parts, oldAmount: false)
-                    print("MR-2874 CARD \(label): main \(was) | #718 \(now)")
-                    XCTAssertFalse(now.hasPrefix("UNKNOWN"), "\(label): the amount was broken: \(now)")
-                    if plan.chips.count == 1 {
-                        rows.append(("\(entry.name), \(plan.name), \(Int(width)) pt",
-                                     AnyView(old.frame(width: width, alignment: .leading)),
-                                     AnyView(new.frame(width: width, alignment: .leading))))
+        var brokenBefore = 0
+        for size: DynamicTypeSize in [.large, .xxxLarge] {
+            for entry in TopOfRangePrices.all {
+                for plan in cardPlans {
+                    for width in cardWidths {
+                        let label = "\(entry.name), \(plan.name) \(plan.chips), \(width) pt, \(size)"
+                        guard let expected = wholeHeader(plan, entry.parts, width: width, size: size) else {
+                            XCTFail("\(label): a name, chip or tagline alone is wider than the card")
+                            continue
+                        }
+                        let new = header(plan, entry.parts)
+                        let got = laidOut(new, width: width, size: size)
+                        XCTAssertTrue(same(got, expected.size),
+                                      "\(label): laid out \(got), expected \(expected.name) \(expected.size)")
+
+                        let probes = (0...plan.chips.count).map { _ in Box() }
+                        let old = oldCardRow(plan, entry.parts, probes: probes)
+                        let oldSize = laidOut(old, width: width, size: size)
+                        var broken: [String] = []
+                        if !same(probes[0].size ?? .zero, oneLine(plan.name, nameFont, step: 1, size: size)) {
+                            broken.append(plan.name)
+                        }
+                        for (index, chip) in plan.chips.enumerated()
+                        where !same(probes[index + 1].size ?? .zero, chipAlone(chip, size: size)) {
+                            broken.append(chip)
+                        }
+                        if !broken.isEmpty {
+                            XCTAssertFalse(same(oldSize, expected.size), "\(label): the check cannot see \(broken) break")
+                            brokenBefore += size == .large ? 1 : 0
+                        }
+                        print("MR-2917 CARD \(label): before, broken \(broken) | now \(expected.name)")
+                        if size == .large && !plan.chips.isEmpty {
+                            rows.append(("\(entry.name), \(plan.name) \(plan.chips.count), \(Int(width)) pt",
+                                         AnyView(old.frame(width: width, alignment: .leading)),
+                                         AnyView(new.frame(width: width, alignment: .leading))))
+                        }
                     }
                 }
             }
         }
+        XCTAssertGreaterThan(brokenBefore, 0, "the old row broke nothing at .large: this test shows nothing")
         keep(VStack(alignment: .leading, spacing: 14) {
                  ForEach(Array(rows.enumerated()), id: \.offset) { row in
-                     Text(row.element.label + ": main, then #718")
+                     Text(row.element.label + ": before, then MR-2917")
                          .birdoFont(11, weight: .semibold)
                          .foregroundStyle(Color.white.opacity(0.6))
                      row.element.before
@@ -390,7 +452,48 @@ final class UnbrokenAmountTests: XCTestCase {
              .padding(16)
              .background(Color.black)
              .environment(\.dynamicTypeSize, .large),
-             as: "mr2874-plan-card-large-top-of-range")
+             as: "mr2917-plan-card-large-top-of-range")
+    }
+
+    /// An everyday price keeps the row as it was, to the point.
+    func testAnEverydayPriceKeepsTheCardsRow() {
+        let cards: [(plan: CardPlan, price: String)] = [
+            (cardPlans[0], "£38/yr"),
+            (cardPlans[2], "£99/yr"),
+            (("Recon", [], "Test the waters"), "Free"),
+        ]
+        for (plan, price) in cards {
+            let parts = StorePriceParts(label: price)
+            let got = laidOut(header(plan, parts), width: phone, size: .large)
+            let before = laidOut(oldCardRow(plan, parts, probes: (0...plan.chips.count).map { _ in Box() }),
+                                 width: phone, size: .large)
+            XCTAssertEqual(wholeHeader(plan, parts, width: phone, size: .large)?.name, "beside", plan.name)
+            XCTAssertTrue(same(got, before), "\(plan.name): \(got), before \(before)")
+        }
+    }
+
+    /// At the accessibility sizes the card is one per line, as before, with
+    /// every piece whole wherever the card is wide enough for it alone.
+    func testThePlanCardIsOnePerLineAtTheAccessibilitySizes() {
+        var checked = 0
+        for size: DynamicTypeSize in [.accessibility1, .accessibility3, .accessibility5] {
+            for entry in TopOfRangePrices.all {
+                for plan in cardPlans {
+                    for width in cardWidths {
+                        let label = "\(entry.name), \(plan.name) \(plan.chips), \(width) pt, \(size)"
+                        guard let expected = wholeHeader(plan, entry.parts, width: width, size: size) else {
+                            print("MR-2917 AX \(label): a piece alone is wider than the card")
+                            continue
+                        }
+                        let got = laidOut(header(plan, entry.parts), width: width, size: size)
+                        XCTAssertEqual(expected.name, "one per line", label)
+                        XCTAssertTrue(same(got, expected.size), "\(label): laid out \(got), expected \(expected.size)")
+                        checked += 1
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(checked, 0, "no card was wide enough: this test shows nothing")
     }
 
     /// Writes `view` as a PNG: an attachment on the test, and a file in
@@ -454,31 +557,27 @@ final class UnbrokenAmountTests: XCTestCase {
         XCTAssertTrue(file.contains("PricedTitle(title: title, price: price, size: fontSize, weight: .semibold)"),
                       "the amount's steps must follow the button's own font, its size and its weight")
 
-        let plans = try source("iosApp/Views/SubscriptionView.swift")
-        XCTAssertTrue(plans.contains("UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading)"))
-        XCTAssertFalse(plans.contains("Text(parts.amount)"), "the plan card's amount is a plain Text again")
+        let header = try source("iosApp/Views/Components/PlanCardHeader.swift")
+        XCTAssertTrue(header.contains("UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading)"))
+        XCTAssertFalse(header.contains("Text(parts.amount)"), "the plan card's amount is a plain Text again")
     }
 
-    /// `cardRow` is a copy of the card's row: each piece it copies is pinned
-    /// here, so the copy cannot drift from SubscriptionView unnoticed.
-    func testTheCardRowCopyMatchesTheSource() throws {
+    /// The paywall draws its cards' tops with the view tested here, and with
+    /// the names, chips and taglines the tests use.
+    func testThePaywallDrawsThePlanCardHeader() throws {
         let plans = flat(try source("iosApp/Views/SubscriptionView.swift"))
         let pieces = [
-            "let name = Text(plan.name) .birdoFont(16, weight: .bold)",
-            "let tagline = Text(plan.tagline) .font(BirdoTheme.Fonts.bodySmall)",
-            "let price = ViewThatFits(in: .horizontal) { Text(parts.whole) VStack(alignment: .leading, spacing: 0) { "
-                + "UnbrokenAmount(text: parts.amount, size: 18, weight: .bold, alignment: .leading) "
-                + "if !parts.period.isEmpty { Text(parts.period) } } } .birdoFont(18, weight: .bold)",
-            "HStack(alignment: .top, spacing: 8) { VStack(alignment: .leading, spacing: 3) { HStack(spacing: 8) { "
-                + "name planChips(plan, accent: accent, isCurrent: isCurrent) } tagline } Spacer(minLength: 8) price }",
-            "if plan.isPopular { planChip(\"POPULAR\", color: accent) } "
-                + "if isCurrent { planChip(\"CURRENT\", color: BirdoTheme.green) }",
-            "Text(text) .birdoFont(10, weight: .bold) .foregroundStyle(color) .padding(.horizontal, 6) .padding(.vertical, 3)",
+            "PlanCardHeader(name: plan.name, chips: planChips(plan, accent: accent, isCurrent: isCurrent), "
+                + "tagline: plan.tagline, parts: priceParts(for: plan, product: product),",
+            "if plan.isPopular { chips.append(.init(text: \"POPULAR\", color: accent)) }",
+            "if isCurrent { chips.append(.init(text: \"CURRENT\", color: BirdoTheme.green)) }",
+            "name: \"Recon\", tagline: \"Test the waters\",",
             "name: \"Operative\", tagline: \"Most popular\",",
             "name: \"Sovereign\", tagline: \"Full control\",",
         ]
         for piece in pieces {
             XCTAssertTrue(plans.contains(piece), "SubscriptionView no longer has: \(piece)")
         }
+        XCTAssertFalse(plans.contains("Text(plan.tagline)"), "a second copy of the card's top is back")
     }
 }
