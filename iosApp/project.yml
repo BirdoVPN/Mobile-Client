@@ -345,6 +345,10 @@ targets:
       # fallback. Pinned by AccountIdentityTests; UserProfile, its caller, moved
       # from APIClient.swift into AuthWire.swift (MR-1949) and needs it here.
       - path: iosApp/Services/AccountIdentity.swift
+      # MR-3031: the website subscription's dates from /auth/me and the plan
+      # card's date line. Foundation-only by design, pinned by PlanDatesTests;
+      # ProfileView (its caller) cannot be compiled into this bundle.
+      - path: iosApp/Services/PlanDates.swift
       # Owner items 43 / 85 / 97: account deletion's pure decisions — which
       # failures leave the outcome unknown (a deletion's answer dies in the
       # tunnel it just revoked), and the two-factor refusal classification.
