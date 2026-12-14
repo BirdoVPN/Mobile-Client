@@ -359,7 +359,7 @@ final class UnbrokenAmountTests: XCTestCase {
                             .padding(.vertical, 3)
                             .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .fill(Color.white.opacity(0.15)))
-                            .background(probe(probes[chip.offset + 1]))
+                            .background(self.probe(probes[chip.offset + 1]))
                     }
                 }
                 Text(plan.tagline)
