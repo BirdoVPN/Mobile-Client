@@ -254,6 +254,13 @@ jobs:
     # intentional: see docs/SENTRY-SETUP.md.
     env:
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      # MR-2925: android-native-libs runs this job's first Gradle build with no
+      # cache, and in 5 of 40 main pushes Maven Central refused the runner past
+      # Gradle's own retries. With this set, gradlew-offline-first.sh runs that
+      # build through gradlew-retry-transient.sh, which waits 300 s, then
+      # 600 s, and runs it again. timeout-minutes above covers it; this is the
+      # only job that sets it (both checked by gradlew-offline-first-test.sh).
+      GRADLE_RETRY_WAITS: "300 600"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -507,6 +514,10 @@ jobs:
           fi
           python3 scripts/check_r8_keeps.py "${aabs[0]}"
 
+      - name: Clean up keystore
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/birdo-release.jks"
+
       # MR-2359: SHA256SUMS.txt lists the SIGNED APK and AAB, which no rebuild
       # can hit. UNSIGNED-SHA256SUMS.txt lists what one can: the APK with its
       # signing block cut out, every APK and AAB entry, and the jniLibs .so
@@ -518,6 +529,11 @@ jobs:
       # this never fails the release (continue-on-error), and nothing else
       # reads these files. The script's self-test runs in android-ci.yml's r8
       # job only, never here: this job holds the signing credentials.
+      # MR-2922: this runs after "Clean up keystore", so the keystore is off
+      # the disk. `both` writes BUILDINFO.txt first and the sums last, and
+      # leaves neither when either fails, so the sums never ship without the
+      # labels above. BUILDINFO keeps only the JVM's version banner, never a
+      # "Picked up JAVA_TOOL_OPTIONS: ..." line.
       - name: Unsigned-payload checksums and build info
         continue-on-error: true
         run: |
@@ -533,15 +549,10 @@ jobs:
           for so in "${jni[@]}"; do
             args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
           done
-          python3 scripts/unsigned_payload_sums.py sums android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt \
+          python3 scripts/unsigned_payload_sums.py both android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt app/build/release-artifacts/BUILDINFO.txt \
             app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab "${args[@]}"
-          python3 scripts/unsigned_payload_sums.py buildinfo android app/build/release-artifacts/BUILDINFO.txt
           grep -E '  android/(app-release\.apk|jniLibs/)' app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt
           cat app/build/release-artifacts/BUILDINFO.txt
-
-      - name: Clean up keystore
-        if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP/birdo-release.jks"
 
       # -- Sigstore keyless signing --------------------------------------
       # Signs the APK/AAB with cosign using GitHub OIDC identity.
@@ -697,7 +708,7 @@ jobs:
       # Latest. It used to read `contains(tag, '-')`, which is true for every
       # tag here ("android-v...") and looked like a semver-suffix test.
       - name: Create / update draft GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -742,6 +753,10 @@ jobs:
             `SHA256SUMS.txt`.
 
             > This is a **draft** release - not visible to the public until you click "Publish".
+            > Publish it as a **pre-release**: keep "Set as a pre-release" ticked and leave "Set as the latest
+            > release" unticked. GitHub Latest, the F-Droid repo and the in-app update banner move to it only when
+            > Google Play has it at 100%; github-latest-from-play.yml does that, and sets back any full release
+            > that gets ahead of Play.
           files: |
             release-apk/*.apk
             release-apk/*.apk.sigstore
@@ -819,7 +834,7 @@ jobs:
           echo "Source release tag: xray-source-$TAG"
 
       - name: Create / update the public source release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: xray-source-${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}

@@ -4,7 +4,7 @@
 MODE=halt     - set the in-progress production release to `halted`. Users stop
                 being served it immediately. Reversible: resume from the Console.
 MODE=promote  - upload an AAB and put it on `production` as a DRAFT.
-MODE=probe    - read-only; print the current tracks.
+MODE=probe    - read-only; print the current tracks. Fails when they cannot be read.
 
 WHY A DRAFT AND NOT AUTO-SUBMIT. The release workflow's auto-submit was refused
 by Google with "Changes cannot be sent for review automatically", which happens
@@ -51,19 +51,29 @@ def session() -> AuthorizedSession:
     return AuthorizedSession(creds)
 
 
-def show_tracks(s, edit_id=None):
-    url = f"{BASE}/edits/{edit_id}/tracks" if edit_id else None
-    if not url:
-        return
-    r = s.get(url, timeout=60)
-    if r.status_code >= 400:
-        print(f"  (could not read tracks: {r.status_code} {r.text[:200]})")
-        return
-    for t in r.json().get("tracks", []):
-        for rel in t.get("releases", []):
-            print(f"    {t['track']:<12} {rel.get('status'):<12} "
-                  f"versionCodes={rel.get('versionCodes')} "
-                  f"userFraction={rel.get('userFraction','-')}")
+def show_tracks(s, edit_id=None) -> bool:
+    """Print the tracks; True when they were read.
+
+    It never raises. `halt` prints this list for information only, so a list
+    that cannot be read must not stop it from halting the rollout. `probe` has
+    nothing but this list, so there False fails the run (MR-2941).
+    """
+    if not edit_id:
+        return False
+    try:
+        r = s.get(f"{BASE}/edits/{edit_id}/tracks", timeout=60)
+        if r.status_code >= 400:
+            print(f"  (could not read tracks: {r.status_code} {r.text[:200]})")
+            return False
+        for t in r.json().get("tracks", []):
+            for rel in t.get("releases", []):
+                print(f"    {t['track']:<12} {rel.get('status'):<12} "
+                      f"versionCodes={rel.get('versionCodes')} "
+                      f"userFraction={rel.get('userFraction','-')}")
+    except Exception as e:  # a timeout, a dropped connection, a body that is not JSON
+        print(f"  (could not read tracks: {type(e).__name__})")
+        return False
+    return True
 
 
 def main() -> int:
@@ -74,10 +84,12 @@ def main() -> int:
     edit = r.json()["id"]
     print(f"edit {edit} opened  (mode={MODE}, track={TRACK})")
     print("  BEFORE:")
-    show_tracks(s, edit)
+    tracks_read = show_tracks(s, edit)
 
     try:
         if MODE == "probe":
+            if not tracks_read:
+                die("the Play tracks could not be read, so this probe shows nothing")
             s.delete(f"{BASE}/edits/{edit}", timeout=60)
             print("  probe only - edit discarded, nothing changed")
             return 0
