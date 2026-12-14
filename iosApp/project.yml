@@ -365,6 +365,10 @@ targets:
       # buttons). SwiftUI + BirdoTheme only, pinned by DialogLayoutTests at
       # the accessibility sizes on an iPhone SE-sized space.
       - path: iosApp/Views/Components/BirdoDialogCard.swift
+      # MR-2486: the texts, rows and links that are neither cut nor broken
+      # inside a word at the accessibility sizes. SwiftUI only, pinned by
+      # LargeTextLayoutTests, which also lays out PrimaryButton.
+      - path: iosApp/Views/Components/LargeTextLayout.swift
       # MR-2383: the segmented control's row and label (every segment as tall
       # as the tallest). SwiftUI + BirdoTheme only, pinned by SegmentRowTests
       # at XXL/XXXL; SegmentedTabs itself (haptics) stays out of this bundle.

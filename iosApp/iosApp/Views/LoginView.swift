@@ -570,8 +570,12 @@ struct LoginView: View {
     /// (spec §4 — no provider logos, matching Android).
     private func ssoButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
+            // MR-2486: it takes the height its text needs, so at AX5
+            // "Continue with Google" wraps instead of being cut.
             Text(title)
                 .birdoFont(13, weight: .medium)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(

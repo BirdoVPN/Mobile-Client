@@ -433,7 +433,7 @@ struct SubscriptionView: View {
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 14) {
+            FootnoteLinks {
                 Button("Terms of Use") {
                     if let url = URL(string: "https://birdo.app/terms") { openURL(url) }
                 }
@@ -445,6 +445,7 @@ struct SubscriptionView: View {
                 }
             }
             .birdoFont(11, weight: .semibold)
+            .multilineTextAlignment(.leading)
             .foregroundStyle(BirdoTheme.accent)
             .buttonStyle(.plain)
         }
