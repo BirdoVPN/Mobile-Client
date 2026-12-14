@@ -15,7 +15,8 @@ pass=0
 # --- stub gh ---------------------------------------------------------------------------------------
 # State: $GH_STUB_STATE/releases has one line per release, "<tag> <draft 0|1> <prerelease 0|1>";
 # latest holds the Latest tag (empty = none); calls logs every call; dispatched one line per workflow
-# run; a file named fail_list makes `gh release list` fail like an API error.
+# run; a file named fail_list, fail_make_latest or fail_dispatch makes `gh release list`, the make_latest
+# PATCH or `gh workflow run` fail like an API error.
 mkdir -p "$work/bin"
 cat >"$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -55,9 +56,11 @@ if [ "$1" = release ] && [ "$2" = edit ]; then
   exit 0
 fi
 if [ "$1" = workflow ] && [ "$2" = run ]; then
+  [ -e "$S/fail_dispatch" ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
   echo "$3" >>"$S/dispatched"; exit 0
 fi
 if [ "$1" = api ] && [ "$2" = -X ]; then # api -X PATCH repos/R/releases/<id> -f make_latest=true --jq ...
+  [ -e "$S/fail_make_latest" ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
   id="${4##*/}"; t="${id#id-}"; printf '%s\n' "$t" >"$S/latest"; echo "marked $t Latest"; exit 0
 fi
 if [ "$1" = api ]; then
@@ -81,9 +84,9 @@ setup() { # releases(one per line) latest probe
   printf '%s\n' "$3" >"$S/probe"
   : >"$S/calls"; : >"$S/dispatched"
 }
-run() {
+run() { # [event name]
   rc=0
-  PATH="$work/bin:$PATH" GH_STUB_STATE="$S" GITHUB_REPOSITORY=o/r bash "$script" "$S/probe" >"$S/out" 2>&1 || rc=$?
+  PATH="$work/bin:$PATH" GH_STUB_STATE="$S" GITHUB_REPOSITORY=o/r GITHUB_EVENT_NAME="${1:-schedule}" bash "$script" "$S/probe" >"$S/out" 2>&1 || rc=$?
 }
 check() { # name condition-command...
   local name="$1"; shift
@@ -97,6 +100,7 @@ full_is() { [ "$(full_tags)" = "$1" ]; }
 rc_is() { [ "$rc" -eq "$1" ]; }
 rc_nonzero() { [ "$rc" -ne 0 ]; }
 dispatched() { [ "$(wc -l <"$S/dispatched" | tr -d ' ')" -eq "$1" ]; }
+error_says() { grep -q "^::error::.*$1" "$S/out"; }
 no_edits() { ! grep -qE '^gh (release edit|api -X)' "$S/calls"; }
 
 P_40="production   completed    versionCodes=['10440'] userFraction=-"
@@ -183,11 +187,57 @@ android-v1.4.41 0 0" "android-v1.4.41" "$P_40"
 run
 check "release list error: run fails" rc_nonzero
 
-# 10. The workflow runs this script, also on a hand-published release, and the old branch is gone.
+# 10. The Play track list could not be read: the run fails with the reason. It used to pass as "nothing to do",
+#     here with a full release ahead of Play (MR-2941 L1).
+for probe in "  (could not read tracks: 503 backend error)" "edit 1 opened  (mode=probe, track=production)
+  probe only - edit discarded, nothing changed" "beta         completed    versionCodes=['10441'] userFraction=-"; do
+  setup "android-v1.4.40 0 0
+android-v1.4.41 0 0" "android-v1.4.41" "$probe"
+  run
+  what=$(printf '%s\n' "$probe" | head -1 | tr -s ' ')
+  check "unreadable Play track [$what]: run fails" rc_is 1
+  check "unreadable Play track [$what]: the error gives the reason" error_says "Play production track could not be read"
+  check "unreadable Play track [$what]: no edits" no_edits
+  check "unreadable Play track [$what]: no dispatch" dispatched 0
+done
+
+# 11. A person makes Play's build a full release and Latest by hand: nothing is left to change, and F-Droid is
+#     still re-indexed, because that edit does not start fdroid.yml (MR-2941 L3).
+setup "android-v1.4.39 0 0
+android-v1.4.40 0 0" "android-v1.4.40" "$P_40"
+run release
+check "hand promotion: exit 0" rc_is 0
+check "hand promotion: no edits" no_edits
+check "hand promotion: F-Droid re-indexed once" dispatched 1
+
+# 12. Step 2 fails after step 1 set a release back: the run fails, and F-Droid is still re-indexed, so it does
+#     not go on listing the release that was set back (MR-2941 L4).
+setup "android-v1.4.39 0 0
+android-v1.4.40 0 1
+android-v1.4.41 0 0" "android-v1.4.41" "$P_40_41"
+: >"$S/fail_make_latest"
+run
+check "step 2 fails after a demotion: run fails" rc_nonzero
+check "step 2 fails after a demotion: 1.4.41 was set back" full_is "android-v1.4.39 android-v1.4.40"
+check "step 2 fails after a demotion: F-Droid re-indexed once" dispatched 1
+
+# 13. The F-Droid dispatch itself fails: the run fails and says how to start it by hand (MR-2941 L4).
+setup "android-v1.4.39 0 0
+android-v1.4.40 0 1" "android-v1.4.39" "$P_40"
+: >"$S/fail_dispatch"
+run
+check "F-Droid dispatch fails: run fails" rc_nonzero
+check "F-Droid dispatch fails: the error names the command" error_says "gh workflow run fdroid.yml"
+
+# 14. The workflow runs this script, also on a hand-published release, and the old branch is gone.
 S="$work/wiring"; mkdir -p "$S"; : >"$S/out"; : >"$S/releases"; : >"$S/latest"
 check "workflow calls latest-follows-play.sh" grep -q 'bash .github/scripts/latest-follows-play.sh "$RUNNER_TEMP/out.txt"' "$workflow"
 check "workflow also runs on a published/edited release" grep -qE '^ +types: \[published, released, edited\]' "$workflow"
 check "workflow no longer leaves a Latest that is ahead of Play" bash -c '! grep -qF "newer than \$tag; leaving it" "$1"' _ "$workflow"
+# How to hold the rule off is written down, with the workflow's real file name (MR-2941 L2).
+for doc in "$workflow" "$here/../../docs/RELEASE-LOG.md"; do
+  check "${doc##*/} says how to hold the rule off" grep -qF "gh workflow disable ${workflow##*/}" "$doc"
+done
 
 echo "passed $pass, failed $fail"
 [ "$fail" -eq 0 ] && echo "all passed"

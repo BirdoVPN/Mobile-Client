@@ -8,6 +8,32 @@ shows at 100%. Until then a GitHub release stays a prerelease, so GitHub Latest,
 in-app update banner (which all read full releases only) stay on the build every Play user can get.
 `.github/workflows/github-latest-from-play.yml` enforces it.
 
+## Holding the rule off
+
+Sometimes the rule has to wait on purpose: a GitHub-first build (Play review is stuck, or the fix is only for
+F-Droid users), or Play's current build has to come off GitHub. The job would undo either one, so switch it
+off first:
+
+```
+gh workflow disable github-latest-from-play.yml -R BirdoVPN/Mobile-Client
+```
+
+That stops every trigger, the 6-hourly run included. Nothing then moves GitHub Latest, forward or back, and
+nothing re-indexes F-Droid after a hand edit (see below). Add an entry to this log with the reason and the
+time. When Play has caught up, run the same command with `enable`; the next run applies the rule again and
+sets back any full release that is still ahead of Play.
+
+## After promoting a release by hand
+
+Turning Play's 100% build from a pre-release into a full release by hand does not start `fdroid.yml`. The job
+above starts it on every Android release event (MR-2941). A release event runs the workflow file at the
+release's own tag, so this covers only tags cut after that change. For an older tag, or while the job is
+disabled, start it by hand:
+
+```
+gh workflow run fdroid.yml -R BirdoVPN/Mobile-Client --ref main
+```
+
 ## 2026-11-11 to 2026-11-16: 1.4.38, 1.4.39 and 1.4.40 were each GitHub Latest while Play's 100% build was 1.4.37
 
 - **What happened.** Play's 100% production build was 1.4.37 (versionCode 10437) from 2026-11-09 until

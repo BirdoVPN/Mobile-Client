@@ -13,10 +13,14 @@
 #   1. every full (published, non-prerelease) android-vX.Y.Z release NEWER than P is set back to a
 #      prerelease, whether or not it is Latest; that is what keeps Latest, F-Droid and the banner behind Play;
 #   2. P is made a full release and Latest, forward or back;
-#   3. F-Droid is re-indexed when 1 or 2 changed anything (a GITHUB_TOKEN edit triggers no workflow);
+#   3. F-Droid is re-indexed when 1 or 2 changed anything (a GITHUB_TOKEN edit triggers no workflow), also
+#      when a later step fails, and on every Android release event (a person published or edited a release);
 #   4. a step-1 demotion fails the run (exit 1): the deviation is corrected AND shown, never silently.
 # No completed production release on Play: nothing to compare against, nothing is changed (exit 0).
+# A Play track list that could not be read fails the run, never "nothing to do" (MR-2941).
 # A GitHub API failure fails the run (set -e), never "nothing to do".
+#
+# To hold this rule off on purpose, see "Holding the rule off" in docs/RELEASE-LOG.md.
 #
 # Usage: latest-follows-play.sh <probe-output-file>   (GITHUB_REPOSITORY and GH_TOKEN set; gh on PATH)
 # Test:  bash .github/scripts/latest-follows-play-test.sh
@@ -35,6 +39,11 @@ code_of() {
 # Probe lines look like:
 #   production   completed    versionCodes=['10430'] userFraction=-
 #   production   inProgress   versionCodes=['10431'] userFraction=0.1
+# This app always has a production release on Play, so no production line at all means the track was not read.
+if grep -qF 'could not read tracks' "$probe" || ! awk '$1 == "production" { f = 1 } END { exit !f }' "$probe"; then
+  echo "::error::The Play production track could not be read, so nothing was checked and nothing was changed. See the probe step's output."
+  exit 1
+fi
 vc=$(awk '$1 == "production" && $2 == "completed"' "$probe" | grep -oE '[0-9]{5,}' | sort -n | tail -1 || true)
 if [ -z "$vc" ]; then
   echo "No completed production release on Play; nothing to do."
@@ -43,8 +52,31 @@ fi
 tag="android-v$((vc / 10000)).$(( (vc / 100) % 100 )).$((vc % 100))"
 echo "Play production at 100%: versionCode $vc -> $tag"
 
-changed=0
+reindex=0
 demoted=""
+
+# 3. F-Droid indexes full releases only, so it must be rebuilt after a change. This runs on every exit from
+#    here on: a step that fails after a demotion must not leave the demoted build in F-Droid. `reindex` is set
+#    BEFORE each edit, because an edit can take effect and still report an error. The index build is idempotent.
+reindex_fdroid() {
+  local rc=$?
+  trap - EXIT
+  if [ "$reindex" -eq 1 ]; then
+    if gh workflow run fdroid.yml -R "$repo" --ref main; then
+      echo "Dispatched fdroid.yml."
+    else
+      echo "::error::fdroid.yml could not be dispatched, so F-Droid may still list the old set. Run it by hand: gh workflow run fdroid.yml -R $repo --ref main"
+      rc=1
+    fi
+  fi
+  exit "$rc"
+}
+trap reindex_fdroid EXIT
+
+# A release event: a person published or edited an Android release (the workflow lets no other one through).
+# Making Play's build a full release by hand fires `released` and `edited`, which fdroid.yml does not run on,
+# and steps 1 and 2 then find nothing to change.
+if [ "${GITHUB_EVENT_NAME:-}" = release ]; then reindex=1; fi
 
 # 1. Full releases ahead of Play go back to prerelease. The list is newest first; 100 covers every
 #    release this repository has (65 on 2026-11-20), and a premature one is always recent.
@@ -56,9 +88,9 @@ while IFS= read -r t; do
   [ -n "$c" ] || continue
   if [ "$c" -gt "$vc" ]; then
     echo "::error::$t is a full GitHub release, but Play production has only $tag at 100%; setting $t back to a prerelease (Latest waits for Play, MR-2418)"
+    reindex=1
     gh release edit "$t" -R "$repo" --prerelease=true
     demoted="$demoted $t"
-    changed=1
   fi
 done <<EOF
 $full
@@ -71,19 +103,13 @@ if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
     echo "$tag is already Latest."
   else
     echo "Latest is $latest; moving it to $tag."
+    reindex=1
     gh release edit "$tag" -R "$repo" --draft=false --prerelease=false
     id=$(gh api "repos/$repo/releases/tags/$tag" --jq .id)
     gh api -X PATCH "repos/$repo/releases/$id" -f make_latest=true --jq '"marked \(.tag_name) Latest"'
-    changed=1
   fi
 else
   echo "::warning::$tag has no GitHub release; nothing to mark"
-fi
-
-# 3. F-Droid indexes full releases only, so it must be rebuilt after either change.
-if [ "$changed" -eq 1 ]; then
-  gh workflow run fdroid.yml -R "$repo" --ref main
-  echo "Dispatched fdroid.yml."
 fi
 
 # 4. A demotion is a release-process deviation: corrected above, and the run goes red so it is seen.

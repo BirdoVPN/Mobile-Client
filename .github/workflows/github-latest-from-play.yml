@@ -30,6 +30,11 @@
 #
 # A release published with GITHUB_TOKEN does not trigger other workflows, so
 # F-Droid's metadata update (fdroid.yml) is dispatched explicitly.
+#
+# To hold this rule off on purpose (a GitHub-first build, or Play's build pulled
+# from GitHub), disable this workflow, and enable it again afterwards:
+#   gh workflow disable github-latest-from-play.yml
+# docs/RELEASE-LOG.md, "Holding the rule off", says what that does.
 # ============================================================================
 name: GitHub Latest follows Play
 
