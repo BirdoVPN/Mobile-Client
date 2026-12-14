@@ -43,6 +43,10 @@
 #                         are those jobs' names
 set -euo pipefail
 
+# MR-3060: with one of these set, git writes into the caller's repository
+# instead of the throwaway ones made here.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/gradle-cache-write.sh"
 workflows="$here/../workflows"
@@ -204,6 +208,8 @@ new_case() { # <name> <path changed by the pushed commit>...: a repo, base + tha
   repo="$case_dir/repo"
   mkdir -p "$repo"
   git_ init -q "$repo"
+  [ "$(git_ -C "$repo" rev-parse --absolute-git-dir)" -ef "$repo/.git" ] \
+    || { echo "::error::git does not work in $repo: stopped before the first write"; exit 1; }
   mkdir -p "$repo/app/src/main/kotlin" "$repo/shared" "$repo/gradle/wrapper" \
     "$repo/.github/workflows" "$repo/.github/scripts" "$repo/docs/gradle"
   for f in app/src/main/kotlin/A.kt build.gradle.kts settings.gradle.kts app/build.gradle.kts \
