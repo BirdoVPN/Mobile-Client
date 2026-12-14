@@ -392,9 +392,11 @@ jobs:
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
       # (MR-2536), and the build asc-create-version.yml attaches to a version,
-      # which runs only by hand (MR-2691), and the wait-and-retry of
+      # which runs only by hand (MR-2691), and the release signing values, which
+      # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
-      # 408 or 5xx, which only a rate-limited runner reaches (MR-2856).
+      # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
+      # Play listing's one language, published only by hand (MR-3008).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -403,10 +405,12 @@ jobs:
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
           python3 scripts/tests/asc_create_version_test.py
+          python3 scripts/tests/check_release_workflow_gates_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
           bash .github/scripts/gradle-cache-write-test.sh
           bash .github/scripts/gradlew-offline-first-test.sh
           bash .github/scripts/gradlew-retry-transient-test.sh
+          python3 scripts/tests/play_listing_test.py
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
@@ -610,7 +614,6 @@ jobs:
       - name: Build Android for CodeQL
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:compileDebugKotlin :shared:compileAndroidMain \
-            -Pkotlin.native.ignoreDisabledTargets=true \
             --no-daemon --no-build-cache
 
       - name: Perform CodeQL Analysis
@@ -1339,6 +1342,9 @@ jobs:
       # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
       # produce from the same commit (label reference-android). android.yml
       # publishes the release's own lines in UNSIGNED-SHA256SUMS.txt.
+      # MR-2922: only a push to main makes a reference. On a pull request this
+      # job builds GitHub's temporary merge commit with the pull request's own
+      # code; BUILDINFO's ci_ref names the event and ref, and the docs say so.
       - name: Unsigned-payload checksums (reference build) and their self-test
         run: |
           set -euo pipefail
@@ -1360,8 +1366,7 @@ jobs:
             rel=${so#app/build/intermediates/stripped_native_libs/release/*/out/lib/}
             args+=("stripped/$rel=$so")
           done
-          python3 scripts/unsigned_payload_sums.py sums reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "${args[@]}"
-          python3 scripts/unsigned_payload_sums.py buildinfo reference-android "$out/BUILDINFO-reference-android.txt"
+          python3 scripts/unsigned_payload_sums.py both reference-android "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt" "${args[@]}"
           cat "$out/UNSIGNED-SHA256SUMS-reference-android.txt" "$out/BUILDINFO-reference-android.txt"
 
       - name: Upload the unsigned-payload checksums

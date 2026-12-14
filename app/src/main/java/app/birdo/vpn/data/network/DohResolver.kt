@@ -116,15 +116,38 @@ object DohResolver {
             // its pins — an unpinned DoH provider is a resolver a hostile
             // network can impersonate.
             val pinner = CertificatePinner.Builder()
-                // --- live in the presented chain ---
-                // SSL.com SSL Intermediate CA ECC R2
+                // --- live: in the cleaned chain CertificatePinner checks ---
+                // SSL.com SSL Intermediate CA ECC R2 (presented)
                 .add("cloudflare-dns.com", "sha256/zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=")
-                // --- dormant overlap ---
-                // SSL.com Root Certification Authority ECC (trust anchor, not sent)
+                // SSL.com Root Certification Authority ECC: Cloudflare does not
+                // send it, but it is LIVE as the trust anchor that ends the
+                // cleaned chain, so it matches today. It is the same lineage as
+                // the intermediate above, not a second one.
                 .add("cloudflare-dns.com", "sha256/oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=")
+                // --- not in today's chain ---
                 // DigiCert High Assurance EV Root CA — Cloudflare's legacy
                 // anchor, kept as migration overlap (correctly labelled now).
                 .add("cloudflare-dns.com", "sha256/WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=")
+                // --- CT-logged issuers for this name (2026-12-11), not in today's chain ---
+                // Certificate Transparency shows Cloudflare holding
+                // cloudflare-dns.com certificates from these CAs; none has been
+                // seen presented for this name, so none is a second live
+                // lineage. Pinned ahead of a CA switch: the one recorded
+                // exception to the SSOT's _selection_rule.
+                // GTS WE1 — Google Trust Services ECDSA issuing intermediate
+                // (same key as the live birdo.app pin in NetworkModule.kt)
+                .add("cloudflare-dns.com", "sha256/kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=")
+                // GTS Root R4 — anchor of the WE1 chain. A root pin: it matches any
+                // chain that ends at this root, through any intermediate
+                .add("cloudflare-dns.com", "sha256/mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=")
+                // GTS WR1 — Google Trust Services RSA issuing intermediate
+                // (its root, GTS Root R1, is retired and not pinned)
+                .add("cloudflare-dns.com", "sha256/yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=")
+                // SSL.com RSA SSL subCA
+                .add("cloudflare-dns.com", "sha256/7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=")
+                // SSL.com Root Certification Authority RSA — anchor of the subCA.
+                // A root pin: it matches any chain that ends at this root
+                .add("cloudflare-dns.com", "sha256/0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=")
                 .build()
             builder.certificatePinner(pinner)
         }
