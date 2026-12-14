@@ -20,6 +20,13 @@ import sys
 import tempfile
 import unittest
 
+# Git tells its hooks which repository they run in with these variables. With
+# one of them set, the `git init` and `git add` below write into that repository
+# instead of the fixture. So they go before anything here, or the guard itself,
+# runs git.
+for _name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+    os.environ.pop(_name, None)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _spec = importlib.util.spec_from_file_location(
     "check_no_internal_ids", os.path.join(ROOT, "scripts", "check_no_internal_ids.py"))
@@ -106,14 +113,20 @@ class GuardTest(unittest.TestCase):
 
     def test_the_git_index_is_read_not_the_working_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
-            def git(*args: str) -> None:
-                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
+            # The cleaned environment of the top of this file, and no personal git settings.
+            env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True, encoding="utf-8",
+                                      env=env).stdout
 
             def write(path: str, data: bytes) -> None:
                 with open(os.path.join(tmp, path), "wb") as f:
                     f.write(data)
 
             git("init", "-q")
+            top = git("rev-parse", "--show-toplevel").strip()
+            self.assertTrue(os.path.samefile(top, tmp), f"git works on {top}, not on the fixture: stopped before git add")
             write("staged.md", f"({HANDLE})\n".encode())
             git("add", "staged.md")
             write("staged.md", b"clean in the working tree only\n")
