@@ -507,6 +507,10 @@ jobs:
           fi
           python3 scripts/check_r8_keeps.py "${aabs[0]}"
 
+      - name: Clean up keystore
+        if: ${{ always() }}
+        run: rm -f "$RUNNER_TEMP/birdo-release.jks"
+
       # MR-2359: SHA256SUMS.txt lists the SIGNED APK and AAB, which no rebuild
       # can hit. UNSIGNED-SHA256SUMS.txt lists what one can: the APK with its
       # signing block cut out, every APK and AAB entry, and the jniLibs .so
@@ -518,6 +522,11 @@ jobs:
       # this never fails the release (continue-on-error), and nothing else
       # reads these files. The script's self-test runs in android-ci.yml's r8
       # job only, never here: this job holds the signing credentials.
+      # MR-2922: this runs after "Clean up keystore", so the keystore is off
+      # the disk. `both` writes BUILDINFO.txt first and the sums last, and
+      # leaves neither when either fails, so the sums never ship without the
+      # labels above. BUILDINFO keeps only the JVM's version banner, never a
+      # "Picked up JAVA_TOOL_OPTIONS: ..." line.
       - name: Unsigned-payload checksums and build info
         continue-on-error: true
         run: |
@@ -533,15 +542,10 @@ jobs:
           for so in "${jni[@]}"; do
             args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
           done
-          python3 scripts/unsigned_payload_sums.py sums android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt \
+          python3 scripts/unsigned_payload_sums.py both android app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt app/build/release-artifacts/BUILDINFO.txt \
             app/build/outputs/apk/release/app-release.apk app/build/outputs/bundle/release/app-release.aab "${args[@]}"
-          python3 scripts/unsigned_payload_sums.py buildinfo android app/build/release-artifacts/BUILDINFO.txt
           grep -E '  android/(app-release\.apk|jniLibs/)' app/build/release-artifacts/UNSIGNED-SHA256SUMS.txt
           cat app/build/release-artifacts/BUILDINFO.txt
-
-      - name: Clean up keystore
-        if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP/birdo-release.jks"
 
       # -- Sigstore keyless signing --------------------------------------
       # Signs the APK/AAB with cosign using GitHub OIDC identity.
