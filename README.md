@@ -114,12 +114,7 @@ Compiled to:
   before Stealth is active, and on a network that blocks DNS-over-HTTPS they
   still use the network's resolver. Opted-in crash reports from a Stealth
   session wait on the device, even across a crash, until the app is inside a
-  tunnel without Stealth or you end the session yourself. Those two, the
-  app's own API lookups and its crash reports, are all that is covered. Not
-  yet covered: in the Google Play build, Google's Play Billing library brings
-  Google's logging uploader (transport-runtime), which looks up its own
-  `firebaselogging` host under googleapis.com with the network's resolver,
-  during Stealth too. A follow-up deals with it.
+  tunnel without Stealth or you end the session yourself.
 - **Biometric Lock** -- Fingerprint / Face ID app lock
 - **Quick Settings Tile** -- Toggle VPN from the notification shade (Android)
 - **Home Screen Widget** -- Glanceable status with one-tap connect (Android,
