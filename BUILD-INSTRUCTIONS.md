@@ -164,10 +164,16 @@ App Signing key.
 
 `librosenpass_jni.so` holds no secret, so it is the Android bit-for-bit target. Its
 release lines are `android/jniLibs/<abi>/librosenpass_jni.so` in the release's
-`UNSIGNED-SHA256SUMS.txt`. For any commit Android CI's R8 job builds (pull requests,
-`main`), the same lines are in the artifact `unsigned-sums-reference-android`. That
-artifact uses the label `reference-android` and also lists AGP's stripped copies under
-`stripped/`.
+`UNSIGNED-SHA256SUMS.txt`. For a commit pushed to `main`, the same lines are in the
+artifact `unsigned-sums-reference-android` of Android CI's R8 job. That artifact uses
+the label `reference-android` and also lists AGP's stripped copies under `stripped/`.
+
+Compare only against a release's files or an artifact from a push to `main`. The R8
+job also runs on pull requests, but there it builds a temporary merge commit, made by
+GitHub from the pull request's own code. That commit is never in the repository's
+history, so its artifact is evidence of nothing a user installs. `BUILDINFO.txt`
+names the run that wrote it in `ci_ref` (event and ref). Use a CI artifact only when
+its `ci_ref` is `push refs/heads/main`.
 
 ```bash
 git clone https://github.com/BirdoVPN/Mobile-Client.git && cd Mobile-Client
@@ -350,8 +356,9 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | **Not yet**: no rebuild has matched them |
 
   Next to it, `BUILDINFO.txt` records:
-  - the runner image, the commit and `SOURCE_DATE_EPOCH`;
-  - the JDK and the Gradle wrapper;
+  - the runner image, the commit, the run that built it (`ci_ref`: event and ref) and
+    `SOURCE_DATE_EPOCH`;
+  - the JDK (its version banner only) and the Gradle wrapper;
   - the NDK revision; the build-tools and platform that `app/build.gradle.kts` names
     (`buildToolsVersion`, `compileSdk`, `compileSdkMinor`), with their revisions;
   - rustc, cargo-ndk and Go;
@@ -360,11 +367,14 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
     A line no pattern matches is a rebuild target. A pattern comes out only with a
     recorded rebuild that matched it.
 
-  Both are written by `scripts/unsigned_payload_sums.py`. That step is best-effort.
-  If it fails, the release lacks the two files, and its `SHA256SUMS.txt` is unaffected.
-- Android CI's R8 job (pull requests and `main`): the artifact
-  `unsigned-sums-reference-android`. It uses the label `reference-android` and holds the
-  `jniLibs/` lines, AGP's `stripped/` copies, and build info.
+  Both are written by one call of `scripts/unsigned_payload_sums.py both`: `BUILDINFO.txt`
+  first, then the sums. That step is best-effort. If it fails, the release has neither
+  of the two files, never one without the other, and its `SHA256SUMS.txt` is unaffected.
+- Android CI's R8 job: the artifact `unsigned-sums-reference-android`. It uses the label
+  `reference-android` and holds the `jniLibs/` lines, AGP's `stripped/` copies, and
+  build info. Only an artifact from a push to `main` is a reference. On a pull request
+  the job builds a temporary merge commit with the pull request's own code: see
+  [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare).
 - iOS: `SHA256SUMS-ios.txt` (+ `.sigstore`) beside the unsigned `.ipa`.
 
 ## Verification of this page
