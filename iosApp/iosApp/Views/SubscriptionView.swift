@@ -211,10 +211,13 @@ struct SubscriptionView: View {
                     : AnyLayout(HStackLayout(spacing: 0))
                 metrics {
                     heroMetric("Devices", "\(sub.activeConnections)/\(sub.maxConnections)")
-                    heroMetric("Bandwidth", sub.hasBandwidthCap
+                    heroMetric("Data", sub.hasBandwidthCap
                                ? "\(Self.formatGb(sub.bandwidthLimitGb)) GB"
                                : "Unlimited")
                     heroMetric("Premium", sub.hasPremiumServers ? "Yes" : "No")
+                }
+                if !sub.hasBandwidthCap {
+                    FairUseNote(devices: sub.maxConnections)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -558,7 +561,7 @@ struct SubscriptionView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(plan.features, id: \.self) { feature in
-                        HStack(spacing: 8) {
+                        let line = HStack(spacing: 8) {
                             Image(systemName: "checkmark")
                                 .birdoFont(12, weight: .semibold, max: 16)
                                 .foregroundStyle(accent)
@@ -567,8 +570,14 @@ struct SubscriptionView: View {
                             Text(feature)
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
+                                .multilineTextAlignment(.leading)
                         }
                         .padding(.vertical, 3)
+                        if FairUse.pointsToTerms(feature) {
+                            Link(destination: FairUse.termsURL) { line }
+                        } else {
+                            line
+                        }
                     }
                 }
 
@@ -783,7 +792,7 @@ private struct PlanCardModel: Identifiable, Sendable {
             features: [
                 "3 device connections",
                 "All server locations",
-                "Unlimited bandwidth",
+                FairUse.planFeature(devices: 3),
                 "WireGuard® encryption",
                 "Post-quantum key exchange",
                 "Kill switch",
@@ -803,7 +812,7 @@ private struct PlanCardModel: Identifiable, Sendable {
             features: [
                 "5 device connections",
                 "All server locations",
-                "Unlimited bandwidth",
+                FairUse.planFeature(devices: 5),
                 "WireGuard® encryption",
                 "Post-quantum key exchange",
                 "Kill switch",
