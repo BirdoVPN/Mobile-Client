@@ -91,7 +91,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
                       "the extension decides by itself again")
     }
 
-    // MARK: - Review round 1 (vpn-94, 2026-11-25): F1-F5 and the wider leak pin
+    // MARK: - Review round 1 (2026-11-25): F1-F5 and the wider leak pin
 
     /// F5: the key the tunnel rides is recorded at start and by a successful
     /// reconfigure, before its heartbeat starts, and an ending re-checks it
