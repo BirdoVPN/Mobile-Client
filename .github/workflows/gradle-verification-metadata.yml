@@ -127,6 +127,7 @@ jobs:
             pattern+='|^gradle/wrapper/gradle-wrapper\.properties$|^gradle/verification-metadata\.xml$'
             pattern+='|^\.github/actions/android-native-libs/|^\.github/workflows/gradle-verification-metadata\.yml$'
             pattern+='|^\.github/scripts/gradlew-retry-transient\.sh$'
+            pattern+='|^\.github/scripts/gradlew-offline-first\.sh$'
             pattern+='|^scripts/check_verification_metadata\.py$|^scripts/tests/check_verification_metadata_test\.py$'
             if ! grep -Eq "$pattern" <<< "$files"; then
               gradle=false

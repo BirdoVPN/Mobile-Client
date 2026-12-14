@@ -254,6 +254,13 @@ jobs:
     # intentional: see docs/SENTRY-SETUP.md.
     env:
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      # MR-2925: android-native-libs runs this job's first Gradle build with no
+      # cache, and in 5 of 40 main pushes Maven Central refused the runner past
+      # Gradle's own retries. With this set, gradlew-offline-first.sh runs that
+      # build through gradlew-retry-transient.sh, which waits 300 s, then
+      # 600 s, and runs it again. timeout-minutes above covers it; this is the
+      # only job that sets it (both checked by gradlew-offline-first-test.sh).
+      GRADLE_RETRY_WAITS: "300 600"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
