@@ -57,6 +57,16 @@ class OAuthStateStore @Inject constructor(
         return verifier to state
     }
 
+    /**
+     * Deletes an attempt nobody came back from, once it is too old to be used.
+     * [load] alone never got to it: only a callback asks for the pair, and an
+     * abandoned attempt has none (MR-1013). A younger one is left alone, as a
+     * sign-in that comes back brings the app to the foreground too.
+     */
+    fun dropExpired() {
+        load()
+    }
+
     /** Clear after the exchange completes or the attempt is abandoned. */
     fun clear() {
         prefs.edit(commit = true) {
