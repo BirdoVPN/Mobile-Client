@@ -689,6 +689,8 @@ class DataplaneFaultReportingTest {
                 "transport_probe_threw",
                 "start_tunnel_threw",
                 "tunnel_setup_throwable",
+                // The setup fails like any other; only this says that a step hung (MR-1003).
+                "setup_step_timed_out",
                 // No callback: works until the first roam, then stalls uncaused.
                 "network_callback_register_failed",
             ),
@@ -1028,7 +1030,9 @@ class DataplaneFaultReportingTest {
                 // Start and stop.
                 "stealth_start_failed_all_methods",
                 "stealth_start_threw",
+                "stealth_start_still_running",
                 "stealth_stop_failed",
+                "stealth_stop_timed_out",
                 // No WireGuard port to forward to: refused, never guessed (LIVE-AND-STEALTH-001).
                 "stealth_wireguard_target_unknown",
                 "stealth_binary_missing",

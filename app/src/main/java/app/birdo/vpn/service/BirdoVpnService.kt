@@ -35,11 +35,13 @@ import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -90,6 +92,13 @@ class BirdoVpnService : VpnService() {
         private const val TAG = "BirdoVPN"
         /** Max time (ms) to allow tunnel setup before forcing an error. */
         private const val CONNECT_TIMEOUT_MS = 30_000L
+
+        /**
+         * Max time for one local step of a setup ([setupStep]). Xray needs
+         * half a second, the key exchange milliseconds; a setup has at most
+         * both, which together stay below [CONNECT_TIMEOUT_MS].
+         */
+        private const val SETUP_STEP_LIMIT_MS = 10_000L
         /**
          * What Android does with this service when the process dies: nothing,
          * on purpose.
@@ -627,6 +636,12 @@ class BirdoVpnService : VpnService() {
         Thread(r, "birdo-tunnel-setup").apply { isDaemon = true }
     }
 
+    /** Where [setupStep] runs what may hang, so that [tunnelExecutor] does not hang with it. */
+    private val setupSteps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** [SETUP_STEP_LIMIT_MS]; a test does not wait that long. */
+    internal var setupStepLimitMs = SETUP_STEP_LIMIT_MS
+
     /**
      * Dedicated executor for the 1 s traffic-stats poll. [readTrafficStats] makes
      * a blocking JNI call into wg-go ([WgNative.getConfig]) which locks the
@@ -751,6 +766,36 @@ class BirdoVpnService : VpnService() {
             Log.i(TAG, "Transition arrived after onDestroy — ignored")
         }
     }
+
+    /**
+     * One local step of a setup that may hang: waits for it at most
+     * [SETUP_STEP_LIMIT_MS], then gives null and the setup fails (MR-1003).
+     *
+     * It used to run on [tunnelExecutor] without a limit. A hung one held that
+     * thread, and with it everything that could have ended the setup: the
+     * connect timeout, a Disconnect and the next connect all wait for it.
+     *
+     * A step that runs out of time is left alone, not interrupted: neither
+     * starting a process nor the native key exchange can be stopped half way.
+     * If it still ends, [undo] takes back what it brought up, on
+     * [tunnelExecutor] like any other transition, and has to leave the state
+     * of a newer session alone.
+     */
+    private fun <T : Any> setupStep(name: String, undo: () -> Unit, step: suspend () -> T): T? {
+        val running = setupSteps.async { step() }
+        val result = runBlocking { withTimeoutOrNull(setupStepLimitMs) { running.await() } }
+        if (result != null) return result
+        FaultReporter.report(FaultReporter.PATH_CONNECT, "setup_step_timed_out", "A setup step did not end in time: $name")
+        // Once onDestroy has run, the executor takes nothing any more.
+        running.invokeOnCompletion { if (destroyed) undo() else serial(undo) }
+        return null
+    }
+
+    /** [setupStep] for the key exchange of [uploadedPk]; a late one must not leave its PSK or mode behind. */
+    private fun quantumKeyExchange(config: ConnectResponse, uploadedPk: String?): PqExchange? =
+        setupStep("quantum key exchange", undo = { if (!quantumActive) BirdoPqManager.stop() }) {
+            BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk)
+        }
 
     /** True while [gen] is still the newest transition and the service is alive. */
     private fun isCurrent(gen: Long): Boolean = !destroyed && transitionGen.get() == gen
@@ -2023,11 +2068,11 @@ class BirdoVpnService : VpnService() {
                     return
                 }
 
-                val xrayStarted = runBlocking(Dispatchers.IO) {
+                val xrayStarted = setupStep("stealth start", undo = { if (!stealthActive) XrayManager.stop() }) {
                     XrayManager.start(applicationContext, config, appPrefs.wireGuardPort) {
                         onXrayExited(gen)
                     }
-                }
+                } ?: false
                 // Checkpoint: the Xray start is the one slow step left in a
                 // setup, so it is where a Disconnect most often lands.
                 if (supersededAt(gen, "stealth start")) return
@@ -2076,12 +2121,10 @@ class BirdoVpnService : VpnService() {
                 Log.i(TAG, "Quantum protection enabled — deriving the BirdoPQ PSK")
                 mainHandler.post { updateNotification("Quantum key exchange…") }
 
-                val exchange = runBlocking(Dispatchers.IO) {
-                    BirdoPqManager.performKeyExchange(applicationContext, config, sessionPqKey)
-                }
+                val exchange = quantumKeyExchange(config, sessionPqKey)
                 if (supersededAt(gen, "quantum key exchange")) return
 
-                quantumPsk = exchange.pskB64
+                quantumPsk = exchange?.pskB64
                 if (quantumPsk != null) {
                     _quantumActiveFlow.value = true
                     Log.i(TAG, "PQ-PSK derived — quantum protection active")
@@ -3006,8 +3049,7 @@ class BirdoVpnService : VpnService() {
             if (config.rosenpassPublicKey == null || config.rosenpassEndpoint == null) return null
             // BirdoPqManager reports the specific cause. A key mismatch
             // (MR-2597) keeps the live session like any other refusal here.
-            psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk) }
-                .pskB64 ?: return null
+            psk = quantumKeyExchange(config, uploadedPk)?.pskB64 ?: return null
         }
         if (!app.birdo.vpn.utils.NativeLibraryVerifier.verifyLibrary(this, "wg-go") || !WgNative.init()) return null
         val effective = if (psk != null) config.copy(presharedKey = psk) else config
