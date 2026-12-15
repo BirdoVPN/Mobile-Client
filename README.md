@@ -1,11 +1,11 @@
 # Birdo VPN Mobile Client
 
-The universal mobile client for [Birdo VPN](https://birdo.app) -- built once with **Kotlin Multiplatform**, running natively on **Android** and **iOS**.
+The mobile client for [Birdo VPN](https://birdo.app), running natively on **Android** (Kotlin) and **iOS** (Swift).
 
 | Platform | Min Version | Framework | Store |
 |----------|-------------|-----------|-------|
 | Android  | 10 (API 29) | Kotlin + Jetpack Compose | [Google Play](https://play.google.com/store/apps/details?id=app.birdo.vpn) |
-| iOS      | 17.0        | KMP + SwiftUI            | App Store |
+| iOS      | 17.0        | SwiftUI                  | App Store |
 
 > **Looking for Windows, macOS, or Linux?** See the [Desktop Client](https://github.com/BirdoVPN/Desktop-Client).
 
@@ -15,7 +15,7 @@ The universal mobile client for [Birdo VPN](https://birdo.app) -- built once wit
 
 ```
 birdo-client-mobile/
-  shared/            Kotlin Multiplatform shared module (Android + iOS)
+  shared/            Kotlin Multiplatform module (Android target only)
   app/               Android app (Jetpack Compose UI)
   iosApp/            iOS app (SwiftUI + PacketTunnel Network Extension)
   store-assets/      Play Store and App Store screenshots
@@ -28,7 +28,7 @@ The KMP shared module holds the cross-platform **wire types and pure helpers**
 
 - `model/Models.kt` — the serialised API request/response types
 - `util/{FlagUtils,FormatUtils,InputValidator}.kt` — formatting and validation
-- `Platform.kt` (+ `androidMain` / `appleMain` actuals) — clock and IP-literal
+- `Platform.kt` (+ the `androidMain` actuals) — clock and IP-literal
   validation
 
 Tunnel management, the API client, the connection state machine and certificate
@@ -36,10 +36,10 @@ pinning live in each platform's own source tree (`app/`, `iosApp/`), not here.
 
 Compiled to:
 - **Android:** Kotlin/JVM library linked directly into the app module
-- **iOS/macOS:** not used. No Swift file imports the module, so the Xcode
-  project does not link its `BirdoShared` framework and no workflow builds it
-  (MR-1085). The Apple targets in `shared/build.gradle.kts` still compile if
-  asked, but nothing ships them.
+- **iOS/macOS:** not used. No Swift file imported the module, so the Xcode
+  project stopped linking its `BirdoShared` framework (MR-1085), and the
+  module's Apple targets were then dropped (MR-2858). It has no Kotlin/Native
+  target, so no Gradle build needs the Kotlin/Native toolchain.
 
 ### Android App (`app/`)
 
@@ -194,7 +194,7 @@ cosign verify-blob \
 | [Android CI](.github/workflows/android-ci.yml) | PRs (any base branch), push to `main` | Lint, unit tests, CodeQL, debug APK + R8, native gates, instrumented tests on an emulator |
 | [Android Release](.github/workflows/android.yml) | Push to `main` (dry run), `android-v*` tags, manual dispatch | Signed APK + AAB, Sigstore, draft release, Play upload |
 | [Apple CI](.github/workflows/apple-ci.yml) | Every PR and `main` push; the jobs are skipped unless `iosApp/`, `native/birdo-pq-ios/` or the build inputs changed | iOS simulator tests, unsigned macOS build |
-| [iOS Release](.github/workflows/ios.yml) | `android-v*` tags, manual dispatch | Unsigned .ipa on the release, TestFlight upload |
+| [iOS Release](.github/workflows/ios.yml) | `android-v*` tags, manual dispatch | Unsigned .ipa on the release; TestFlight upload if `TESTFLIGHT_ON_TAG` is `true` or the dispatch asks for it |
 | [macOS Release](.github/workflows/macos.yml) | `mac-v*` tags, manual dispatch | Unit tests, then the Mac App Store upload; UI screenshots |
 
 All workflows use pinned action SHAs, minimal permissions, and Sigstore cosign for artifact signing.
@@ -231,9 +231,8 @@ app/
   src/main/            Android app source (Kotlin + Compose)
   build.gradle.kts     Android app build config
 shared/
-  src/commonMain/      KMP shared code (both platforms)
+  src/commonMain/      KMP common code (Android is its only target)
   src/androidMain/     Android-specific implementations
-  src/appleMain/       Apple-specific implementations (iOS + macOS)
   build.gradle.kts     KMP module build config
 iosApp/
   iosApp/              SwiftUI app source

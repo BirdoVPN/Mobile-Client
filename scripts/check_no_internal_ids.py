@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""No internal handles in tracked files (MR-2959).
+
+This repository is public. Some review notes in comments said where they came
+from with an internal handle: `vpn-` followed by two lowercase hex digits.
+Such a handle means nothing to a reader here, so the notes cite the pull
+request, the row or the review round instead. This check fails if any
+tracked text file contains one (HANDLE below, at word boundaries on both
+sides).
+
+Git's index is read, not the working tree, so a local checkout gives the same
+answer as CI. Outside a git checkout (the self-test's fixtures) the files are
+read directly. A file with a NUL byte in its first 8000 bytes is binary, as
+git counts it, and is skipped.
+
+The pattern is deliberately broad. If a real name ever matches it (a host or
+a file named after a country code, say), add that exact string to an
+allow-list here rather than narrowing the pattern.
+
+A failure names the file and the line, never the text, so the CI log does not
+repeat the handle.
+
+Usage: check_no_internal_ids.py [--root DIR]   (DIR: the repository; default .)
+Self-test: python3 scripts/tests/check_no_internal_ids_test.py
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+
+HANDLE = re.compile(rb"\bvpn-[0-9a-f]{2}\b")
+BINARY_PROBE = 8000
+
+
+def _git(root: str, *args: str, data: bytes | None = None) -> bytes:
+    return subprocess.run(["git", "-C", root, *args], input=data, check=True, capture_output=True).stdout
+
+
+def tracked_files(root: str):
+    """(repository-relative path, bytes) for every tracked file: git's index in a checkout, a walk otherwise."""
+    if os.path.exists(os.path.join(root, ".git")):
+        entries = []
+        for record in _git(root, "ls-files", "-s", "-z").split(b"\0"):
+            if not record:
+                continue
+            meta, path = record.split(b"\t", 1)
+            mode, oid, _stage = meta.split(b" ")
+            if mode != b"160000":
+                entries.append((path.decode("utf-8", "surrogateescape"), oid))
+        if not entries:
+            return
+        out = _git(root, "cat-file", "--batch", data=b"".join(oid + b"\n" for _, oid in entries))
+        pos = 0
+        for name, _oid in entries:
+            header_end = out.index(b"\n", pos)
+            size = int(out[pos:header_end].split(b" ")[2])
+            yield name, out[header_end + 1:header_end + 1 + size]
+            pos = header_end + 1 + size + 1
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".git")
+        for filename in sorted(filenames):
+            full = os.path.join(dirpath, filename)
+            with open(full, "rb") as f:
+                yield os.path.relpath(full, root).replace(os.sep, "/"), f.read()
+
+
+def check(root: str) -> tuple[list[str], int, int]:
+    """(::error:: lines, text files read, binary files skipped)."""
+    errors: list[str] = []
+    read = skipped = 0
+    for path, data in tracked_files(root):
+        if b"\0" in data[:BINARY_PROBE]:
+            skipped += 1
+            continue
+        read += 1
+        for match in HANDLE.finditer(data):
+            line = data.count(b"\n", 0, match.start()) + 1
+            errors.append(f"::error file={path},line={line}::{path}:{line}: an internal handle (vpn- and two hex "
+                          "digits). This repository is public: cite the pull request, the row or the review round "
+                          "instead. See scripts/check_no_internal_ids.py.")
+    return errors, read, skipped
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", default=".", help="the repository to check (default: .)")
+    args = parser.parse_args(argv)
+    errors, read, skipped = check(args.root)
+    for line in errors:
+        print(line)
+    if errors:
+        print(f"{len(errors)} internal handle(s) in {read} tracked text files.")
+        return 1
+    print(f"ok: no internal handle in {read} tracked text files ({skipped} binary files skipped).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

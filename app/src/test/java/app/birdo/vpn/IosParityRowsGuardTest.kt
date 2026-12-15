@@ -242,7 +242,7 @@ class IosParityRowsGuardTest {
 
     @Test
     fun `the kill-switch chip reads the system's configuration fresh, isEnabled included`() {
-        // vpn-d3 review: the VPN switched off in iOS Settings, or another VPN
+        // From a review: the VPN switched off in iOS Settings, or another VPN
         // chosen there, never reached the in-memory manager.
         assertTrue(
             source("$ios/Services/KillSwitchChip.swift")
@@ -260,7 +260,7 @@ class IosParityRowsGuardTest {
         assertFalse(refresh.contains("manager ="))
     }
 
-    // ── vpn-d3 review M1: an unfinished fresh-install clean-up ───────────────
+    // ── Review finding M1: an unfinished fresh-install clean-up ──────────────
 
     @Test
     fun `an unfinished fresh-install clean-up is never mistaken for an upgrade`() {

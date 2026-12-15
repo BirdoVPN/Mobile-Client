@@ -304,8 +304,7 @@ class DataplaneFaultReportingTest {
      * `-assumenosideeffects class android.util.Log` there deletes its logging
      * exactly as it deletes the app module's. Scoping the rule to one of the
      * two modules would have re-created, one directory up, the same "absence
-     * from a list is invisible" shape this file exists to stop. `appleMain` is
-     * excluded: it is not in this artifact.
+     * from a list is invisible" shape this file exists to stop.
      *
      * `commonMain` cannot reference `android.util.Log` at all — adding one
      * there fails to compile, measured — so for the Log rule specifically it is
