@@ -62,7 +62,7 @@ class IosParityRowsGuardTest {
     @Test
     fun `Home says Multi-Hop and names entry and exit`() {
         assertTrue(home.contains("""vpnVM.activeMultiHop != nil ? "Protected · Multi-Hop" : "Protected""""))
-        assertTrue(home.contains("""Text("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)")"""))
+        assertTrue(home.contains("""WholeWordText("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)", lines: 1)"""))
     }
 
     @Test

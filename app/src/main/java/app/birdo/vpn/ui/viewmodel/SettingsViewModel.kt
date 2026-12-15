@@ -59,8 +59,6 @@ data class SettingsUiState(
     val themeMode: String = "system",
     // Crash reports (Sentry): OPT-IN, OFF by default
     val crashReportsEnabled: Boolean = false,
-    /** The integrity check reset the protected settings; Settings says so once (A2-047). */
-    val settingsResetNoticePending: Boolean = false,
 )
 
 @HiltViewModel
@@ -93,7 +91,6 @@ class SettingsViewModel @Inject constructor(
             biometricLockEnabled = prefs.biometricLockEnabled,
             themeMode = prefs.themeMode,
             crashReportsEnabled = prefs.crashReportsEnabled,
-            settingsResetNoticePending = prefs.settingsResetNoticePending,
         )
     )
     val uiState: StateFlow<SettingsUiState> = _uiState.asStateFlow()
@@ -239,11 +236,6 @@ class SettingsViewModel @Inject constructor(
      */
     fun clearInstalledApps() {
         _uiState.value = _uiState.value.copy(installedApps = emptyList(), isLoadingApps = false)
-    }
-
-    fun dismissSettingsResetNotice() {
-        prefs.settingsResetNoticePending = false
-        _uiState.value = _uiState.value.copy(settingsResetNoticePending = false)
     }
 
     // ── Stealth & Quantum Settings ────────────────────────────────

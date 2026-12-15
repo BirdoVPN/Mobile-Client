@@ -837,10 +837,11 @@ class DataplaneFaultReportingTest {
      * decide whether traffic is blocked and where it leaves the network. Its
      * verdicts and both of its fail-open branches were Log.e only.
      *
-     * `settings_sign_failed` is the sharp one: the settings are left unsigned,
-     * so the NEXT launch reads that as tampering and wipes the user's kill
-     * switch — a self-inflicted reset indistinguishable from an attack, with
-     * nothing recording which it was. `settings_reset_failed` is the other
+     * `settings_sign_failed` is the sharp one: if the settings stay unsigned,
+     * the NEXT launch reads that as tampering and puts them back to the safe
+     * defaults (kill switch on; Multi-Hop, custom DNS and split tunnel off) — a
+     * self-inflicted reset indistinguishable from an attack, with nothing else
+     * recording which it was. `settings_reset_failed` is the other
      * direction: settings already judged untrustworthy stay in force.
      *
      * MainActivity's own mismatch line stays Log.w for the same reason the
