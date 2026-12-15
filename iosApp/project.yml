@@ -457,6 +457,10 @@ targets:
       # (fallback 50 GB only when there is none). Foundation-only by design,
       # pinned by FreePlanCapTests; SubscriptionView cannot be compiled here.
       - path: iosApp/Services/FreePlanCap.swift
+      # MR-3029: the fair-use note that goes with every "unlimited data", and
+      # the view that draws it. Pinned and laid out by FairUseTests.
+      - path: iosApp/Services/FairUse.swift
+      - path: iosApp/Views/Components/FairUseNote.swift
       # MR-975: the Home kill-switch chip from the configuration the system
       # holds (on-demand Connect rule + includeAllNetworks), not the toggle.
       # Foundation-only by design, pinned by KillSwitchChipTests; VPNManager
