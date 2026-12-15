@@ -27,9 +27,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -78,8 +75,6 @@ fun SettingsScreen(
     onCrashReportsChange: (Boolean) -> Unit = {},
     /** Settings > About > Open-source licences (MR-1686). */
     onOpenLicenses: () -> Unit = {},
-    /** The user has read the settings-reset notice (A2-047). */
-    onDismissSettingsResetNotice: () -> Unit = {},
     // ── Plan gating ──────────────────────────────────────────────
     // A locked row does not toggle; it taps through to the upgrade flow,
     // the same affordance Stealth Mode uses on the VPN Settings sub-page.
@@ -112,10 +107,6 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.settingsResetNoticePending) {
-                item { SettingsResetNotice(onDismiss = onDismissSettingsResetNotice) }
-            }
-
             // ── Appearance ───────────────────────────────────────
             item { BirdoSectionHeader(stringResource(R.string.settings_section_appearance)) }
 
@@ -463,46 +454,6 @@ private fun DnsAddressField(
         // letting the field imply it has been applied.
         supportingText = if (invalid) stringResource(R.string.settings_dns_invalid) else null,
     )
-}
-
-/**
- * The one-time notice after the settings-integrity check reset the protected
- * settings (A2-047). Its absence made a Keystore hiccup look like the app
- * forgetting the user's kill switch, DNS and split-tunnel choices.
- */
-@Composable
-private fun SettingsResetNotice(onDismiss: () -> Unit) {
-    val palette = BirdoColors.current
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        shape = RoundedCornerShape(14.dp),
-        color = BirdoYellowBg,
-        border = androidx.compose.foundation.BorderStroke(1.dp, BirdoYellow.copy(alpha = 0.3f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 14.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Default.Info, contentDescription = null, tint = BirdoYellow, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(10.dp))
-            Text(
-                stringResource(R.string.settings_reset_notice),
-                color = palette.onSurface,
-                fontSize = 13.sp,
-                modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-            )
-            IconButton(onClick = onDismiss) {
-                Icon(
-                    Icons.Default.Close,
-                    contentDescription = stringResource(R.string.dismiss),
-                    tint = palette.onSurfaceMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-    }
 }
 
 /** The row's icon. Decorative: the row's title already names it (A2-032). */

@@ -833,7 +833,6 @@ fun BirdoNavGraph(
                     ) == true
                     SettingsScreen(
                         state = settingsState,
-                        onDismissSettingsResetNotice = { settingsViewModel.dismissSettingsResetNotice() },
                         onAutoConnectChange = { settingsViewModel.setAutoConnect(it) },
                         onNotificationsChange = { settingsViewModel.setNotifications(it) },
                         onShowIpInNotificationChange = { settingsViewModel.setShowIpInNotification(it) },
