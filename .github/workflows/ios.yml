@@ -8,13 +8,15 @@ name: iOS Release
 # Android .apk/.aab. The build carries NO Apple code signature — it is a
 # public, verifiable build artifact, not an installable App Store product.
 # App Store / TestFlight distribution is LIVE as of 2026-07-31: the same tag
-# additionally produces a SIGNED build that `release-ios` uploads to TestFlight.
+# additionally produces a SIGNED build that `release-ios` uploads to TestFlight,
+# if the repository variable TESTFLIGHT_ON_TAG is 'true'.
 # That job is gated on the tag ref, so branch pushes never reach App Store
 # Connect — see the note above the job.
 #
 # Triggers:
 #   * push of an android-v* tag  -> build + attach unsigned .ipa to that release,
-#                                     and upload a signed build to TestFlight
+#                                     and, if vars.TESTFLIGHT_ON_TAG is 'true',
+#                                     upload a signed build to TestFlight
 #   * manual workflow_dispatch    -> same, targeting inputs.release_tag
 #                                     (used to backfill an existing release).
 #                                     Pass upload_testflight=true to also cut a
@@ -37,7 +39,7 @@ on:
         required: false
         type: string
       upload_testflight:
-        description: 'Codesign this build and upload it to TestFlight. Off by default — an android-v* tag does this automatically, so this is for cutting a test build WITHOUT a public Android release.'
+        description: 'Codesign this build and upload it to TestFlight. Off by default — an android-v* tag does this if the variable TESTFLIGHT_ON_TAG is true, so this is for cutting a test build WITHOUT a public Android release.'
         required: false
         default: false
         type: boolean
@@ -609,12 +611,20 @@ jobs:
   # Required GitHub repository VARIABLES:
   #   APPLE_TEAM_ID                 - 10-character Apple Developer team ID
   #   APPLE_BUNDLE_ID               - e.g. app.birdo.vpn
+  # Optional repository VARIABLE:
+  #   TESTFLIGHT_ON_TAG             - 'true' = an android-v* tag uploads too
   release-ios:
     name: Codesign & Upload to TestFlight
     runs-on: macos-26
     timeout-minutes: 60
     needs: [build-ios, test-ios]
-    # A release tag, or a dispatch that explicitly asked for a TestFlight build.
+    # A release tag while TESTFLIGHT_ON_TAG is 'true', or a dispatch that
+    # explicitly asked for a TestFlight build.
+    #
+    # Android and iPhone share the android-v* tag. The variable lets each release
+    # choose whether the iPhone build goes out with it; unset means no upload. The
+    # tag arm asks for a push, so a dispatch on a tag uploads only with its box
+    # ticked.
     #
     # The dispatch arm exists because an android-v* tag also fires android.yml,
     # which uploads straight to production Play — so without it, getting a build
@@ -627,7 +637,7 @@ jobs:
     # dispatch still skips both — uploading must stay a deliberate act, never a
     # side effect of a branch verification run.
     if: >-
-      startsWith(github.ref, 'refs/tags/android-v') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v') && vars.TESTFLIGHT_ON_TAG == 'true') ||
       (github.event_name == 'workflow_dispatch' && inputs.upload_testflight)
     permissions:
       contents: read
@@ -945,7 +955,10 @@ jobs:
           # failure: the build is uploaded. Treat DUPLICATE as success ONLY when
           # the version ASC reports as already present is exactly ours — a
           # DUPLICATE against a HIGHER previous version means the numbering is
-          # broken and must still fail.
+          # broken and must still fail — and ONLY in a repeated run of a pushed
+          # tag (MR-3152). In a manual run, or a tag's first run, the build that
+          # Apple has came from somewhere else: nothing was uploaded here, and a
+          # green run would say the opposite.
           OUT="$RUNNER_TEMP/altool-upload.log"
           if xcrun altool --upload-app \
             --type ios \
@@ -958,8 +971,12 @@ jobs:
           fi
           if grep -q 'ENTITY_ERROR.ATTRIBUTE.INVALID.DUPLICATE' "$OUT" \
              && grep -Eq "previousBundleVersion : ${BIRDO_PROJECT_VERSION}\b" "$OUT"; then
-            echo "::notice::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect — an earlier run of this tag uploaded it. Nothing to do."
-            exit 0
+            if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+              echo "::notice::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect — an earlier run of this tag uploaded it. Nothing to do."
+              exit 0
+            fi
+            echo "::error::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect, so this run uploaded nothing. A new build needs a higher version in version.properties."
+            exit 1
           fi
           cat "$OUT"
           echo "::error::altool upload failed (see log above)"
