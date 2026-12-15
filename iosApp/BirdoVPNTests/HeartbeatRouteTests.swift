@@ -1,6 +1,6 @@
 import XCTest
 
-/// MR-2524 review F1 (vpn-94, 2026-11-25): a host started COLD carries out a
+/// MR-2524 review F1 (2026-11-25): a host started COLD carries out a
 /// heartbeat rebuild or move only on the route the dialling process kept
 /// (`HeartbeatRoute`, `HeartbeatRouting` in HeartbeatRoute.swift), never on
 /// QuickSelect's guess. Before, a cold host's move of a USER pick went to the

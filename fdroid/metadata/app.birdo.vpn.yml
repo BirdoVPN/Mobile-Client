@@ -60,9 +60,10 @@ Description: |-
   Features:
 
   * Kill switch: if the tunnel drops unexpectedly, the app blocks traffic
-    until it reconnects. Protection applies while BirdoVPN's VPN service is
-    running. To stay blocked even if the app is closed, turn on Android's
-    Always-on VPN and Block connections without VPN for BirdoVPN
+    until it reconnects. If reconnecting keeps failing, the app stops
+    blocking. Protection applies while BirdoVPN's VPN service is running. To
+    stay blocked even if the app is closed, turn on Android's Always-on VPN
+    and Block connections without VPN for BirdoVPN
   * Split tunnelling: choose which apps use the VPN
   * Your DNS requests go through the encrypted tunnel
   * An optional stealth transport for networks that block VPN traffic

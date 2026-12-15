@@ -19,6 +19,10 @@
 #                   `if:` that can skip it; a correctly wired *.yaml passes
 set -euo pipefail
 
+# MR-3060: with one of these set, git writes into the caller's repository
+# instead of the throwaway ones made here.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/gradle-cache-prefix.sh"
 workflows="$here/../workflows"
@@ -44,6 +48,8 @@ commit() { # commit <repo> <committer date> <message>
 
 repo="$work/repo"
 git init -q "$repo"
+[ "$(git -C "$repo" rev-parse --absolute-git-dir)" -ef "$repo/.git" ] \
+  || { echo "::error::git does not work in $repo: stopped before the first write"; exit 1; }
 git -C "$repo" checkout -q -b main
 commit "$repo" 2026-11-30T23:59:59Z base
 git -C "$repo" checkout -q -b feature
@@ -80,6 +86,8 @@ check "dispatch: the checked-out commit's month (2026-11-)" wrote 2026-11-
 
 tz="$work/tz"
 git init -q "$tz"
+[ "$(git -C "$tz" rev-parse --absolute-git-dir)" -ef "$tz/.git" ] \
+  || { echo "::error::git does not work in $tz: stopped before the first write"; exit 1; }
 commit "$tz" 2026-11-30T20:30:00-05:00 late-evening-in-new-york
 prefix_of "$tz" push
 check "committer timezone: 2026-11-30T20:30-05:00 is 2026-12 in UTC" wrote 2026-12-
