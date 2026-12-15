@@ -38,8 +38,8 @@ updates:
         versions: [">=10.0.0"]
       # Kotlin moves as ONE coordinated set (KGP, Compose compiler plugin,
       # serialization plugin, KSP, Hilt — 2.4.10 / 2.3.12 / 2.60.1 since
-      # OPEN-WORK G4, 2026-09-13) and the iOS Kotlin/Native side only builds in
-      # ios.yml, never in PR CI. Hold minor+ so a single-line bump cannot land.
+      # OPEN-WORK G4, 2026-09-13). Hold minor+ so a single-line bump cannot
+      # land.
       - dependency-name: "org.jetbrains.kotlin:*"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       # GRADLE PLUGIN IDS are a SEPARATE namespace from Maven coordinates.
