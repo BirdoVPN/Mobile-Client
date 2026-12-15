@@ -461,6 +461,10 @@ struct ProfileView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    if subscription.bandwidthLimitGb <= 0 {
+                        FairUseNote(devices: subscription.maxConnections)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
 
                 // CTA — refresh plan truth, then push the (informational)

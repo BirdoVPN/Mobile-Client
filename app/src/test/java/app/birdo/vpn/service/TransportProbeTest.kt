@@ -90,12 +90,12 @@ class TransportProbeTest {
     }
 
     @Test
-    fun `reports HANDSHAKE_OK when the config cannot be read at all`() {
-        // No evidence of failure must never be treated as evidence of failure:
-        // a build that cannot read wg config would otherwise force EVERY user
-        // onto the slow transport.
-        val result = probe(canRead = { false }) { null }.await()
-        assertEquals(TransportProbe.Result.HANDSHAKE_OK, result)
+    fun `a config that cannot be read at all is neither a handshake nor a block`() {
+        // MR-980. HANDSHAKE_OK would publish "Protected" over a tunnel nobody
+        // looked at; BLOCKED would force EVERY user of such a build onto the
+        // slow transport.
+        val result = probe(canRead = { false }) { dumpWithHandshake() }.await()
+        assertEquals(TransportProbe.Result.UNVERIFIED, result)
     }
 
     @Test

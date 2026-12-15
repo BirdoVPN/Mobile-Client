@@ -135,7 +135,7 @@ class AppPreferencesTest {
 
     @Test
     fun `the tamper reset rewrites the store AppPreferences owns, durably`() {
-        prefs.resetProtectedSettingsToSafeDefaults()
+        assertTrue(prefs.resetProtectedSettingsToSafeDefaults())
 
         // The safe defaults land in the store every getter here reads, and
         // with commit(): the tunnel that reads them may start right after.
@@ -143,5 +143,16 @@ class AppPreferencesTest {
         verify(exactly = 1) { editor.putBoolean("local_network_sharing", false) }
         verify(atLeast = 1) { editor.commit() }
         verify(exactly = 0) { editor.apply() }
+    }
+
+    /** The refused values are still there: a signature would make them the user's own at the next start. */
+    @Test
+    fun `a tamper reset that fails says so and signs nothing`() {
+        every { editor.remove(any()) } throws IllegalStateException("storage")
+
+        assertFalse(prefs.resetProtectedSettingsToSafeDefaults())
+
+        verify(exactly = 0) { editor.putString("settings_hmac_sha256", any()) }
+        verify(exactly = 0) { editor.commit() }
     }
 }

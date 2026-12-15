@@ -658,9 +658,9 @@ class DataplaneFaultReportingTest {
      * and "Connected" in the service. The two that matter most were the
      * silent twins of branches round one DID report: the tunnel-side
      * establish()==null (identical to the kill-switch one, and reported
-     * nowhere), and the transport-probe catch that publishes Connected on no
-     * evidence — which, because it publishes Connected and not Error, the
-     * updateState breadcrumb never sees either.
+     * nowhere), and the transport-probe catch, which published Connected on no
+     * evidence until MR-980 — it fails the connect now, with an Error that
+     * does not say why, so the reason is only here.
      */
     @Test
     fun `the connect path reports every refusal`() {
@@ -689,6 +689,8 @@ class DataplaneFaultReportingTest {
                 "transport_probe_threw",
                 "start_tunnel_threw",
                 "tunnel_setup_throwable",
+                // The setup fails like any other; only this says that a step hung (MR-1003).
+                "setup_step_timed_out",
                 // No callback: works until the first roam, then stalls uncaused.
                 "network_callback_register_failed",
             ),
@@ -770,14 +772,13 @@ class DataplaneFaultReportingTest {
      * boolean — deliberately left alone.
      */
     /**
-     * The probe's own fail-open. `canReadConfig() == false` returns
-     * HANDSHAKE_OK — correct behaviour (a false BLOCKED would cost every user
-     * on that build a needless reconnect onto the slow transport) but it is
-     * the SAME "Connected with nothing behind it" state as
-     * transport_probe_threw, and it was Log.i: below even the severity the
-     * app-wide Log.e rule looks at. Found by the classification test above,
-     * which noticed TransportProbe was declared data-plane and reported
-     * nothing at all.
+     * The probe that cannot look. `canReadConfig() == false` is UNVERIFIED
+     * and fails the connect (MR-980), for every user of that build: wgGetConfig
+     * is gone from the release. Until then it was HANDSHAKE_OK, "Connected with
+     * nothing behind it", and a Log.i: below even the severity the app-wide
+     * Log.e rule looks at. Found by the classification test above, which
+     * noticed TransportProbe was declared data-plane and reported nothing at
+     * all.
      *
      * BLOCKED stays Log.w: it is a measured outcome that drives the Adaptive
      * Transport fallback, not a failure of the client.
@@ -838,10 +839,11 @@ class DataplaneFaultReportingTest {
      * decide whether traffic is blocked and where it leaves the network. Its
      * verdicts and both of its fail-open branches were Log.e only.
      *
-     * `settings_sign_failed` is the sharp one: the settings are left unsigned,
-     * so the NEXT launch reads that as tampering and wipes the user's kill
-     * switch — a self-inflicted reset indistinguishable from an attack, with
-     * nothing recording which it was. `settings_reset_failed` is the other
+     * `settings_sign_failed` is the sharp one: if the settings stay unsigned,
+     * the NEXT launch reads that as tampering and puts them back to the safe
+     * defaults (kill switch on; Multi-Hop, custom DNS and split tunnel off) — a
+     * self-inflicted reset indistinguishable from an attack, with nothing else
+     * recording which it was. `settings_reset_failed` is the other
      * direction: settings already judged untrustworthy stay in force.
      *
      * MainActivity's own mismatch line stays Log.w for the same reason the
@@ -1028,7 +1030,9 @@ class DataplaneFaultReportingTest {
                 // Start and stop.
                 "stealth_start_failed_all_methods",
                 "stealth_start_threw",
+                "stealth_start_still_running",
                 "stealth_stop_failed",
+                "stealth_stop_timed_out",
                 // No WireGuard port to forward to: refused, never guessed (LIVE-AND-STEALTH-001).
                 "stealth_wireguard_target_unknown",
                 "stealth_binary_missing",
