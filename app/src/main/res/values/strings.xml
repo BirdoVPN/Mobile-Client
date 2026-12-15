@@ -696,6 +696,13 @@
     <string name="profile_renews">Renews %1$s</string>
     <!-- Cancelled or expiring: the date is when access ENDS, never "Renews". -->
     <string name="profile_access_until">Access until %1$s</string>
+    <!-- A plan from the website that neither renews nor was cancelled, such as one with a failed payment. -->
+    <string name="profile_expires">Expires %1$s</string>
+    <!-- The date is the next charge. The credit (vouchers, referral rewards, grants) runs after the paid period. -->
+    <plurals name="profile_renews_then_credit">
+        <item quantity="one">Renews %1$s, then %2$d day of credit</item>
+        <item quantity="other">Renews %1$s, then %2$d days of credit</item>
+    </plurals>
     <!-- Canonical vocabulary: the free plan, never "Free tier". -->
     <string name="profile_free_plan_upsell">Free plan — upgrade for premium</string>
     <plurals name="profile_devices">
