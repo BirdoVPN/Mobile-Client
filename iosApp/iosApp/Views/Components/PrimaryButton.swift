@@ -33,6 +33,8 @@ struct PrimaryButton: View {
     var fontSize: CGFloat
     let action: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     init(_ title: String,
          price: StorePriceParts? = nil,
          loadingTitle: String? = nil,
@@ -75,7 +77,10 @@ struct PrimaryButton: View {
                 } else {
                     Text(isLoading ? (loadingTitle ?? title) : title)
                         .birdoFont(fontSize, weight: .semibold)
-                        .lineLimit(2)
+                        // MR-2486: at the accessibility sizes a long title
+                        // takes a third line ("Create a new anonymous
+                        // account" on an iPhone SE) instead of being cut.
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         .minimumScaleFactor(0.85)
                         .multilineTextAlignment(.center)
                 }

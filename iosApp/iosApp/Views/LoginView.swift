@@ -72,6 +72,9 @@ struct LoginView: View {
                         header
                         content
                     }
+                    // MR-2486: its own full height. The minHeight below is also
+                    // an offer, and the stack would cut texts to keep to it.
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 480) // iPad parity (Android AdaptiveContainer)
                     .padding(.horizontal, 32)
                     .padding(.vertical, 24)
@@ -570,8 +573,12 @@ struct LoginView: View {
     /// (spec §4 — no provider logos, matching Android).
     private func ssoButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
+            // MR-2486: it takes the height its text needs, so at AX5
+            // "Continue with Google" wraps instead of being cut.
             Text(title)
                 .birdoFont(13, weight: .medium)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(
