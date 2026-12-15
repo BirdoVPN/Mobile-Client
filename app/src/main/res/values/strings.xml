@@ -315,7 +315,7 @@
     <string name="subscription_badge_active">ACTIVE</string>
     <string name="subscription_badge_inactive">INACTIVE</string>
     <string name="subscription_metric_devices">Devices</string>
-    <string name="subscription_metric_bandwidth">Bandwidth</string>
+    <string name="subscription_metric_data">Data</string>
     <string name="subscription_metric_premium">Premium</string>
     <string name="subscription_unlimited">Unlimited</string>
     <string name="subscription_popular">POPULAR</string>
@@ -627,6 +627,13 @@
     <string name="data_gb">%1$s GB</string>
     <string name="data_gb_per_month">%1$s GB / month</string>
     <string name="unlimited_data">Unlimited data</string>
+    <!-- MR-3029: no text says "unlimited" without its terms, in the website's
+         words (birdo-web lib/plans.ts, unlimitedQualifier). %d is the account's
+         own device limit. UnlimitedDataNoteTest holds this. -->
+    <plurals name="fair_use_note">
+        <item quantity="one">Fair use; up to %d device; some ports blocked (see Terms)</item>
+        <item quantity="other">Fair use; up to %d devices; some ports blocked (see Terms)</item>
+    </plurals>
     <!-- Plan titles in prose (Profile, Limit): the plan's name, never its slug. -->
     <string name="plan_title_free">Free plan</string>
     <string name="plan_title_operative">Operative plan</string>
@@ -656,12 +663,15 @@
         <item quantity="other">%d device connections</item>
     </plurals>
     <plurals name="subscription_feature_monthly_data">
-        <item quantity="one">%d GB monthly bandwidth</item>
-        <item quantity="other">%d GB monthly bandwidth</item>
+        <item quantity="one">%d GB of data a month</item>
+        <item quantity="other">%d GB of data a month</item>
     </plurals>
     <string name="subscription_feature_core_locations">Core server locations</string>
     <string name="subscription_feature_all_locations">All server locations</string>
-    <string name="subscription_feature_unlimited_bandwidth">Unlimited bandwidth</string>
+    <plurals name="subscription_feature_unlimited_data">
+        <item quantity="one">Unlimited data (fair use; up to %d device; some ports blocked, see Terms)</item>
+        <item quantity="other">Unlimited data (fair use; up to %d devices; some ports blocked, see Terms)</item>
+    </plurals>
     <string name="subscription_feature_wireguard">WireGuard® encryption</string>
     <string name="subscription_feature_post_quantum">Post-quantum key exchange</string>
     <string name="subscription_feature_kill_switch">Kill Switch</string>
@@ -725,10 +735,14 @@
     <string name="limit_counting_note">Counts uploads and downloads · Updates about every minute</string>
     <string name="limit_upsell_almost_out">You\'re almost out of data</string>
     <string name="limit_upsell_need_more">Need more data?</string>
-    <string name="limit_upsell_body">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server.</string>
-    <string name="limit_upsell_cta">Upgrade for unlimited</string>
+    <!-- %2$d is the device limit the Operative plan card sells. -->
+    <plurals name="limit_upsell_body">
+        <item quantity="one">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to %2$d device; some ports blocked, see Terms).</item>
+        <item quantity="other">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to %2$d devices; some ports blocked, see Terms).</item>
+    </plurals>
+    <string name="limit_upsell_cta">View plans</string>
     <string name="limit_gauge_of_used">of %1$s GB used</string>
-    <string name="limit_unlimited_body">Your plan has no data cap — use as much as you like.</string>
+    <string name="limit_unlimited_body">Your plan has no monthly data cap.</string>
 
     <!-- Login: the 2FA field's placeholder. -->
     <string name="login_2fa_placeholder">000000 or backup code</string>

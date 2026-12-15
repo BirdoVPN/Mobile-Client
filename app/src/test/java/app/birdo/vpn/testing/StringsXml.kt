@@ -75,6 +75,10 @@ object StringsXml : StringLookup {
         return text.format(*args)
     }
 
+    /** Every shipped text with its resource name; a plural has one per quantity. */
+    fun all(): List<Pair<String, String>> =
+        byName.toList() + pluralsByName.flatMap { (name, items) -> items.values.map { name to it } }
+
     /** The shipped text for a resource name, for assertions. */
     fun text(name: String): String = byName[name] ?: error("strings.xml has no <string name=\"$name\">")
 
