@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951).
+"""Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951)
+and the two uploads to Apple (MR-3152).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
 changes this repository's own android.yml in one way and expects the guard to
 refuse it. The last cases run the Key Vault step and the clean-up step themselves,
 with `az` and `keytool` replaced by shell functions, and read what they wrote,
-printed and removed.
+printed and removed. The upload jobs' conditions are changed the same way, and their
+upload steps run with `xcrun` replaced.
 Run: python3 scripts/tests/check_release_workflow_gates_test.py
 """
 from __future__ import annotations
@@ -23,6 +25,13 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GUARD = os.path.join(ROOT, "scripts", "check_release_workflow_gates.py")
 ANDROID = ".github/workflows/android.yml"
+# (workflow, the pushed tag's line of the upload job's `if:`)
+UPLOADS = (
+    (".github/workflows/ios.yml", "      (github.event_name == 'push' && startsWith(github.ref, "
+     "'refs/tags/android-v') && vars.TESTFLIGHT_ON_TAG == 'true') ||\n"),
+    (".github/workflows/macos.yml", "      (github.event_name == 'push' && startsWith(github.ref, "
+     "'refs/tags/mac-v')) ||\n"),
+)
 VAULT_STEP = "      - name: Retrieve Android keystore from Azure Key Vault\n"
 SIGN_STEP = "      - name: Build Release APK and AAB\n"
 CLEAN_STEP = "      - name: Clean up keystore\n        if: ${{ always() }}\n"
@@ -201,6 +210,22 @@ class GuardTest(unittest.TestCase):
                 self.write(ANDROID, text.replace(step, "      - name: Something else\n"))
                 self.refused("the release job needs exactly one step")
 
+    def test_an_upload_to_apple_that_nobody_chose(self) -> None:
+        for rel, tag_arm in UPLOADS:
+            text = read(os.path.join(ROOT, rel))
+            self.assertEqual(text.count(tag_arm), 1)
+            for why, new in (("a dispatch on a tag", tag_arm.replace("github.event_name == 'push' && ", "")),
+                             ("the variable not asked", tag_arm.replace(" && vars.TESTFLIGHT_ON_TAG == 'true'", "")),
+                             ("unset counts as yes", tag_arm.replace("== 'true'", "!= 'false'")),
+                             ("one more way in", tag_arm + "      github.ref == 'refs/heads/main' ||\n"),
+                             ("the old line commented out", "      true ||\n      # " + tag_arm.lstrip())):
+                if new == tag_arm:
+                    continue  # this workflow asks for no variable
+                with self.subTest(rel=rel, why=why):
+                    self.write(rel, text.replace(tag_arm, new))
+                    self.refused("must run only if `(github.event_name == 'push' && startsWith(github.ref, ")
+            self.write(rel, text)
+
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""
         step = textwrap.indent(textwrap.dedent(step), "      ")
@@ -326,6 +351,50 @@ class StepTest(unittest.TestCase):
                 self.run_step(CLEAN_STEP)
                 self.assertFalse(os.path.exists(keystore))
                 self.assertEqual(sorted(os.listdir(self.commands)), ["printed", "set_env_1"])
+
+
+# (workflow, its upload step, the file that step looks for)
+UPLOAD_STEPS = ((".github/workflows/ios.yml", "      - name: Upload to TestFlight\n", "app.ipa"),
+                (".github/workflows/macos.yml", "      - name: Upload to App Store Connect\n", "app.pkg"))
+TAKEN = "ENTITY_ERROR.ATTRIBUTE.INVALID.DUPLICATE previousBundleVersion : "
+
+
+class UploadTest(unittest.TestCase):
+    """The upload steps' own scripts, with `xcrun` replaced by a function: nothing is uploaded."""
+
+    def run_step(self, rel: str, head: str, file: str, event: str, attempt: int, answer: str, rc: int) -> tuple[int, str]:
+        step = read(os.path.join(ROOT, rel)).split(head, 1)[1]
+        body = re.search(r"^        run: \|\n((?:          [^\n]*\n|[ \t]*\n)+)", step, re.M)
+        self.assertIsNotNone(body, "the step has no run:")
+        with tempfile.TemporaryDirectory(prefix="release-upload-") as tmp:
+            tmp = tmp.replace(os.sep, "/")
+            os.mkdir(f"{tmp}/export")
+            open(f"{tmp}/export/{file}", "w", encoding="utf-8").close()
+            with open(f"{tmp}/step.sh", "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"xcrun() {{ echo '{answer}'; return {rc}; }}\n" + textwrap.dedent(body.group(1)))
+            env = {**os.environ, "RUNNER_TEMP": tmp, "BIRDO_PROJECT_VERSION": "10442", "API_KEY_ID": "made-up",
+                   "API_ISSUER_ID": "made-up", "GITHUB_EVENT_NAME": event, "GITHUB_RUN_ATTEMPT": str(attempt)}
+            bash = shutil.which("bash")
+            self.assertIsNotNone(bash, "this test needs bash")
+            done = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", f"{tmp}/step.sh"],
+                                  env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+            return done.returncode, done.stdout + done.stderr
+
+    def test_a_build_number_that_apple_already_has(self) -> None:
+        nothing, done = "so this run uploaded nothing", "Nothing to do."
+        for rel, head, file in UPLOAD_STEPS:
+            for why, event, attempt, answer, rc, wanted, words in (
+                    ("a manual run", "workflow_dispatch", 1, TAKEN + "10442", 1, 1, nothing),
+                    ("a manual run, repeated", "workflow_dispatch", 2, TAKEN + "10442", 1, 1, nothing),
+                    ("a tag's first run", "push", 1, TAKEN + "10442", 1, 1, nothing),
+                    ("a tag's repeated run", "push", 2, TAKEN + "10442", 1, 0, done),
+                    ("a repeated run against a higher number", "push", 2, TAKEN + "10443", 1, 1, "altool upload failed"),
+                    ("another failure", "push", 2, "no network", 1, 1, "altool upload failed"),
+                    ("a manual run that uploads", "workflow_dispatch", 1, "UPLOAD SUCCEEDED", 0, 0, "UPLOAD SUCCEEDED")):
+                with self.subTest(rel=rel, why=why):
+                    got, out = self.run_step(rel, head, file, event, attempt, answer, rc)
+                    self.assertEqual(got, wanted, out)
+                    self.assertIn(words, out)
 
 
 if __name__ == "__main__":
