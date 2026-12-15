@@ -1183,7 +1183,7 @@ dependencies {
     // and the redirect closes the tab, instead of leaving a stray browser tab.
     implementation("androidx.browser:browser:1.10.0")
     // Crash Reporting
-    implementation("io.sentry:sentry-android:8.66.0")
+    implementation("io.sentry:sentry-android:8.67.0")
 
     // ── Glance (Home Screen Widget) ──────────────────────────────
     implementation("androidx.glance:glance-appwidget:1.1.1")
@@ -1197,7 +1197,7 @@ dependencies {
     // ── Testing ──────────────────────────────────────────────────
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
-    testImplementation("io.mockk:mockk:1.14.12")
+    testImplementation("io.mockk:mockk:1.14.13")
     testImplementation("app.cash.turbine:turbine:1.2.1")
     // The android.jar test stub returns null/0 from org.json; the real
     // implementation lets TokenManagerTest build JWTs and exercise isLoggedIn.
