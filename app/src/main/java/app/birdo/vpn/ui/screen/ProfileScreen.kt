@@ -90,6 +90,7 @@ import app.birdo.vpn.data.model.UserProfile
 import app.birdo.vpn.data.repository.PendingDeletion
 import app.birdo.vpn.ui.components.BirdoAlertDialog
 import app.birdo.vpn.ui.components.BirdoCard
+import app.birdo.vpn.ui.components.FairUseNote
 import app.birdo.vpn.ui.theme.BirdoBrand
 import app.birdo.vpn.ui.theme.BirdoColors
 import app.birdo.vpn.ui.theme.BirdoGreen
@@ -261,7 +262,7 @@ fun ProfileScreen(
             onSignInAgain = onSignInAgain,
         )
 
-        SubscriptionCard(subscription = subscription, onManage = onSubscription)
+        SubscriptionCard(subscription = subscription, onManage = onSubscription, onOpenUrl = onOpenUrl)
 
         Spacer(Modifier.height(4.dp))
 
@@ -644,6 +645,7 @@ private fun ProfileIdentityCard(
 private fun SubscriptionCard(
     subscription: SubscriptionStatus?,
     onManage: () -> Unit,
+    onOpenUrl: (String) -> Unit,
 ) {
     val palette = BirdoColors.current
     val plan = subscription?.plan ?: "RECON"
@@ -724,6 +726,9 @@ private fun SubscriptionCard(
                     if (subscription.hasPremiumServers) {
                         BenefitChip(label = stringResource(R.string.profile_premium_servers))
                     }
+                }
+                if (subscription.bandwidthLimitGb <= 0) {
+                    FairUseNote(devices = subscription.maxConnections, onOpenUrl = onOpenUrl)
                 }
             }
 
