@@ -207,10 +207,13 @@ struct LimitView: View {
             Text("Unlimited data")
                 .birdoFont(18, weight: .semibold)
                 .foregroundStyle(BirdoTheme.onSurface)
-            Text("Your plan has no data cap — use as much as you like.")
+            Text("Your plan has no monthly data cap.")
                 .birdoFont(13)
                 .foregroundStyle(BirdoTheme.onSurfaceMuted)
                 .multilineTextAlignment(.center)
+            if let stats {
+                FairUseNote(devices: stats.maxConnections, alignment: .center)
+            }
         }
         .padding(.vertical, 20)
     }
@@ -322,37 +325,24 @@ struct LimitView: View {
 
     // MARK: - Plan card (§4.3)
     //
-    // 🔴 DELIBERATE REVERSAL of P1-ios-limit-upgrade-cta-dead-end.
-    //
-    // That fix deleted the "Upgrade for unlimited" button and left only "View
-    // plans", on the stated grounds that "there is no in-app upgrade flow to
-    // wire it to" — true at the time, because SubscriptionView was a feature
-    // comparison with no purchase CTA. Both halves of that are now obsolete:
     // SubscriptionView sells the subscription through StoreKit (App Store
-    // Guideline 3.1.1 requires it to), so the destination IS an upgrade flow
-    // and calling the button "Upgrade" is finally the honest label rather than
-    // the misleading one.
+    // Guideline 3.1.1), so this card may say a plan can be bought in the app.
     //
-    // The dead end the old fix described — a user actively trying to pay and
-    // being handed a comparison table — is what closes here, and it closes by
-    // giving them somewhere to pay rather than by removing the sign that said
-    // "this way".
-    //
-    // ⚠️ CONDITIONAL ON THE REAL STOREFRONT. The reversal is only honest while
-    // StoreKit actually has products. With the Paid Applications Agreement
-    // still inactive `Product.products(for:)` returns EMPTY, SubscriptionView
-    // renders "Purchasing is unavailable", and an unconditional "Upgrade for
-    // unlimited data" would rebuild the identical dead end this branch exists
-    // to close — with an App Reviewer following it straight into a 2.1 / 3.1.1
-    // re-rejection. So the CTA label, the body copy and the footnote all read
+    // ⚠️ CONDITIONAL ON THE REAL STOREFRONT (P1-ios-limit-upgrade-cta-dead-end).
+    // That is only honest while StoreKit actually has products. With the Paid
+    // Applications Agreement still inactive `Product.products(for:)` returns
+    // EMPTY and SubscriptionView renders "Purchasing is unavailable", so a
+    // purchase claim here would send a user trying to pay, or an App Reviewer,
+    // into a dead end (2.1 / 3.1.1). So the body copy and the footnote read
     // from `store.storefront`, exactly as SubscriptionView's own cards do:
-    //   .ready       -> "Upgrade for unlimited data", buy-in-app copy, App
-    //                   Store subscription footnote.
-    //   .loading     -> "View plans", no purchase claim yet (the load has a
-    //                   15 s deadline, so this is never a permanent state).
-    //   .unavailable -> "View plans" and the pre-3.1.1 wording. The
-    //                   destination still explains itself in place; this card
-    //                   simply stops promising something it cannot deliver.
+    //   .ready       -> buy-in-app copy, App Store subscription footnote.
+    //   .loading     -> no purchase claim yet (the load has a 15 s deadline, so
+    //                   this is never a permanent state).
+    //   .unavailable -> the pre-3.1.1 wording. The destination still explains
+    //                   itself in place; this card simply stops promising
+    //                   something it cannot deliver.
+    // The button says "View plans" in every state: "Upgrade for unlimited data"
+    // had no room for the fair-use note (MR-3029).
 
     /// True only when StoreKit resolved at least one product, i.e. the
     /// destination screen can genuinely take money. `.loading` is FALSE on
@@ -360,19 +350,11 @@ struct LimitView: View {
     /// retracted.
     private var canPurchaseInApp: Bool { store.storefront == .ready }
 
-    private var upgradeCtaTitle: String {
-        canPurchaseInApp
-            ? "Upgrade for unlimited data"
-            // The exact wording MultiHopView uses for the same destination.
-            : "View plans"
-    }
-
     private var upgradeBody: String {
         let cap = "Free accounts include \(Self.wholeGb(limitGb)) GB per month. "
         return canPurchaseInApp
-            ? cap + "Unlimited data on every server needs a paid subscription, which you can "
-                  + "buy in the app."
-            : cap + "Paid plans include unlimited data on every server."
+            ? cap + "Upgrade to Operative for unlimited data on every server \(FairUse.clause(devices: 3))."
+            : cap + "Operative includes unlimited data on every server \(FairUse.clause(devices: 3))."
     }
 
     private var upgradeCard: some View {
@@ -395,7 +377,8 @@ struct LimitView: View {
                     .birdoFont(13)
                     .lineSpacing(5)
                     .foregroundStyle(BirdoTheme.onSurfaceMuted)
-                PrimaryButton(upgradeCtaTitle,
+                // The exact wording MultiHopView uses for the same destination.
+                PrimaryButton("View plans",
                               variant: canPurchaseInApp ? .brand : .secondary,
                               height: 48) {
                     showSubscription = true

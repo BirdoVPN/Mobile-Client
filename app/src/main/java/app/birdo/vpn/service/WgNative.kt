@@ -31,7 +31,7 @@ import java.lang.reflect.Method
  * - wgTurnOff(handle: Int): Void
  * - wgGetSocketV4(handle: Int): Int
  * - wgGetSocketV6(handle: Int): Int
- * - wgGetConfig(handle: Int): String   (optional — may not exist in all builds)
+ * - wgGetConfig(handle: Int): String   (without it no tunnel can be verified, so no connect succeeds)
  */
 internal object WgNative {
 
@@ -97,15 +97,15 @@ internal object WgNative {
                         Int::class.javaPrimitiveType,
                     ).apply { isAccessible = true }
                 } catch (e: NoSuchMethodException) {
-                    // Degraded, not broken: the tunnel still runs, but traffic
-                    // stats and handshake-stall detection go dark
-                    // (TunnelMonitor gates both on canReadConfig()). Losing
-                    // stall detection across a wireguard-android bump is
-                    // exactly the silent regression this reporter exists for.
+                    // The tunnel would come up, but TransportProbe cannot see
+                    // its handshake and fails every connect (MR-980), and
+                    // TunnelMonitor has no stats and no stall detection.
+                    // scripts/check_r8_keeps.py keeps such a build from
+                    // shipping; this reports one that did.
                     FaultReporter.report(
                         FaultReporter.PATH_CONNECT,
                         "wg_get_config_unavailable",
-                        "wgGetConfig not available — traffic stats and stall detection disabled",
+                        "wgGetConfig not available — no tunnel can be verified, so no connect succeeds",
                         e,
                     )
                 }
@@ -244,8 +244,8 @@ internal object WgNative {
      * Returns `null` if the method is unavailable or the call fails.
      */
     fun getConfig(handle: Int): String? {
-        // Absent by design on some wireguard-android builds: reported ONCE at
-        // init (wg_get_config_unavailable) and gated by canReadConfig() at
+        // Absent only on a build that should not have shipped: reported ONCE
+        // at init (wg_get_config_unavailable) and gated by canReadConfig() at
         // every caller, so a null here is deliberately not a second event.
         // Explicit, not folded into a `?.` chain, so it cannot be mistaken
         // for the case below.

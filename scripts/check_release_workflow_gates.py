@@ -11,6 +11,9 @@ fails if any of these stops holding:
   * macos.yml's upload needs a unit-test job, as ios.yml's TestFlight upload
     needs test-ios, and both test jobs run the XCTest bundle and assert with
     scripts/check_xctest_suites_ran.sh that every suite in its sources ran;
+  * ios.yml uploads to TestFlight on a pushed android-v* tag only while the
+    repository variable TESTFLIGHT_ON_TAG is 'true', or on a dispatch that asks;
+    macos.yml uploads only on a pushed mac-v* tag or on a dispatch that asks;
   * a workflow that can read the App Store Connect key installs Python
     packages only with --require-hashes from a hashed requirements file;
   * fdroid.yml collects the same releases its guard admits: no drafts and no
@@ -34,7 +37,7 @@ Plain text, standard library only: the files are this repo's own, and a
 formatting change that breaks a pattern fails here loudly, not silently.
 
 Usage: scripts/check_release_workflow_gates.py [repo-root]
-Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values)
+Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values, the uploads to Apple)
 """
 import os
 import re
@@ -45,6 +48,16 @@ WF = os.path.join(ROOT, ".github", "workflows")
 APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
 GO_PIN = "iosApp/.go-version"
 ASC_KEY = "secrets.APPSTORE_API_KEY_BASE64"
+# The whole `if:` of a job that uploads to Apple: a second way in would show here.
+UPLOAD_IF = {
+    ("ios.yml", "release-ios"):
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')"
+        " && vars.TESTFLIGHT_ON_TAG == 'true')"
+        " || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight)",
+    ("macos.yml", "release-macos"):
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mac-v'))"
+        " || (github.event_name == 'workflow_dispatch' && inputs.upload_appstore)",
+}
 PIN_SCRIPT = "scripts/check_pin_expiry.sh"
 PIN_RUN = f"run: bash {PIN_SCRIPT} app/src/main/res/xml/network_security_config.xml"
 
@@ -129,6 +142,14 @@ for name, upload, test in [("macos.yml", "release-macos", "unit-tests"), ("ios.y
         fail(f"{name}: {test} must not be continue-on-error")
     if "scripts/check_xctest_suites_ran.sh" not in block:
         fail(f"{name}: {test} must assert the suites ran (scripts/check_xctest_suites_ran.sh)")
+
+# -- Somebody chose the upload to Apple -----------------------------------------
+for (name, upload), wanted in UPLOAD_IF.items():
+    block = code(jobs_of(read(os.path.join(WF, name))).get(upload, ""))
+    m = re.search(r"^    if: >-\n((?:      [^\n]*\n)+)", block, re.M)
+    found = " ".join(m.group(1).split()) if m else ""
+    if found != wanted:
+        fail(f"{name}: {upload} must run only if `{wanted}`; found `{found}`")
 
 # -- No floating Python packages where the App Store Connect key is ------------
 for name in sorted(os.listdir(WF)):

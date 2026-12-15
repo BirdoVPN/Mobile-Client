@@ -73,10 +73,11 @@ ACC_NATIVE = 0x0100
 # --- The contracts ---------------------------------------------------------
 
 # GoBackend: resolved reflectively by WgNative, bound by JNI name mangling.
-# wgGetConfig is deliberately NOT required: WgNative treats it as optional and
-# degrades to "traffic stats disabled" when it is absent from the AAR.
+# wgGetConfig is required like the rest (MR-980): the app reads the first
+# handshake through it and does not say "Connected" without one, so a build
+# that lost it could not connect anybody.
 WIREGUARD_CLASS = "Lcom/wireguard/android/backend/GoBackend;"
-WIREGUARD_METHODS = ("wgTurnOn", "wgTurnOff", "wgGetSocketV4", "wgGetSocketV6")
+WIREGUARD_METHODS = ("wgTurnOn", "wgTurnOff", "wgGetSocketV4", "wgGetSocketV6", "wgGetConfig")
 
 # RosenpassNative: seven @JvmStatic external fun, bound by JNI name mangling.
 # nativeImplName / nativeCpuFeatures are the crash-attribution exports (Sentry
@@ -318,6 +319,18 @@ def discover_artifact() -> str:
         "ERROR: no release artifact found. Run ':app:minifyReleaseWithR8' (or "
         "'assembleRelease'/'bundleRelease') first, or pass the path explicitly."
     )
+
+
+def check_wireguard_methods(entry: dict, failures: list[str]) -> None:
+    """Every GoBackend method the app looks up by name is still there under it."""
+    for method in WIREGUARD_METHODS:
+        if method not in entry["methods"]:
+            failures.append(
+                f"{WIREGUARD_CLASS} has no method named '{method}' in the shipped DEX. "
+                "WgNative resolves it via getDeclaredMethod and libwg-go.so exports "
+                f"Java_com_wireguard_android_backend_GoBackend_{method}; the VPN "
+                "cannot connect. Restore the hard keep in app/proguard-rules.pro."
+            )
 
 
 # --- Play-facing R8 metadata ----------------------------------------------
@@ -722,14 +735,7 @@ def main() -> int:
         "WgNative resolves it with Class.forName; without it the VPN cannot connect",
     )
     if entry is not None:
-        for method in WIREGUARD_METHODS:
-            if method not in entry["methods"]:
-                failures.append(
-                    f"{WIREGUARD_CLASS} has no method named '{method}' in the shipped DEX. "
-                    "WgNative resolves it via getDeclaredMethod and libwg-go.so exports "
-                    f"Java_com_wireguard_android_backend_GoBackend_{method}; the VPN "
-                    "cannot connect. Restore the hard keep in app/proguard-rules.pro."
-                )
+        check_wireguard_methods(entry, failures)
 
     # 2. Rosenpass JNI ------------------------------------------------------
     entry = require_class(

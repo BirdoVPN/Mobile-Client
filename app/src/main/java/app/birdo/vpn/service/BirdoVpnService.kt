@@ -2831,38 +2831,42 @@ class BirdoVpnService : VpnService() {
         onStealthTransport: Boolean,
         liveRebuildId: Long?,
     ) {
+        val probe = TransportProbe(
+            handle = handle,
+            // True while THIS tunnel is the live one and nothing has
+            // torn it down. Deliberately not `is Connected`: during the
+            // verify window the state is Connecting by design, and
+            // gating on Connected would abort the probe instantly and
+            // strand the connect. A kill-switch arm clears tunnelHandle,
+            // so it is covered by the handle check.
+            isAlive = {
+                tunnelHandle == handle &&
+                    currentState !is VpnState.Disconnected &&
+                    currentState !is VpnState.Disconnecting &&
+                    currentState !is VpnState.Error
+            },
+            windowMs = if (liveRebuildId != null) LiveRebuildPolicy.PROBE_WINDOW_MS else TransportProbe.WINDOW_MS,
+        )
         val verdict = try {
-            TransportProbe(
-                handle = handle,
-                // True while THIS tunnel is the live one and nothing has
-                // torn it down. Deliberately not `is Connected`: during the
-                // verify window the state is Connecting by design, and
-                // gating on Connected would abort the probe instantly and
-                // strand the connect. A kill-switch arm clears tunnelHandle,
-                // so it is covered by the handle check.
-                isAlive = {
-                    tunnelHandle == handle &&
-                        currentState !is VpnState.Disconnected &&
-                        currentState !is VpnState.Disconnecting &&
-                        currentState !is VpnState.Error
-                },
-                windowMs = if (liveRebuildId != null) LiveRebuildPolicy.PROBE_WINDOW_MS else TransportProbe.WINDOW_MS,
-            ).await()
-        } catch (t: Throwable) {
-            // Never strand the connect on an unexpected probe failure: with
-            // no evidence either way, fall back to the pre-gate behaviour
-            // and let TunnelMonitor's stall detection own the tunnel.
-            // Reported, not only logged: this is the one branch that tells
-            // the user "Connected" with no evidence, and because it
-            // publishes Connected rather than Error the updateState
-            // breadcrumb never fires for it.
-            FaultReporter.report(
-                FaultReporter.PATH_CONNECT,
-                "transport_probe_threw",
-                "Transport probe threw — publishing Connected unverified",
-                t,
-            )
-            TransportProbe.Result.HANDSHAKE_OK
+            probe.await()
+        } catch (first: Throwable) {
+            // Once more, with a full window of its own: one hiccup must not
+            // cost a working tunnel. Twice the window still ends before the
+            // connect watchdog.
+            FaultReporter.trail(FaultReporter.PATH_CONNECT, "transport probe threw ${first.javaClass.simpleName} — trying once more")
+            try {
+                probe.await()
+            } catch (t: Throwable) {
+                // No evidence either way, so no Connected (MR-980). The Error
+                // that follows says only that the setup failed; why is here.
+                FaultReporter.report(
+                    FaultReporter.PATH_CONNECT,
+                    "transport_probe_threw",
+                    "Transport probe threw twice — the tunnel could not be checked, so the connect fails",
+                    t,
+                )
+                TransportProbe.Result.UNVERIFIED
+            }
         }
         // The verdict is a transition like any other: serialised, and
         // dropped if a newer one (a Disconnect, a switch) owns the tunnel.
@@ -2914,6 +2918,12 @@ class BirdoVpnService : VpnService() {
             // The tunnel went away while probing (disconnect, switch, kill
             // switch). Whoever tore it down owns the state.
             TransportProbe.Result.ABORTED -> Unit
+
+            // MR-980: ends like any other failed setup. No stealth fallback
+            // and no no-answer mark: a probe that could not look says nothing
+            // about the network or the server.
+            TransportProbe.Result.UNVERIFIED ->
+                failSetup(gen, SessionCopy.ENGINE_FAILED, FailureKind.NEVER_ESTABLISHED)
         }
     }
 
@@ -3087,6 +3097,9 @@ class BirdoVpnService : VpnService() {
                 failLiveRebuildClosed(gen, id, noAnswer)
             }
             TransportProbe.Result.ABORTED -> completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
+
+            // MR-980: like the swap's own failures, not the new server's.
+            TransportProbe.Result.UNVERIFIED -> failLiveRebuildClosed(gen, id)
         }
     }
 
@@ -3110,9 +3123,8 @@ class BirdoVpnService : VpnService() {
 
     /**
      * Publish the verified-connected state. Called only after a WireGuard
-     * handshake has been observed on [handle] (or on a build that cannot be
-     * probed at all), so every "Protected" surface it lights up is backed by a
-     * tunnel that has demonstrably passed a packet.
+     * handshake has been observed on [handle], so every "Protected" surface it
+     * lights up is backed by a tunnel that has demonstrably passed a packet.
      */
     private fun publishConnected(handle: Int) {
         // A switch/reconnect may have superseded this tunnel while we probed.
