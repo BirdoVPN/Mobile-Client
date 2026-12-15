@@ -23,6 +23,7 @@ import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
 import io.mockk.verifyOrder
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -460,6 +461,8 @@ class BirdoVpnServiceLifecycleTest {
         field.setBoolean(null, enabled)
     }
 
+    private fun handshakeNow() = "last_handshake_time_sec=${System.currentTimeMillis() / 1_000}\n"
+
     /** Arrange a plain WireGuard setup that reaches wgTurnOn; returns the call order. */
     private fun arrangeTunnelStart(protectSucceeds: Boolean): MutableList<String> {
         val order = mutableListOf<String>()
@@ -471,6 +474,9 @@ class BirdoVpnServiceLifecycleTest {
         every { WgNative.turnOn(any(), any(), any()) } answers { order += "turnOn"; 7 }
         every { WgNative.getSocketV4(7) } returns 41
         every { WgNative.getSocketV6(7) } returns 42
+        // The first probe read finds a handshake, unless a test says otherwise.
+        every { WgNative.canReadConfig() } returns true
+        every { WgNative.getConfig(any()) } answers { handshakeNow() }
         every { service.protect(any<Int>()) } answers { order += "protect:${firstArg<Int>()}"; protectSucceeds }
         mockkObject(WireGuardConfigBuilder)
         every { WireGuardConfigBuilder.build(any(), any()) } returns mockk(relaxed = true)
@@ -535,6 +541,125 @@ class BirdoVpnServiceLifecycleTest {
         handshook.set(true)
         waitFor("Protected after the handshake") { BirdoVpnService.currentState == VpnState.Connected }
         assertTrue(BirdoVpnService.connectedSince > 0L)
+    }
+
+    // ── MR-980: a probe that cannot look is not a handshake ──────────────
+
+    /** How often [block] asked VpnManager to try the Stealth transport. */
+    private fun stealthFallbacksDuring(block: () -> Unit): Int {
+        val asked = AtomicInteger(0)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val watching = scope.launch { BirdoVpnService.transportBlockedFlow.collect { asked.incrementAndGet() } }
+        try { block() } finally { watching.cancel() }
+        return asked.get()
+    }
+
+    /** Starts the tunnel and waits for the Error its probe ends in; the order says what came down after what. */
+    private fun failsUnverified(order: MutableList<String>): VpnState.Error {
+        every { WgNative.turnOff(any()) } answers { order += "turnOff:${firstArg<Int>()}" }
+        every { anyConstructed<VpnService.Builder>().establish() } answers {
+            order += "establish"
+            mockk<ParcelFileDescriptor>(relaxed = true)
+        }
+        startTunnel()
+        waitFor("the probe's verdict") { BirdoVpnService.currentState is VpnState.Error }
+        assertEquals("nothing was ever Protected", 0L, BirdoVpnService.connectedSince)
+        return BirdoVpnService.currentState as VpnState.Error
+    }
+
+    /** wgTurnOn refusing the config ends in the same Error, so nothing on screen tells the two apart. */
+    private val failedSetup = VpnState.Error(SessionCopy.ENGINE_FAILED, FailureKind.NEVER_ESTABLISHED)
+
+    @Test
+    fun `a build that cannot read wg-go's config fails the connect, block first, and does not try Stealth`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        every { WgNative.canReadConfig() } returns false
+
+        val asked = stealthFallbacksDuring { assertEquals(failedSetup, failsUnverified(order)) }
+
+        assertEquals("a probe that cannot look says nothing about the network", 0, asked)
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertEquals(listOf("establish", "turnOn", "protect:41", "protect:42", "establish", "turnOff:7"), order)
+    }
+
+    @Test
+    fun `with the kill switch off the same failure takes the tunnel down and blocks nothing`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        setKillSwitchEnabled(false)
+        every { WgNative.canReadConfig() } returns false
+
+        assertEquals(failedSetup, failsUnverified(order))
+
+        assertFalse(BirdoVpnService.killSwitchActive)
+        assertEquals(listOf("establish", "turnOn", "protect:41", "protect:42", "turnOff:7"), order)
+    }
+
+    @Test
+    fun `a probe that throws once is tried again, and the second look decides`() {
+        arrangeTunnelStart(protectSucceeds = true)
+        val handshook = AtomicBoolean(false)
+        val reads = AtomicInteger(0)
+        every { WgNative.getConfig(7) } answers {
+            check(reads.incrementAndGet() > 1) { "the first read fails" }
+            if (handshook.get()) handshakeNow() else "last_handshake_time_sec=0\n"
+        }
+
+        startTunnel()
+
+        // The failed look alone decides nothing, either way.
+        waitFor("two reads after the failed one") { reads.get() >= 3 }
+        assertEquals(VpnState.Connecting, BirdoVpnService.currentState)
+
+        handshook.set(true)
+        waitFor("Protected after the handshake") { BirdoVpnService.currentState == VpnState.Connected }
+    }
+
+    @Test
+    fun `a probe that throws twice fails the connect and does not try Stealth`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        val reads = AtomicInteger(0)
+        every { WgNative.getConfig(7) } answers { reads.incrementAndGet(); error("wg-go read failed") }
+
+        val asked = stealthFallbacksDuring { assertEquals(failedSetup, failsUnverified(order)) }
+
+        assertEquals(0, asked)
+        assertEquals("one more try, not a loop", 2, reads.get())
+        assertTrue(BirdoVpnService.killSwitchActive)
+    }
+
+    /** Without this, a fallback that nobody can see would make the two zeros above worthless. */
+    @Test
+    fun `a transport without a handshake does ask for Stealth`() {
+        setField("tunnelHandle", 7)
+        assertEquals(1, stealthFallbacksDuring { probeVerdict(TransportProbe.Result.BLOCKED, onStealthTransport = false) })
+    }
+
+    @Test
+    fun `a live rebuild whose probe cannot look fails closed after the swap, not before`() {
+        val order = mutableListOf<String>()
+        val gen = arrangeLiveSession(order)
+        every { WgNative.getConfig(8) } answers { error("wg-go read failed") }
+        every { anyConstructed<VpnService.Builder>().establish() } answers {
+            order += "establish"
+            mockk<ParcelFileDescriptor>(relaxed = true)
+        }
+        val outcome = BirdoVpnService.expectLiveRebuild(43L)
+
+        val asked = stealthFallbacksDuring {
+            liveRebuild(gen, 43L)
+            waitFor("the rebuild verdict") { outcome.isCompleted }
+        }
+
+        assertEquals(LiveRebuildPolicy.Event.FAILED_AFTER_SWAP, kotlinx.coroutines.runBlocking { outcome.await() })
+        // The old tunnel goes only once the new one is up, the new one only once the block is.
+        assertEquals(listOf("establish", "turnOff:7", "turnOn", "protect:51", "establish", "turnOff:8"), order)
+        // As the swap's own failures: closed, and not "the server did not answer".
+        assertEquals(
+            VpnState.Error(SessionCopy.switchFailedClosed(true), FailureKind.NEVER_ESTABLISHED),
+            BirdoVpnService.currentState,
+        )
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertEquals(0, asked)
     }
 
     // ── A1-034: the live rebuild, on the running service ─────────────────
@@ -685,8 +810,7 @@ class BirdoVpnServiceLifecycleTest {
 
         assertEquals(listOf("establish", "turnOff:7", "turnOn", "protect:51"), order)
         assertEquals(8, field("tunnelHandle"))
-        // The probe's verdict (this build cannot read wg-go's config, so it
-        // reports HANDSHAKE_OK) commits it.
+        // The probe sees the new peer's handshake, and that commits it.
         waitFor("the rebuild verdict") { outcome.isCompleted }
         assertEquals(LiveRebuildPolicy.Event.NEW_PEER_HANDSHAKED, kotlinx.coroutines.runBlocking { outcome.await() })
         waitFor("Connected") { BirdoVpnService.currentState == VpnState.Connected }
@@ -1600,8 +1724,7 @@ class BirdoVpnServiceLifecycleTest {
         startTunnel()
 
         // An Adaptive Transport fallback, say: nothing on screen claims
-        // Stealth, and the probe's verdict decides (this build cannot read
-        // wg-go's config, so it reports HANDSHAKE_OK).
+        // Stealth, and the probe's verdict decides.
         assertEquals("turnOn", order.first())
         assertFalse(BirdoVpnService.stealthActive)
         waitFor("the probe verdict") { BirdoVpnService.currentState == VpnState.Connected }
