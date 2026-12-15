@@ -392,13 +392,14 @@ private struct VpnToggleRow: View {
             }
         } label: {
             BirdoCard(cornerRadius: 14, horizontalPadding: 16, verticalPadding: 14) {
-                HStack(spacing: 14) {
+                IconRow(spacing: 14, minGap: 8) {
                     Image(systemName: icon)
                         .birdoFont(20, max: 24)
                         .foregroundStyle(iconColor)
                         .frame(width: 24)
+                } words: {
                     VpnRowText(title: title, description: description)
-                    Spacer(minLength: 8)
+                } control: {
                     Toggle("", isOn: shownBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
@@ -424,7 +425,7 @@ private struct VpnRowText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
+            WholeWordText(title)
                 .font(BirdoTheme.Fonts.titleSmall)
                 .foregroundStyle(BirdoTheme.onSurface)
             if let description {
