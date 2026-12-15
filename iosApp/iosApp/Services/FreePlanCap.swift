@@ -47,9 +47,9 @@ enum FreePlanCap {
         return fallbackGb
     }
 
-    /// The Recon card's feature line.
+    /// The Recon card's feature line, in the store listing's words.
     static func featureLine(gb: Double) -> String {
-        "\(format(gb)) GB monthly bandwidth"
+        "\(format(gb)) GB of data a month"
     }
 
     /// "50" for whole numbers, one decimal otherwise — never "50.0". Never

@@ -533,7 +533,10 @@
          nothing else; never describe it as protection. -->
     <string name="settings_hide_app_contents">Hide App Contents</string>
     <string name="settings_dns_invalid">Enter a valid IP address</string>
-    <string name="settings_reset_notice">Your VPN settings were reset to safe defaults because they could not be verified. Check your kill switch, DNS and split tunneling choices.</string>
+    <!-- Shown once after a reset, wherever the app opens. It names every setting SettingsHmac.resetToSafeDefaults changes that a user can see (MR-1007). -->
+    <string name="settings_reset_title">Your VPN settings were reset</string>
+    <string name="settings_reset_notice">Your saved VPN settings could not be verified, so they are back to safe defaults. Kill Switch and Quantum Protection are on. Stealth Mode, Multi-Hop, Custom DNS Servers, Split Tunneling, Local Network Sharing and Hide App Contents are off, and the WireGuard MTU is automatic. Check your choices in Settings.</string>
+    <string name="settings_reset_ack">OK</string>
     <!-- A warning, so it stays when the other descriptions went (owner 2026-11-07). -->
     <string name="vpn_settings_local_network_desc">While on, devices on your local network can reach this device.</string>
     <string name="split_tunnel_no_match">No apps match \"%1$s\"</string>
