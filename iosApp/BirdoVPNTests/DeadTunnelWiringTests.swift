@@ -102,22 +102,24 @@ final class DeadTunnelWiringTests: XCTestCase {
     // MARK: - Review NOTE: the probe goes outside the tunnel
 
     /// `DeadTunnelProbe.decision` is built on the probe going OUTSIDE the
-    /// tunnel (`heartbeatSession`: NetworkExtension routes a packet tunnel
-    /// provider's own connections outside its tunnel). There it is answered on
-    /// a dead tunnel (a revoked or reaped key is found), and a live key proves
-    /// nothing about the data plane, so the verdict stands. A probe moved
-    /// through the tunnel is always unanswered on a dead tunnel, and a live
-    /// key there proves the data plane works: the decision must change with it
-    /// (MR-2339 F1 recut, gate 2), so this fails until it is looked at.
+    /// tunnel (`deadKeyProbeSession`: NetworkExtension routes a packet tunnel
+    /// provider's own connections outside its tunnel; the owner's decision of
+    /// 2026-12-05 keeps it there, MR-2339 option (a), while the 30 s beat goes
+    /// through the tunnel). There it is answered on a dead tunnel (a revoked or
+    /// reaped key is found), and a live key proves nothing about the data
+    /// plane, so the verdict stands. A probe moved through the tunnel is always
+    /// unanswered on a dead tunnel, and a live key there proves the data plane
+    /// works: the decision must change with it, so this fails until it is
+    /// looked at.
     func testTheProbeGoesOutsideTheTunnel() throws {
         let provider = try source("PacketTunnel/PacketTunnelProvider.swift")
         let probe = slice(provider, from: "private func probeDeadKey(", to: "\n    }\n")
-        XCTAssertTrue(probe.contains("try await heartbeatSession.data(for: request)"),
+        XCTAssertTrue(probe.contains("try await deadKeyProbeSession.data(for: request)"),
                       "the probe no longer goes outside the tunnel: revisit DeadTunnelProbe.decision")
         XCTAssertFalse(probe.contains("heartbeatTransport"), "the probe rides the tunnel")
-        let session = slice(provider, from: "private lazy var heartbeatSession: URLSession = {", to: "\n    }()\n")
+        let session = slice(provider, from: "private lazy var deadKeyProbeSession: URLSession = {", to: "\n    }()\n")
         for through in ["virtualInterface", "requiredInterface", "ThroughTunnel"] {
-            XCTAssertFalse(session.contains(through), "heartbeatSession is bound to the tunnel: \(through)")
+            XCTAssertFalse(session.contains(through), "deadKeyProbeSession is bound to the tunnel: \(through)")
         }
     }
 
