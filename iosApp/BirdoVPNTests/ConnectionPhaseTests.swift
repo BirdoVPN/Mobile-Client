@@ -299,6 +299,74 @@ final class ConnectionPhaseTests: XCTestCase {
         XCTAssertTrue(arm.contains("ruleAlreadyArmed: ruleAlreadyArmed,"), "the verdict ignores the armed rule")
     }
 
+    /// Review of #689, I6 (MR-2680): the arm reads `isRebuildingLive` again
+    /// as its window ends: it samples on while a rebuild runs
+    /// (`HandshakeArm.keepsSampling`, pure in LiveRebuildTests), the same
+    /// sampling that arms the rule on a proof, and its verdict is told of the
+    /// rebuild with no suspension between that read and what it does; a
+    /// rebuild then gets no teardown, no retry on another relay and no
+    /// message from the arm.
+    func testTheArmReadsTheLiveRebuildAgainWhenItsWindowEnds() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let arm = slice(vm, from: "private func armKillSwitchAfterHandshake(", to: "\n    }\n")
+        guard let loop = arm.range(of:
+                  "while HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: isRebuildingLive) {"),
+              let overran = arm.range(of: "if pass >= HandshakeArm.polls, peerWhenWindowEnded == nil "
+                                          + "{ peerWhenWindowEnded = handshakeLatch.session }"),
+              let sample = arm.range(of: "await vpnManager.currentStats()"),
+              let armed = arm.range(of: "vpnManager.applyKillSwitchFlag(killSwitch)"),
+              let verdict = arm.range(of: "switch HandshakeArm.noHandshakeOutcome("),
+              // #696 review F1: the rebuild owns the verdict only while it
+              // runs, or when it changed the peer under the session.
+              let read = arm.range(of: "liveRebuildInFlight: HandshakeArm.liveRebuildOwnsVerdict(runningNow: isRebuildingLive,"),
+              let peers = arm.range(of: "peerWhenWindowEnded: peerWhenWindowEnded,"),
+              let peerNow = arm.range(of: "peerNow: handshakeLatch.session),"),
+              let owned = arm.range(of: "case .liveRebuildInFlight:"),
+              let failClosed = arm.range(of: "case .keepSessionFailClosed:"),
+              let failOpen = arm.range(of: "case .tearDownFailOpen:") else {
+            return XCTFail("the arm does not sample through a live rebuild, or its verdict does not hear of it")
+        }
+        XCTAssertLessThan(loop.upperBound, overran.lowerBound)
+        XCTAssertLessThan(overran.upperBound, sample.lowerBound, "the overrun is not the loop that samples")
+        XCTAssertLessThan(sample.upperBound, armed.lowerBound, "the overrun's proof does not arm the rule")
+        XCTAssertLessThan(armed.upperBound, verdict.lowerBound)
+        XCTAssertLessThan(verdict.lowerBound, read.lowerBound, "the rebuild is read before the window ends")
+        XCTAssertLessThan(read.upperBound, peers.lowerBound)
+        XCTAssertLessThan(peers.upperBound, peerNow.lowerBound)
+        XCTAssertFalse(arm[read.upperBound..<failOpen.lowerBound].contains("await"),
+                       "a suspension between the read and the verdict reopens the window")
+        XCTAssertLessThan(owned.upperBound, failClosed.lowerBound)
+        let ownedBody = arm[owned.upperBound..<failClosed.lowerBound]
+        for forbidden in ["retryOnAnotherRelay(", "vpnManager.disconnect()", "releaseServerSlot()",
+                          "resetSessionState()", "error = "] {
+            XCTAssertFalse(ownedBody.contains(forbidden), "a live rebuild's session gets \(forbidden) from the arm")
+        }
+    }
+
+    /// #696 review F2: a live rebuild's `.commitNew` arms the on-demand rule
+    /// when it is not armed yet (`HandshakeArm.commitArmsRule`, pure in
+    /// LiveRebuildTests), after the new peer's proof and with no suspension
+    /// between the check and the arm, so a commit the fresh dial's arm did not
+    /// see still leaves the rule armed.
+    func testACommitArmsTheRuleTheArmDidNotSee() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let commit = slice(finish, from: "case .commitNew:", to: "case .revertToOld:")
+        guard let refill = commit.range(of: "relayRetryBudget.refill()"),
+              let check = commit.range(of: "if HandshakeArm.commitArmsRule(ruleArmed: vpnManager.killSwitchState?.redialsOnDrop ?? false,"),
+              let gate = commit.range(of: "tearingDownForRedial: isTearingDownForRedial) {"),
+              let armed = commit.range(of: "vpnManager.applyKillSwitchFlag(killSwitch)"),
+              let snapshot = commit.range(of: "killSwitchSystem = vpnManager.killSwitchState") else {
+            return XCTFail("a committed switch never arms a rule the fresh dial's arm did not arm")
+        }
+        XCTAssertLessThan(refill.upperBound, check.lowerBound)
+        XCTAssertLessThan(check.upperBound, gate.lowerBound)
+        XCTAssertLessThan(gate.upperBound, armed.lowerBound)
+        XCTAssertLessThan(armed.upperBound, snapshot.lowerBound, "the chip shows the rule before it is armed")
+        XCTAssertFalse(commit[check.lowerBound..<armed.lowerBound].contains("await"),
+                       "a suspension between the check and the arm reopens the window")
+    }
+
     /// Review of #634: reapplySettings keeps a change the tunnel cannot take
     /// now, and the kept change is applied after a proven handshake and after
     /// a live rebuild; the app's own dial or disconnect drops it.

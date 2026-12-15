@@ -39,7 +39,9 @@ runs:
         ROSENPASS_ISA_GATE_REQUIRED: "1"
       run: |
         export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
-        ./gradlew :app:buildRustLibs
+        # Offline first against a restored Gradle cache, online when there is
+        # none (android.yml) or it lacks something: see the script.
+        bash .github/scripts/gradlew-offline-first.sh :app:buildRustLibs
 
     # XTLS ships an Android binary for arm64-v8a and amd64 only, so the two
     # 32-bit ABIs are built from the same pinned Xray-core commit with the NDK's
@@ -53,7 +55,7 @@ runs:
     # changed under it. Must equal XRAY_GO_VERSION in
     # scripts/provision_xray_engines.sh, which refuses any other.
     - name: Set up Go (the 32-bit Xray engines are built from source)
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: '1.25.14'
         cache: false

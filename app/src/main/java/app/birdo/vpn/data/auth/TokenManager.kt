@@ -59,6 +59,9 @@ class TokenManager @VisibleForTesting internal constructor(
 
     companion object {
         private const val TAG = "TokenManager"
+
+        /** MR-2532: an access token this close to its `exp` is not presented at sign-out. */
+        const val ACCESS_TOKEN_SKEW_SECONDS = 30L
         internal const val PREFS_NAME_V2 = "birdo_vpn_secure_v2"
         internal const val KEY_ALIAS_V2 = "birdo_secure_store_v2"
         internal const val LEGACY_PREFS_NAME = "birdo_vpn_secure_prefs"
@@ -75,6 +78,7 @@ class TokenManager @VisibleForTesting internal constructor(
         internal const val LEGACY_KEY_WG_PRIVATE_KEY = "wireguard_private_key"
         private const val KEY_LAST_KEY_ID = "last_key_id"
         private const val KEY_PENDING_ANON_ID = "pending_anonymous_id"
+        private const val KEY_HOLD_FILED_HERE = "deletion_hold_filed_here"
         /** Maximum sane token length — prevents storage of garbage data */
         private const val MAX_TOKEN_LENGTH = 4096
     }
@@ -239,6 +243,26 @@ class TokenManager @VisibleForTesting internal constructor(
         store.remove(KEY_PENDING_ANON_ID, commit = true)
     }
 
+    // ── The deletion hold this session filed (MR-179, review of #616) ──
+    //
+    // The server voids a held deletion when the session that FILED it ends,
+    // and only then: a hold filed on the website (no session) or by another
+    // device survives a sign-out here. So "signing out cancels it" is true
+    // only for the hold whose id is kept here. It lives beside the tokens
+    // because it belongs to them: [clearAll] (sign-out, a dead refresh, an
+    // erasure) drops it with the session it describes.
+
+    /** The pending-change id of the deletion hold this session filed, or null. */
+    fun getDeletionHoldFiledHere(): String? = store.get(KEY_HOLD_FILED_HERE)
+
+    fun setDeletionHoldFiledHere(pendingChangeId: String) {
+        store.put(KEY_HOLD_FILED_HERE, pendingChangeId, commit = true)
+    }
+
+    fun clearDeletionHoldFiledHere() {
+        store.remove(KEY_HOLD_FILED_HERE, commit = true)
+    }
+
     // ── Clear All ────────────────────────────────────────────────
 
     fun clearAll() {
@@ -254,18 +278,28 @@ class TokenManager @VisibleForTesting internal constructor(
     }
 
     /**
+     * MR-2532: whether the stored access token can still be presented: there
+     * is one, and its `exp` is more than [skewSeconds] away. A sign-out sends
+     * the refresh token instead when it cannot (BirdoRepository.logout).
+     */
+    fun hasUsableAccessToken(skewSeconds: Long = ACCESS_TOKEN_SKEW_SECONDS): Boolean {
+        val token = getAccessToken() ?: return false
+        return !isTokenExpired(token, skewSeconds)
+    }
+
+    /**
      * Check whether a JWT has expired by decoding the payload and comparing
-     * the `exp` claim against the current system time.
+     * the `exp` claim against the current system time, less [skewSeconds].
      * Returns true if expired or unparseable (fail-safe).
      */
-    private fun isTokenExpired(jwt: String): Boolean {
+    private fun isTokenExpired(jwt: String, skewSeconds: Long = 0L): Boolean {
         return try {
             val parts = jwt.split(".")
             if (parts.size != 3) return true
             val payload = String(Base64.decode(parts[1], Base64.URL_SAFE or Base64.NO_WRAP))
             val exp = JSONObject(payload).optLong("exp", 0L)
             if (exp == 0L) return true
-            System.currentTimeMillis() / 1000 >= exp
+            System.currentTimeMillis() / 1000 + skewSeconds >= exp
         } catch (e: Exception) {
             // Fail-safe: treat unparseable tokens as expired. Log for observability
             // so a server returning malformed tokens (or repeated forced refreshes)

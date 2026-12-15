@@ -122,7 +122,8 @@ class DataplaneFaultReportingTest {
             "(live_rebuild_* codes)",
         "RelayRetry.kt" to
             "MR-2492's retry rule (which relay a session moves to when its server went offline, " +
-            "and whether it may move) as pure functions: no Android, no I/O, nothing to catch. " +
+            "and whether it may move), also MR-2595's retry after no first handshake, as pure " +
+            "functions and their counts-only log lines: no Android, no I/O, nothing to catch. " +
             "VpnManager carries the choice out and publishes the outcome",
         "TunnelRouting.kt" to
             "D-6's routing rules (who is excluded from the tunnel, the Xray carve-out, which API " +
@@ -303,8 +304,7 @@ class DataplaneFaultReportingTest {
      * `-assumenosideeffects class android.util.Log` there deletes its logging
      * exactly as it deletes the app module's. Scoping the rule to one of the
      * two modules would have re-created, one directory up, the same "absence
-     * from a list is invisible" shape this file exists to stop. `appleMain` is
-     * excluded: it is not in this artifact.
+     * from a list is invisible" shape this file exists to stop.
      *
      * `commonMain` cannot reference `android.util.Log` at all — adding one
      * there fails to compile, measured — so for the Log rule specifically it is
@@ -677,6 +677,8 @@ class DataplaneFaultReportingTest {
                 "connect_refused_stealth_no_endpoint",
                 "connect_refused_pq_payload_missing",
                 "connect_refused_pq_exchange_failed",
+                // MR-2597: the server's key-confirmation tag does not match.
+                "connect_refused_pq_key_mismatch",
                 "connect_refused_integrity",
                 "connect_engine_unavailable",
                 "connect_establish_refused",
@@ -1060,6 +1062,15 @@ class DataplaneFaultReportingTest {
                 // MR-2117 / MR-703: a decapsulation with no pair from this
                 // connect's upload (nothing is stored to fall back to).
                 "pq_keypair_not_the_uploaded_one",
+                // MR-2597: a key-confirmation tag that does not match, and one
+                // that is not a tag at all.
+                "pq_key_mismatch",
+                "pq_key_confirm_not_a_tag",
+                // MR-2674 (prep): a post-quantum reply with NO tag. Not an
+                // abort: it still connects, unchecked, as before. Counted
+                // here (the soak before the held floor needs the number),
+                // and the floor will refuse it under this same code.
+                "pq_key_confirm_missing",
             ),
         )
     }

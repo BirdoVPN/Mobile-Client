@@ -100,14 +100,16 @@ animations, settings — works exactly like a device.
 
 ## 4. Run the iOS unit tests locally
 
-Same suite that CI runs:
+From Xcode: **Product ▸ Test** (`⌘U`) on the iOS scheme. CI runs the same
+unit bundle, `BirdoVPNTests`, with `xcodebuild test -only-testing:BirdoVPNTests`;
+the "Run iOS tests" step of `.github/workflows/apple-ci.yml` has the exact flags.
+
+There is no Kotlin suite to run for iOS: the `shared` module has no Apple
+target (MR-2858). Its common tests run on the JVM, from the repository root:
 
 ```bash
-cd birdo-client-mobile
-./gradlew :shared:iosSimulatorArm64Test
+./gradlew :shared:testAndroidHostTest
 ```
-
-Or from Xcode: **Product ▸ Test** (`⌘U`) on the iOS scheme.
 
 ---
 

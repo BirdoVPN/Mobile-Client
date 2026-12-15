@@ -42,28 +42,30 @@ reported. Nothing changed here.
 | Validate the server's list | `VPNConnectionConfig.validate` (`ConnectWire.swift:243-251`) | An unparseable CIDR or more than 32 entries refuses the connect before any profile is written. | `TunnelRoutesTests.testValidationRefusesAnInvalidAllowedIP` |
 | Build AllowedIPs | `TunnelRoutes.allowedIPs` (new in this PR), called from `VPNManager.buildRedactedWireGuardConfig` (`VPNManager.swift:1005`) | No entries become the full tunnel; `::/0` and `0.0.0.0/0` are always present, as on Android; every entry is written as its network address. | `TunnelRoutesTests` |
 | AllowedIPs to `includedRoutes` | WireGuardKit `PacketTunnelSettingsGenerator.includedRoutes` (`PacketTunnelSettingsGenerator.swift:148-170`, vendored) | The interface addresses are masked (`maskedAddress()`, `:154`, `:158`), but each peer AllowedIP becomes a route exactly as written (`:164-170`). Until this PR, `10.0.0.1/8` reached `NEIPv4Route` with its host bits. Now `TunnelRoutes` clears them first. WireGuard masks AllowedIPs itself, so the tunnel carries the same prefix. | `TunnelRoutesTests.testHostBitsAreCleared`, `testEveryRouteIsANetworkAddress` |
-| Apply the settings | `WireGuardAdapter.setNetworkSettings` (`WireGuardAdapter.swift:314-338`), on start (`:192`), update (`:258`) and resume (`:446`) | An error from `setTunnelNetworkSettings` throws `.setNetworkSettings`. `adapter.start` then completes with that error and `PacketTunnelProvider` fails `startTunnel` with `TunnelError.adapterFailed` (`PacketTunnelProvider.swift:257-274`), so the system reports the start failed, not Connected. | Guard: `MobileMiscRowsGuardTest` pins the provider's error completion |
+| Apply the settings | `WireGuardAdapter.setNetworkSettings` (vendored, local patch 5), on start, update and resume | An error from `setTunnelNetworkSettings` throws `.setNetworkSettings`. `adapter.start` then completes with that error and `PacketTunnelProvider` fails `startTunnel` with `TunnelError.adapterFailed`, so the system reports the start failed, not Connected. No answer at all is asked once more, then fails the same way (MR-953 F4, `TunnelSettingsApply`). A resume after a path change that cannot apply them is retried, then treated as a dead tunnel (`TunnelResumeWatchdog`). | `TunnelSettingsApplyTests`, `TunnelResumeWatchdogTests`, `TunnelSettingsApplyWiringTests`; guard: `MobileMiscRowsGuardTest` pins the provider's error completion |
 | "Protected" | MR-974: only after a handshake is proven on the session (`TunnelProof`) | — | `TunnelProofTests` |
 | Kill switch | `includeAllNetworks` + `enforceRoutes` (`KillSwitchProfile.swift`) | With the kill switch on, the system routes everything into the tunnel whatever `includedRoutes` says, and drops what cannot go through it. | `KillSwitchProfileTests` |
 
-### Residual risk (recorded, not changed here)
+### The settings timeout (MR-953 F4), fixed
 
-`WireGuardAdapter.setNetworkSettings` waits 5 s for the system's callback. If
-none arrives, it logs "setTunnelNetworkSettings timed out after 5 seconds;
-proceeding anyway" (`WireGuardAdapter.swift:336`) and the start continues as if
-the settings had applied. Upstream WireGuardKit does this on purpose: on some
-networks the callback never fires, and failing there would break the connect.
+`WireGuardAdapter.setNetworkSettings` used to wait 5 s for the system's
+callback and, when none arrived, log "setTunnelNetworkSettings timed out after
+5 seconds; proceeding anyway" and carry on as if the routes were applied. With
+the kill switch OFF, traffic could then leave outside the tunnel while the app
+showed Protected; the MR-974 handshake proof does not catch it, because the
+handshake travels to the endpoint over the physical interface either way.
 
-The exposure is narrow but real. With the kill switch OFF, if the system has
-not applied the routes, traffic can leave outside the tunnel. The MR-974
-handshake proof does not catch it, because the handshake travels to the
-endpoint over the physical interface either way. With the kill switch ON,
-`includeAllNetworks` covers it.
-
-Changing this means patching vendored WireGuardKit. The options are to fail the
-start on a timeout, or to re-read the applied settings before reporting up.
-That is a behaviour decision, so it is left to the lead as a follow-up rather
-than made here.
+Now (vendored WireGuardKit, local patch 5) it asks once more and then fails the
+start or the update. A resume after a path change stays paused (traffic held)
+while a timer retries it (`TunnelResumeWatchdog`, 5 s and 10 s later); if it
+still cannot resume, the provider treats the tunnel as dead and sends it
+through the circuit breaker, instead of leaving the system saying connected
+with no connectivity. Upstream signalled its condition without the lock, which
+could turn an early answer into a timeout; that is fixed with it. A success
+from any request is final, an error only from the latest one. One dead tunnel
+is charged to the breaker once per session (`TunnelChargeLatch`), whichever
+detector reports it first, so a held tunnel whose resume later fails does not
+spend a second re-dial.
 
 ### Excluded routes
 
@@ -73,7 +75,76 @@ setting, `VPNManager.connect`), and the kill-switch exemptions are decided in
 `KillSwitchProfile` (MR-1728).
 
 **Verdict:** one silent shape was found and fixed: a host-bits AllowedIP went
-into `includedRoutes` unmasked. One residual path is recorded above. The floors
+into `includedRoutes` unmasked. The residual path once recorded here (the
+settings timeout) is fixed above (MR-953 F4). The floors
 that already existed (full tunnel, IPv6 blackhole, no split tunnel) now have
 tests; before this PR they were inside `VPNManager`, which the unit-test bundle
 cannot compile.
+
+### Extension heartbeat (MR-953 F1, MR-2339)
+
+The extension's 30 s heartbeat used a URLSession, which NetworkExtension routes
+outside the provider's own tunnel: the bearer token, the key id and a lookup of
+api.birdo.app left from the user's real IP every 30 s. It now goes THROUGH the
+tunnel (`TunnelHeartbeatTransport`): Network.framework on `virtualInterface`
+(iOS 18 / macOS 15), `createTCPConnectionThroughTunnel` before that, TLS 1.2 or
+newer, SPKI-pinned (`HeartbeatPins`, `PinnedTrust`). With no way into the
+tunnel the beat is skipped; it is never sent around the tunnel. Tests:
+`HeartbeatHTTPTests`, `HeartbeatExchangeTests`, `HeartbeatTrustTests`,
+`TunnelRouteContractGuardTests`.
+
+One request stays outside, by the owner's decision of 2026-12-05 (option (a)):
+the MR-1623 dead-key probe (`deadKeyProbeSession`, pinned with the same pins
+and decision). It is sent only right after the tunnel was judged dead, when
+only an answer from outside the tunnel can arrive; that is how a revoked or
+reaped key is found on a dead tunnel. The probe's send is its one switch point,
+and `TunnelRouteContractGuardTests` fails if any other URLSession request
+appears in the provider.
+
+The cost of the beat going through the tunnel: its `{valid:false}` answer
+arrives only while the node still carries the peer. A node that has already
+dropped the peer carries nothing; the dead-tunnel check (MR-1622) and the
+dead-key probe find that instead.
+
+#### Bounds and accepted costs (MR-2833, from #710's review)
+
+- **How often the probe leaves the tunnel.** Only after a dead-tunnel verdict.
+  When the answer hands the session to the host and the verdict was the fast
+  20 s rule, the provider keeps watching (`DeadTunnelProbe.decision`,
+  `.keepWatching`). That resets the rule's clock, so the next verdict, and the
+  next probe, comes about 30 s later: one 10 s tick for the clock to start,
+  then 20 s of unanswered sends. Once the last handshake is 180 s old, the
+  stall backstop fires on the first tick after a reset, and its verdict
+  re-dials or charges the breaker without another wait. So one dead episode
+  sends at most about 7 probes outside the tunnel, each bounded by
+  `DeadTunnelProbe.timeout` (5 s). A healthy tunnel sends none.
+- **No virtual interface, no beat.** On iOS 18 / macOS 15,
+  `virtualInterface` is nil until the tunnel's settings are applied and after
+  it stops. The beat is then skipped ("Heartbeat skipped: no route into the
+  tunnel") and the next one tries again 30 s later. It does not fall back to
+  `createTCPConnectionThroughTunnel`: that is deprecated there, and with no
+  interface up there is no tunnel to go through.
+- **A full TLS handshake every beat.** Each beat is a new connection with
+  `Connection: close`, and the iOS 18 path turns session resumption off, so
+  every beat is a full handshake, two a minute. Accepted. Resumption would
+  skip the verify block, and with it the pin check, on a resumed connection. A
+  connection kept open between beats would need its own liveness handling
+  inside the extension's memory ceiling.
+- **The iOS 17 / macOS 14 path's TLS settings.** Its TLS is configured through
+  `NWTLSParameters`, deprecated since iOS 18 / macOS 15. It sets the TLS 1.2
+  floor, but it does not narrow the cipher suites to ATS's or turn resumption
+  off explicitly, as the iOS 18 path does. Accepted for now:
+  - the pin check runs in `evaluateTrust` on the chain the connection
+    presents;
+  - nothing is written until that check approved THIS connection
+    (`PinnedWriteGate`), so a connection that skipped it fails closed;
+  - the path runs only on the deployment floors;
+  - a change to it cannot be tested on CI. The unit bundle cannot link
+    NetworkExtension, so only a device session on iOS 17 would show it.
+
+  Narrowing the suites through `SSLCipherSuites` is a decision for the lead.
+
+Device checks (the owner's, and they gate the merge): during a healthy session
+a capture on the physical interface shows no TLS to api.birdo.app from the
+extension (the probe fires only after a dead-tunnel verdict), and the server's
+lastSeen keeps moving with the app in the background.

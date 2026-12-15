@@ -1,11 +1,11 @@
 # Birdo VPN Mobile Client
 
-The universal mobile client for [Birdo VPN](https://birdo.app) -- built once with **Kotlin Multiplatform**, running natively on **Android** and **iOS**.
+The mobile client for [Birdo VPN](https://birdo.app), running natively on **Android** (Kotlin) and **iOS** (Swift).
 
 | Platform | Min Version | Framework | Store |
 |----------|-------------|-----------|-------|
 | Android  | 10 (API 29) | Kotlin + Jetpack Compose | [Google Play](https://play.google.com/store/apps/details?id=app.birdo.vpn) |
-| iOS      | 17.0        | KMP + SwiftUI            | App Store |
+| iOS      | 17.0        | SwiftUI                  | App Store |
 
 > **Looking for Windows, macOS, or Linux?** See the [Desktop Client](https://github.com/BirdoVPN/Desktop-Client).
 
@@ -15,7 +15,7 @@ The universal mobile client for [Birdo VPN](https://birdo.app) -- built once wit
 
 ```
 birdo-client-mobile/
-  shared/            Kotlin Multiplatform shared module (Android + iOS)
+  shared/            Kotlin Multiplatform module (Android target only)
   app/               Android app (Jetpack Compose UI)
   iosApp/            iOS app (SwiftUI + PacketTunnel Network Extension)
   store-assets/      Play Store and App Store screenshots
@@ -28,7 +28,7 @@ The KMP shared module holds the cross-platform **wire types and pure helpers**
 
 - `model/Models.kt` — the serialised API request/response types
 - `util/{FlagUtils,FormatUtils,InputValidator}.kt` — formatting and validation
-- `Platform.kt` (+ `androidMain` / `appleMain` actuals) — clock and IP-literal
+- `Platform.kt` (+ the `androidMain` actuals) — clock and IP-literal
   validation
 
 Tunnel management, the API client, the connection state machine and certificate
@@ -36,10 +36,10 @@ pinning live in each platform's own source tree (`app/`, `iosApp/`), not here.
 
 Compiled to:
 - **Android:** Kotlin/JVM library linked directly into the app module
-- **iOS/macOS:** not used. No Swift file imports the module, so the Xcode
-  project does not link its `BirdoShared` framework and no workflow builds it
-  (MR-1085). The Apple targets in `shared/build.gradle.kts` still compile if
-  asked, but nothing ships them.
+- **iOS/macOS:** not used. No Swift file imported the module, so the Xcode
+  project stopped linking its `BirdoShared` framework (MR-1085), and the
+  module's Apple targets were then dropped (MR-2858). It has no Kotlin/Native
+  target, so no Gradle build needs the Kotlin/Native toolchain.
 
 ### Android App (`app/`)
 
@@ -231,9 +231,8 @@ app/
   src/main/            Android app source (Kotlin + Compose)
   build.gradle.kts     Android app build config
 shared/
-  src/commonMain/      KMP shared code (both platforms)
+  src/commonMain/      KMP common code (Android is its only target)
   src/androidMain/     Android-specific implementations
-  src/appleMain/       Apple-specific implementations (iOS + macOS)
   build.gradle.kts     KMP module build config
 iosApp/
   iosApp/              SwiftUI app source

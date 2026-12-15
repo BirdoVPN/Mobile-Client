@@ -43,8 +43,8 @@ runs:
       run: |
         set -euo pipefail
         declare -A MIN_TESTS=(
-          [rosenpass-jni]=14
-          [birdo-pq-ios]=16
+          [rosenpass-jni]=24
+          [birdo-pq-ios]=24
           [birdo-pq-server]=10
         )
         rustup component add rustfmt clippy

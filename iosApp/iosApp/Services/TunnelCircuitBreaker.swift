@@ -66,7 +66,9 @@ enum TunnelFailureKind: String, Codable, Equatable, Sendable {
     case diedAfterHandshake
 
     /// The backend answered the liveness heartbeat with `{valid:false}`: the
-    /// peer has been revoked or evicted server-side.
+    /// peer has been revoked or evicted server-side. Since MR-2524 only a reply
+    /// the host's policy reads as an ENDING is charged here; a reaped key or a
+    /// drained server is left to the host (`TunnelHeartbeatPolicy`).
     ///
     /// Recovery: a raw re-dial can NEVER work — there is nothing to hand shake
     /// with, and every retry re-dials a peer the server has already deleted.
@@ -237,5 +239,43 @@ enum TunnelCircuitBreaker {
                 + "to this server keeps dropping. Traffic is no longer being blocked. "
                 + "Tap Connect to retry, or pick another location."
         }
+    }
+}
+
+// MARK: - One charge per dead tunnel
+
+/// MR-2342 (MR-953 F4): one dead tunnel is charged to the breaker ONCE.
+///
+/// The extension has more than one detector feeding `handleDataPlaneFailure`:
+/// the liveness check (handshake age; Mobile #605 adds a stalled tunnel), the
+/// heartbeat's ending, and a resume after a network change that ran out of
+/// retries (`handleResumeExhausted`). The first charge of a session decides:
+/// the tunnel is cancelled, or, with on-demand armed and the breaker tripped,
+/// held with its heartbeat stopped. A later charge in the same session is the
+/// same dead tunnel reported again (a held tunnel whose resume then fails, say)
+/// and would spend a re-dial that never happened, tripping the breaker early.
+///
+/// `claim()` is the one test-and-set; `reset()` opens a new session (the start
+/// and a reconfigure to a new peer). Locked, because the detectors run on
+/// different queues. Foundation-only, compiled into the extension and the unit
+/// tests with the rest of this file (TunnelChargeLatchTests).
+final class TunnelChargeLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var charged = false
+
+    /// True for the first charge of the session, false for every later one.
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !charged else { return false }
+        charged = true
+        return true
+    }
+
+    /// A new session: its first failure is charged again.
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        charged = false
     }
 }

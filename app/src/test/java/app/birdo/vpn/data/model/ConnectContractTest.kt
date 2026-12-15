@@ -301,6 +301,22 @@ class ConnectContractTest {
     }
 
     /**
+     * Response fields the client reads that are newer than the vendored copy,
+     * until the copy is re-vendored. Empty since MR-2596: contract 1.1.0
+     * (birdo-web #968) declares MR-2597's `pqKeyConfirmTag`, and it is
+     * vendored here and in Desktop-Client (contract-drift.yml compares the
+     * two). A field added here must be dropped again when the copy that
+     * declares it is vendored; the check below fails until it is.
+     */
+    private val newerThanVendoredContract = emptySet<String>()
+
+    private fun assertStillNewerThanVendored(schema: Set<String>) = assertTrue(
+        "the vendored contract now declares ${newerThanVendoredContract.filter { it in schema }}: " +
+            "drop them from newerThanVendoredContract",
+        newerThanVendoredContract.none { it in schema },
+    )
+
+    /**
      * The RESPONSE side, which nothing validated: kotlinx ignores an unknown
      * key and defaults a missing one, so a model field spelt differently from
      * the server's (`stealthUnavailableReson`) would decode as null on every
@@ -310,8 +326,9 @@ class ConnectContractTest {
      */
     @Test
     fun `every ConnectResponse field is named as the server names it, and the Stealth reason decodes`() {
-        val fields = serializer<ConnectResponse>().descriptor.elementNames.toSet()
+        val fields = serializer<ConnectResponse>().descriptor.elementNames.toSet() - newerThanVendoredContract
         val schema = schemaProperties("ConnectResponse")
+        assertStillNewerThanVendored(schema)
         assertTrue("ConnectResponse fields the server never sends: ${fields - schema}", fields.all { it in schema })
         assertTrue("stealthUnavailableReason" in fields && "stealthUnavailableReason" in schema)
 
@@ -330,8 +347,10 @@ class ConnectContractTest {
      */
     @Test
     fun `every MultiHopConnectResponse field but its route block is named as the server names it`() {
-        val fields = serializer<MultiHopConnectResponse>().descriptor.elementNames.toSet() - "multiHop"
+        val fields = serializer<MultiHopConnectResponse>().descriptor.elementNames.toSet() - "multiHop" -
+            newerThanVendoredContract
         val schema = schemaProperties("ConnectResponse")
+        assertStillNewerThanVendored(schema)
         assertTrue("MultiHopConnectResponse fields the server never sends: ${fields - schema}", fields.all { it in schema })
         assertTrue("stealthUnavailableReason" in fields)
     }

@@ -13,6 +13,32 @@
 //! psk = HKDF-SHA-256(IKM = ss, salt = "BirdoPQ-v1-PSK", info = nonce)[..32]
 //! ```
 //!
+//! ## Key confirmation (MR-2597)
+//!
+//! Since contract 1.1.0 (birdo-web #968) the server also sends
+//! `pqKeyConfirmTag`:
+//!
+//! ```text
+//! tag = HKDF-SHA-256(IKM = ss, salt = "BirdoPQ-v1-PSK",
+//!                    info = "BirdoPQ-v1-KeyConfirm" || nonce)[..32]
+//! ```
+//!
+//! The same PRK as the PSK, expanded under an info string the PSK's (the bare
+//! nonce) never equals, so the tag says nothing about the PSK.
+//! `birdo_pq_derive_psk` derives it from its own shared secret and compares
+//! it with the server's in constant time BEFORE the PSK exists; a tag that
+//! does not match is `BIRDO_PQ_ERR_KEY_MISMATCH` and no PSK is written. ML-KEM
+//! never fails on a wrong key (implicit rejection), so before the tag a
+//! disagreement showed up only as a WireGuard handshake that never completed.
+//! No tag (an older server) derives the PSK unchecked, as before. The same
+//! check as Desktop-Client #476 (`src-tauri/src/vpn/birdo_pq.rs`) and
+//! Android's `rosenpass-jni`, with the same two pinned vectors.
+//!
+//! The nonce is exactly the 32 bytes the server mints (MR-2417 review L1):
+//! with the tag stripped, a nonce rewritten to "BirdoPQ-v1-KeyConfirm" ||
+//! nonce (53 bytes) would make this client's PSK the tag the honest answer
+//! published.
+//!
 //! Sizes (FIPS 203 ML-KEM-1024):
 //!   pk  = 1568 B    sk = 3168 B    ct = 1568 B    psk = 32 B
 //!
@@ -31,6 +57,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::missing_safety_doc)]
 
+use hkdf::hmac::digest::{CtOutput, Output};
 use hkdf::Hkdf;
 use ml_kem::array::Array;
 use ml_kem::kem::{Decapsulate, Encapsulate, Generate, KeyExport};
@@ -54,12 +81,20 @@ pub const BIRDO_PQ_PUBLIC_KEY_LEN: usize = 1568;
 pub const BIRDO_PQ_SECRET_KEY_LEN: usize = 3168;
 pub const BIRDO_PQ_CIPHERTEXT_LEN: usize = 1568;
 pub const BIRDO_PQ_PSK_LEN: usize = 32;
-/// Upper bound for the server-minted per-connect nonce (the HKDF `info`), the
-/// same as Android's `BirdoPqManager.MAX_NONCE_BYTES` and desktop's
-/// `MAX_NONCE_BYTES` (MR-745). The server mints 32 bytes.
-pub const BIRDO_PQ_MAX_NONCE_LEN: usize = 64;
+/// The server-minted per-connect nonce (the HKDF `info`): exactly the 32 bytes
+/// birdo-web mints (`PQ_NONCE_BYTES`). MR-2597 (MR-2417 review L1) narrowed it
+/// from MR-745's 1..=64, as Desktop's `NONCE_BYTES` and Android's
+/// `BirdoPqWire.NONCE_BYTES` and `handshake::NONCE_LEN`.
+pub const BIRDO_PQ_NONCE_LEN: usize = 32;
+/// MR-2597: the key-confirmation tag's length, one SHA-256 output.
+pub const BIRDO_PQ_CONFIRM_TAG_LEN: usize = 32;
 
 const HKDF_SALT: &[u8] = b"BirdoPQ-v1-PSK";
+/// MR-2597: the HKDF `info` prefix of the key-confirmation tag; the nonce
+/// follows it. Byte-identical to birdo-web's `CONFIRM_INFO_LABEL` and
+/// Desktop's `CONFIRM_LABEL`. Changing it refuses every connect to a server
+/// that sends the tag.
+const CONFIRM_LABEL: &[u8] = b"BirdoPQ-v1-KeyConfirm";
 
 /// Status codes returned by every C entry point.
 #[repr(i32)]
@@ -72,8 +107,12 @@ pub enum BirdoPqStatus {
     BadSecretKey = -3,
     /// ML-KEM rejected the ciphertext as malformed (wrong length, etc.).
     BadCiphertext = -4,
-    /// The per-connect nonce is empty or longer than `BIRDO_PQ_MAX_NONCE_LEN`.
+    /// The per-connect nonce is not exactly `BIRDO_PQ_NONCE_LEN` bytes.
     BadNonce = -5,
+    /// MR-2597: the server's key-confirmation tag does not match the key this
+    /// client derived (or is not 32 bytes). No PSK was derived. A hard
+    /// refusal: never a reason to take a classical PSK.
+    KeyMismatch = -6,
     /// Internal error (HKDF expand failed, etc.). Should not happen.
     Internal = -99,
 }
@@ -159,12 +198,19 @@ pub unsafe extern "C" fn birdo_pq_generate_keypair(
 /// 32-byte WireGuard PSK.
 ///
 /// ML-KEM is implicit-rejection: a malformed ciphertext won't error here,
-/// it'll yield a deterministic random shared secret. The resulting PSK
-/// then won't match the server's, and the WireGuard handshake fails later.
-/// This is the desired behaviour — it prevents an attacker from probing
-/// decap success by observing client behaviour.
+/// it'll yield a deterministic random shared secret, whose PSK won't match
+/// the server's. This is the desired behaviour — it prevents an attacker from
+/// probing decap success by observing client behaviour.
 ///
-/// `out_psk` MUST point to at least `BIRDO_PQ_PSK_LEN` bytes.
+/// MR-2597: `confirm_tag` is the server's `pqKeyConfirmTag`, decoded. When it
+/// is given, the shared secret is checked against it first, in constant time,
+/// and a tag that does not match, or is not `BIRDO_PQ_CONFIRM_TAG_LEN` bytes,
+/// returns `KeyMismatch` with nothing written to `out_psk`. NULL with length 0
+/// means the server sent none (an older server): the PSK is derived
+/// unchecked, as before. `nonce` must be exactly `BIRDO_PQ_NONCE_LEN` bytes.
+///
+/// `out_psk` MUST point to at least `BIRDO_PQ_PSK_LEN` bytes. It is written
+/// only on `Ok`.
 #[no_mangle]
 pub unsafe extern "C" fn birdo_pq_derive_psk(
     sk: *const u8,
@@ -173,6 +219,8 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     ct_len: usize,
     nonce: *const u8,
     nonce_len: usize,
+    confirm_tag: *const u8,
+    confirm_tag_len: usize,
     out_psk: *mut u8,
     out_psk_len: usize,
 ) -> i32 {
@@ -192,10 +240,13 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     if nonce.is_null() && nonce_len != 0 {
         return BirdoPqStatus::NullPointer as i32;
     }
-    // MR-745: the nonce is server-minted (32 bytes) and is bounded to
-    // 1..=BIRDO_PQ_MAX_NONCE_LEN, as on Android and desktop. An empty one used
-    // to be accepted, which derived the PSK with no per-connect separation.
-    if nonce_len == 0 || nonce_len > BIRDO_PQ_MAX_NONCE_LEN {
+    if confirm_tag.is_null() && confirm_tag_len != 0 {
+        return BirdoPqStatus::NullPointer as i32;
+    }
+    // MR-2597 (MR-2417 review L1): exactly the 32 bytes the server mints. MR-745
+    // bounded it to 1..=64; an empty one used to be accepted, which derived the
+    // PSK with no per-connect separation.
+    if nonce_len != BIRDO_PQ_NONCE_LEN {
         return BirdoPqStatus::BadNonce as i32;
     }
 
@@ -203,7 +254,39 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     let sk_slice = unsafe { std::slice::from_raw_parts(sk, sk_len) };
     let ct_slice = unsafe { std::slice::from_raw_parts(ct, ct_len) };
     let nonce_slice = unsafe { std::slice::from_raw_parts(nonce, nonce_len) };
+    // MR-2597: NULL is "no tag" (an older server). A non-NULL pointer with
+    // length 0 is a tag of 0 bytes, which never matches.
+    let tag_slice = if confirm_tag.is_null() {
+        None
+    } else if confirm_tag_len == 0 {
+        Some(&[][..])
+    } else {
+        // SAFETY: caller asserts `confirm_tag` is valid for `confirm_tag_len`.
+        Some(unsafe { std::slice::from_raw_parts(confirm_tag, confirm_tag_len) })
+    };
 
+    let mut psk = Zeroizing::new([0u8; BIRDO_PQ_PSK_LEN]);
+    let status = derive_psk_into(sk_slice, ct_slice, nonce_slice, tag_slice, &mut psk);
+    if status == BirdoPqStatus::Ok {
+        // SAFETY: out_psk validated above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(psk.as_ptr(), out_psk, BIRDO_PQ_PSK_LEN);
+        }
+    }
+    status as i32
+}
+
+/// `birdo_pq_derive_psk` after its pointer, length and nonce checks:
+/// decapsulate, check the tag when there is one, derive. Any nonce length is
+/// taken here, so the install-base vector (a 33-byte nonce minted before the
+/// rule) can still be replayed; every Swift call goes through the C entry.
+fn derive_psk_into(
+    sk: &[u8],
+    ct: &[u8],
+    nonce: &[u8],
+    confirm_tag: Option<&[u8]>,
+    psk: &mut [u8; BIRDO_PQ_PSK_LEN],
+) -> BirdoPqStatus {
     // ml-kem enforces FIPS 203 §7.3 here (the expanded key embeds H(ek), which
     // is recomputed and compared) where pqcrypto's from_bytes was a length
     // check only. A stored key that fails this is not recoverable, so Swift
@@ -211,20 +294,24 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     // rather than retrying it on every connect. See birdo_pq_stored_key_usable.
     // MR-2122: `Array` has no Drop of its own, so this stack copy of the
     // expanded secret key is wiped by hand before either outcome returns.
-    let Ok(mut enc) = StoredDk::try_from(sk_slice) else {
-        return BirdoPqStatus::BadSecretKey as i32;
+    let Ok(mut enc) = StoredDk::try_from(sk) else {
+        return BirdoPqStatus::BadSecretKey;
     };
     #[allow(deprecated)]
     let loaded = DecapsulationKey::from_expanded_bytes(&enc);
     enc.zeroize();
     let Ok(sk_obj) = loaded else {
-        return BirdoPqStatus::BadSecretKey as i32;
+        return BirdoPqStatus::BadSecretKey;
     };
-    let ct_obj = match Array::try_from(ct_slice) {
+    let ct_obj = match Array::try_from(ct) {
         Ok(c) => c,
-        Err(_) => return BirdoPqStatus::BadCiphertext as i32,
+        Err(_) => return BirdoPqStatus::BadCiphertext,
     };
 
+    // Infallible by design (implicit rejection). Do NOT turn it into a
+    // Result: the key-confirmation check below tells a mismatch apart once
+    // per key and after the fact, which is not the decapsulation oracle the
+    // construction exists to deny.
     let mut ss = sk_obj.decapsulate(&ct_obj);
     // `SharedKey` is a plain `Array<u8, U32>` with no Drop impl of its own, so
     // BOTH copies have to be wiped by hand: the `Vec` below (via `Zeroizing`)
@@ -234,20 +321,25 @@ pub unsafe extern "C" fn birdo_pq_derive_psk(
     // `Array: Zeroize` available.
     let mut ss_bytes = Zeroizing::new(ss.to_vec());
 
-    let mut psk = Zeroizing::new([0u8; BIRDO_PQ_PSK_LEN]);
-    if !hkdf_to_psk(&ss_bytes, nonce_slice, psk.as_mut_slice()) {
-        ss_bytes.fill(0);
-        ss.zeroize();
-        return BirdoPqStatus::Internal as i32;
-    }
+    // MR-2597: confirm the key BEFORE the PSK exists. A tag that does not
+    // match ends the derivation here, so there is no PSK to use or to leak.
+    let confirmed = match confirm_tag {
+        // An older server sends no tag: derived unchecked, as before.
+        None => true,
+        Some(theirs) => confirm_tag_matches(&ss_bytes, nonce, theirs),
+    };
+    let status = if confirmed {
+        if hkdf_to_psk(&ss_bytes, nonce, psk.as_mut_slice()) {
+            BirdoPqStatus::Ok
+        } else {
+            BirdoPqStatus::Internal
+        }
+    } else {
+        BirdoPqStatus::KeyMismatch
+    };
     ss_bytes.fill(0);
     ss.zeroize();
-
-    // SAFETY: out_psk validated above.
-    unsafe {
-        std::ptr::copy_nonoverlapping(psk.as_ptr(), out_psk, BIRDO_PQ_PSK_LEN);
-    }
-    BirdoPqStatus::Ok as i32
+    status
 }
 
 /// `psk = HKDF-SHA-256(IKM = ss, salt = HKDF_SALT, info = nonce)`, written
@@ -270,6 +362,41 @@ fn hkdf_to_psk(shared_secret: &[u8], nonce: &[u8], psk: &mut [u8]) -> bool {
     let ok = hk.expand(nonce, psk).is_ok();
     prk.as_mut_slice().zeroize();
     ok
+}
+
+/// MR-2597: the key-confirmation tag for a shared secret and nonce,
+/// HKDF-SHA-256(IKM = ss, salt = `HKDF_SALT`, info = `CONFIRM_LABEL` || nonce,
+/// L = 32): the value the server sends as `pqKeyConfirmTag`. `expand_multi_info`
+/// concatenates the two parts, with no length prefix, exactly as birdo-web
+/// builds `info`. The PRK is extracted by hand and wiped, as in `hkdf_to_psk`
+/// (MR-2112), before the expand's result is looked at. None only if HKDF
+/// refuses the length, which 32 never is.
+fn hkdf_confirm_tag(
+    shared_secret: &[u8],
+    nonce: &[u8],
+) -> Option<Zeroizing<[u8; BIRDO_PQ_CONFIRM_TAG_LEN]>> {
+    let (mut prk, hk) = Hkdf::<Sha256>::extract(Some(HKDF_SALT), shared_secret);
+    let mut tag = Zeroizing::new([0u8; BIRDO_PQ_CONFIRM_TAG_LEN]);
+    let expanded = hk.expand_multi_info(&[CONFIRM_LABEL, nonce], tag.as_mut_slice());
+    prk.as_mut_slice().zeroize();
+    expanded.ok()?;
+    Some(tag)
+}
+
+/// MR-2597: whether `theirs` is the key-confirmation tag for `shared_secret`
+/// and `nonce`. The comparison is constant-time: `CtOutput`'s `PartialEq`
+/// (digest's type for MAC tags, `ctutils::CtEq` over every byte), never `==`
+/// on byte slices, which returns at the first byte that differs. The length
+/// is public and is checked first: a tag of any other length does not match.
+/// The same comparison as Desktop's `confirm_tag_matches`.
+fn confirm_tag_matches(shared_secret: &[u8], nonce: &[u8], theirs: &[u8]) -> bool {
+    let Ok(theirs) = Output::<Sha256>::try_from(theirs) else {
+        return false;
+    };
+    let Some(ours) = hkdf_confirm_tag(shared_secret, nonce) else {
+        return false;
+    };
+    CtOutput::<Sha256>::new(Output::<Sha256>::from(*ours)) == CtOutput::<Sha256>::new(theirs)
 }
 
 // -- Implementation identity + stored-key triage --------------------------
@@ -450,7 +577,23 @@ mod tests {
     }
 
     fn psk_via_c_abi(sk: &[u8], ct: &[u8], nonce: &[u8]) -> Result<Vec<u8>, i32> {
-        let mut psk = vec![0u8; BIRDO_PQ_PSK_LEN];
+        tagged_psk_via_c_abi(sk, ct, nonce, None)
+    }
+
+    /// The C entry with the server's key-confirmation tag (None: NULL, 0, the
+    /// older server's answer). On an error the output buffer must come back
+    /// untouched: it is pre-filled with 0xAA and checked.
+    fn tagged_psk_via_c_abi(
+        sk: &[u8],
+        ct: &[u8],
+        nonce: &[u8],
+        tag: Option<&[u8]>,
+    ) -> Result<Vec<u8>, i32> {
+        let mut psk = vec![0xaau8; BIRDO_PQ_PSK_LEN];
+        let (tag_ptr, tag_len) = match tag {
+            Some(t) => (t.as_ptr(), t.len()),
+            None => (std::ptr::null(), 0),
+        };
         let r = unsafe {
             birdo_pq_derive_psk(
                 sk.as_ptr(),
@@ -459,6 +602,8 @@ mod tests {
                 ct.len(),
                 nonce.as_ptr(),
                 nonce.len(),
+                tag_ptr,
+                tag_len,
                 psk.as_mut_ptr(),
                 psk.len(),
             )
@@ -466,6 +611,11 @@ mod tests {
         if r == 0 {
             Ok(psk)
         } else {
+            assert_eq!(
+                psk,
+                vec![0xaau8; BIRDO_PQ_PSK_LEN],
+                "status {r} wrote a PSK"
+            );
             Err(r)
         }
     }
@@ -527,9 +677,25 @@ mod tests {
             1,
             "a PQClean-produced stored key must still be usable"
         );
-        let psk = psk_via_c_abi(&sk, &unhex(PQCLEAN_CT_HEX), &unhex(PQCLEAN_NONCE_HEX))
-            .expect("derive_psk on a PQClean-stored key");
-        assert_eq!(psk, unhex(PQCLEAN_PSK_HEX), "the PSK must be unchanged");
+        // The fixture's nonce is 33 bytes, minted before MR-2597's 32-byte
+        // rule, so it is replayed through the derivation behind the C entry.
+        let nonce = unhex(PQCLEAN_NONCE_HEX);
+        let mut psk = [0u8; BIRDO_PQ_PSK_LEN];
+        assert_eq!(
+            derive_psk_into(&sk, &unhex(PQCLEAN_CT_HEX), &nonce, None, &mut psk),
+            BirdoPqStatus::Ok,
+            "derive_psk on a PQClean-stored key"
+        );
+        assert_eq!(
+            psk.to_vec(),
+            unhex(PQCLEAN_PSK_HEX),
+            "the PSK must be unchanged"
+        );
+        // A live answer with that nonce is refused at the C entry.
+        assert_eq!(
+            psk_via_c_abi(&sk, &unhex(PQCLEAN_CT_HEX), &nonce),
+            Err(BirdoPqStatus::BadNonce as i32)
+        );
     }
 
     /// `KeyExport::to_bytes()` returns a 64-byte Seed and panics for
@@ -572,7 +738,11 @@ mod tests {
             0
         );
         assert_eq!(
-            psk_via_c_abi(&corrupt, &unhex(PQCLEAN_CT_HEX), b"n"),
+            psk_via_c_abi(
+                &corrupt,
+                &unhex(PQCLEAN_CT_HEX),
+                &[0x6e; BIRDO_PQ_NONCE_LEN]
+            ),
             Err(BirdoPqStatus::BadSecretKey as i32)
         );
 
@@ -601,12 +771,13 @@ mod tests {
             birdo_pq_generate_keypair(pk.as_mut_ptr(), pk.len(), wrong.as_mut_ptr(), wrong.len())
         };
         let ct = unhex(PQCLEAN_CT_HEX);
+        let nonce = [0x6eu8; BIRDO_PQ_NONCE_LEN];
 
-        let a = psk_via_c_abi(&wrong, &ct, b"n").expect("no error on a wrong key");
-        let b = psk_via_c_abi(&wrong, &ct, b"n").expect("no error on a wrong key");
+        let a = psk_via_c_abi(&wrong, &ct, &nonce).expect("no error on a wrong key");
+        let b = psk_via_c_abi(&wrong, &ct, &nonce).expect("no error on a wrong key");
         assert_eq!(a, b, "implicit rejection must be deterministic");
 
-        let good = psk_via_c_abi(&unhex(PQCLEAN_DK_HEX), &ct, b"n").expect("real key");
+        let good = psk_via_c_abi(&unhex(PQCLEAN_DK_HEX), &ct, &nonce).expect("real key");
         assert_ne!(a, good, "and must differ from the true PSK");
     }
 
@@ -757,7 +928,8 @@ mod tests {
         };
         assert_eq!(r, 0);
 
-        let nonce = b"connect-2026-05-10T12:00:00Z";
+        // MR-2597: the 32 bytes the server mints; any other length is refused.
+        let nonce = &[0x5au8; BIRDO_PQ_NONCE_LEN];
         let mut ct = vec![0u8; BIRDO_PQ_CIPHERTEXT_LEN];
         let mut server_psk = vec![0u8; BIRDO_PQ_PSK_LEN];
         let r = unsafe {
@@ -783,6 +955,8 @@ mod tests {
                 ct.len(),
                 nonce.as_ptr(),
                 nonce.len(),
+                std::ptr::null(),
+                0,
                 client_psk.as_mut_ptr(),
                 client_psk.len(),
             )
@@ -803,6 +977,8 @@ mod tests {
                 bad_sk.len(),
                 ct.as_ptr(),
                 ct.len(),
+                std::ptr::null(),
+                0,
                 std::ptr::null(),
                 0,
                 psk.as_mut_ptr(),
@@ -827,6 +1003,8 @@ mod tests {
                 bad_ct.len(),
                 std::ptr::null(),
                 0,
+                std::ptr::null(),
+                0,
                 psk.as_mut_ptr(),
                 psk.len(),
             )
@@ -834,26 +1012,25 @@ mod tests {
         assert_eq!(r, BirdoPqStatus::BadCiphertext as i32);
     }
 
-    /// MR-745: the server-minted nonce is bounded to 1..=64 bytes, as on
-    /// Android and desktop. Before, an empty nonce derived a PSK and any
-    /// length reached HKDF as-is.
+    /// MR-2597 (MR-2417 review L1): exactly the 32 bytes birdo-web mints,
+    /// where MR-745 allowed 1..=64. Every other length is refused before
+    /// anything is decapsulated, with or without a tag (even one computed for
+    /// that very nonce), and an empty nonce still is.
     #[test]
-    fn nonce_outside_one_to_sixty_four_bytes_is_rejected() {
-        let mut pk = vec![0u8; BIRDO_PQ_PUBLIC_KEY_LEN];
-        let mut sk = vec![0u8; BIRDO_PQ_SECRET_KEY_LEN];
-        let r = unsafe {
-            birdo_pq_generate_keypair(pk.as_mut_ptr(), pk.len(), sk.as_mut_ptr(), sk.len())
-        };
-        assert_eq!(r, 0);
-        let ct = vec![0u8; BIRDO_PQ_CIPHERTEXT_LEN];
+    fn the_nonce_is_exactly_the_32_bytes_the_server_mints() {
+        let (dk, ct, nonce, ss) = kat();
+        assert_eq!(nonce.len(), BIRDO_PQ_NONCE_LEN, "the server's own nonce");
+        assert!(psk_via_c_abi(&dk, &ct, &nonce).is_ok(), "32 bytes");
 
         let empty = unsafe {
             let mut psk = vec![0u8; BIRDO_PQ_PSK_LEN];
             birdo_pq_derive_psk(
-                sk.as_ptr(),
-                sk.len(),
+                dk.as_ptr(),
+                dk.len(),
                 ct.as_ptr(),
                 ct.len(),
+                std::ptr::null(),
+                0,
                 std::ptr::null(),
                 0,
                 psk.as_mut_ptr(),
@@ -862,18 +1039,290 @@ mod tests {
         };
         assert_eq!(empty, BirdoPqStatus::BadNonce as i32, "an empty nonce");
 
-        let long = vec![7u8; BIRDO_PQ_MAX_NONCE_LEN + 1];
-        assert_eq!(
-            psk_via_c_abi(&sk, &ct, &long),
-            Err(BirdoPqStatus::BadNonce as i32),
-            "a 65-byte nonce"
-        );
+        for len in [1usize, 16, 31, 33, 53, 64, 65] {
+            let n = vec![0x24u8; len];
+            let tag = server_tag(&ss, &n);
+            assert_eq!(
+                psk_via_c_abi(&dk, &ct, &n),
+                Err(BirdoPqStatus::BadNonce as i32),
+                "{len} bytes, no tag"
+            );
+            assert_eq!(
+                tagged_psk_via_c_abi(&dk, &ct, &n, Some(&tag)),
+                Err(BirdoPqStatus::BadNonce as i32),
+                "{len} bytes, with its own tag"
+            );
+        }
+    }
 
-        // Both ends of the bound still derive (implicit rejection: a zero
-        // ciphertext yields a PSK, just not the server's).
-        assert!(psk_via_c_abi(&sk, &ct, &[1u8]).is_ok(), "a 1-byte nonce");
-        let max = vec![7u8; BIRDO_PQ_MAX_NONCE_LEN];
-        assert!(psk_via_c_abi(&sk, &ct, &max).is_ok(), "a 64-byte nonce");
+    // -- MR-2597: key confirmation -----------------------------------------
+
+    /// The server KAT fixture's answer: its stored key, ciphertext, nonce and
+    /// shared secret (`birdo-pq-ml-kem-1024.kat.json`).
+    fn kat() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        (
+            unhex(NOBLE_DK_HEX),
+            unhex(NOBLE_CT_HEX),
+            unhex(NOBLE_NONCE_HEX),
+            unhex(NOBLE_SS_HEX),
+        )
+    }
+
+    /// The tag as the SERVER computes it (birdo-web `pqKeyConfirmTag`):
+    /// HKDF-SHA-256(ss, salt `BirdoPQ-v1-PSK`, info `BirdoPQ-v1-KeyConfirm` ||
+    /// nonce, 32). Built from the hkdf crate here, not from the production
+    /// helper, so the production check is graded against an independent
+    /// derivation.
+    fn server_tag(ss: &[u8], nonce: &[u8]) -> [u8; 32] {
+        let mut tag = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"BirdoPQ-v1-PSK".as_slice()), ss)
+            .expand_multi_info(&[b"BirdoPQ-v1-KeyConfirm".as_slice(), nonce], &mut tag)
+            .expect("32 bytes is a valid HKDF-SHA-256 length");
+        tag
+    }
+
+    /// The two tag vectors, pinned. The SAME two hex strings are pinned in
+    /// birdo-web `backend/src/vpn/birdo-pq.service.spec.ts` (#968), in
+    /// Desktop-Client `src-tauri/src/vpn/birdo_pq.rs` (#476) and in
+    /// `rosenpass-jni`, and the MR-2417 review recomputed both from an
+    /// independent RFC 5869 HKDF.
+    #[test]
+    fn key_confirmation_tag_vectors_are_pinned() {
+        // The inputs of the PSK vector in `hash_stack_outputs_are_pinned`.
+        let ss = [0x42u8; 32];
+        let nonce = [0x24u8; 32];
+        let tag = hkdf_confirm_tag(&ss, &nonce).expect("derive");
+        assert_eq!(
+            hex::encode(tag.as_slice()),
+            "9c97fca3dcbd9f817400a8de48aca02deffce698138a6b3d5bed63c10df2f939"
+        );
+        assert_eq!(tag.as_slice(), &server_tag(&ss, &nonce)[..]);
+        // Domain separation: the same ss, salt and nonce give another value
+        // than the PSK (7b7fad70..., pinned above).
+        let mut psk = [0u8; BIRDO_PQ_PSK_LEN];
+        assert!(hkdf_to_psk(&ss, &nonce, &mut psk));
+        assert_ne!(tag.as_slice(), &psk[..]);
+
+        // The server KAT fixture's shared secret and nonce.
+        let (_, _, nonce, ss) = kat();
+        let tag = hkdf_confirm_tag(&ss, &nonce).expect("derive");
+        assert_eq!(
+            hex::encode(tag.as_slice()),
+            "f7fb270c59761f41242c1bd5ea3d6dd04fa14e9d7b3f287202407962fdc5243d"
+        );
+        assert_eq!(tag.as_slice(), &server_tag(&ss, &nonce)[..]);
+        assert_ne!(tag.as_slice(), &unhex(NOBLE_PSK_HEX)[..]);
+    }
+
+    /// The server's own tag, through the C entry: the PSK is the server's.
+    #[test]
+    fn a_matching_tag_derives_the_servers_psk() {
+        let (dk, ct, nonce, ss) = kat();
+        let tag = unhex("f7fb270c59761f41242c1bd5ea3d6dd04fa14e9d7b3f287202407962fdc5243d");
+        assert_eq!(&tag[..], &server_tag(&ss, &nonce)[..]);
+        let psk = tagged_psk_via_c_abi(&dk, &ct, &nonce, Some(&tag)).expect("the server's own tag");
+        assert_eq!(psk, unhex(NOBLE_PSK_HEX));
+    }
+
+    /// The field symptom MR-2597 is about: the server's tag is for another key
+    /// than the one this client derives, or is no tag at all. The C entry
+    /// returns `KeyMismatch` and writes no PSK (`tagged_psk_via_c_abi` checks
+    /// the buffer is untouched).
+    #[test]
+    fn a_tag_that_does_not_match_derives_no_psk() {
+        let (dk, ct, nonce, ss) = kat();
+        let right = server_tag(&ss, &nonce);
+        let mut other_ss = ss.clone();
+        other_ss[0] ^= 1;
+        let mut flipped = right;
+        flipped[31] ^= 0x80;
+        let mut other_nonce = nonce.clone();
+        other_nonce[0] ^= 1;
+        let mut long = right.to_vec();
+        long.push(0);
+        let cases = [
+            (
+                "a tag for another shared secret",
+                server_tag(&other_ss, &nonce).to_vec(),
+            ),
+            ("the right tag with its last bit flipped", flipped.to_vec()),
+            (
+                "the right secret's tag for another nonce",
+                server_tag(&ss, &other_nonce).to_vec(),
+            ),
+            ("the PSK in place of the tag", unhex(NOBLE_PSK_HEX)),
+            ("31 bytes, a prefix of the right tag", right[..31].to_vec()),
+            ("33 bytes, the right tag and one more", long),
+            ("64 bytes", vec![7u8; 64]),
+            ("empty, through a non-NULL pointer", Vec::new()),
+        ];
+        for (what, tag) in cases {
+            assert_eq!(
+                tagged_psk_via_c_abi(&dk, &ct, &nonce, Some(&tag)),
+                Err(BirdoPqStatus::KeyMismatch as i32),
+                "{what}"
+            );
+        }
+
+        // Implicit rejection, the case the tag exists for: a stranger's key
+        // decapsulates to a secret of its own with no error. With the tag that
+        // is a refusal; without it, a PSK the server does not have.
+        let mut pk = vec![0u8; BIRDO_PQ_PUBLIC_KEY_LEN];
+        let mut stranger = vec![0u8; BIRDO_PQ_SECRET_KEY_LEN];
+        assert_eq!(
+            unsafe {
+                birdo_pq_generate_keypair(
+                    pk.as_mut_ptr(),
+                    pk.len(),
+                    stranger.as_mut_ptr(),
+                    stranger.len(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            tagged_psk_via_c_abi(&stranger, &ct, &nonce, Some(&right)),
+            Err(BirdoPqStatus::KeyMismatch as i32)
+        );
+        let silent = psk_via_c_abi(&stranger, &ct, &nonce).expect("no tag, no check");
+        assert_ne!(silent, unhex(NOBLE_PSK_HEX));
+    }
+
+    /// An older server sends no tag (NULL, 0): the derivation is exactly what
+    /// it was before MR-2597. A NULL tag with a length is an API misuse.
+    #[test]
+    fn no_tag_is_the_legacy_path() {
+        let (dk, ct, nonce, _) = kat();
+        assert_eq!(
+            psk_via_c_abi(&dk, &ct, &nonce).expect("no tag is not an error"),
+            unhex(NOBLE_PSK_HEX)
+        );
+        let mut psk = vec![0u8; BIRDO_PQ_PSK_LEN];
+        let r = unsafe {
+            birdo_pq_derive_psk(
+                dk.as_ptr(),
+                dk.len(),
+                ct.as_ptr(),
+                ct.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                std::ptr::null(),
+                BIRDO_PQ_CONFIRM_TAG_LEN,
+                psk.as_mut_ptr(),
+                psk.len(),
+            )
+        };
+        assert_eq!(r, BirdoPqStatus::NullPointer as i32);
+    }
+
+    /// MR-2417 review L1, the attack itself: a rewriter strips the tag and
+    /// sends "BirdoPQ-v1-KeyConfirm" || N0 (53 bytes) as the nonce. Without
+    /// the 32-byte rule the PSK would be HKDF(ss, label || N0), the very tag
+    /// the honest answer published. With it nothing is derived.
+    #[test]
+    fn a_nonce_rewritten_to_label_and_nonce_derives_nothing() {
+        let (dk, ct, n0, ss) = kat();
+        let published = server_tag(&ss, &n0);
+        let mut rewritten = b"BirdoPQ-v1-KeyConfirm".to_vec();
+        rewritten.extend_from_slice(&n0);
+        assert_eq!(rewritten.len(), 53);
+        let mut unguarded = [0u8; BIRDO_PQ_PSK_LEN];
+        assert_eq!(
+            derive_psk_into(&dk, &ct, &rewritten, None, &mut unguarded),
+            BirdoPqStatus::Ok
+        );
+        assert_eq!(
+            unguarded, published,
+            "the rule-free PSK is the published tag"
+        );
+        assert_eq!(
+            psk_via_c_abi(&dk, &ct, &rewritten),
+            Err(BirdoPqStatus::BadNonce as i32)
+        );
+    }
+
+    /// The production half of this file.
+    fn production_source() -> String {
+        let source = include_str!("lib.rs").replace('\r', "");
+        source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production half")
+            .to_owned()
+    }
+
+    /// The body of production fn `name`, up to its closing brace.
+    fn body_of(production: &str, name: &str) -> String {
+        let start = production
+            .find(name)
+            .unwrap_or_else(|| panic!("{name} is gone"));
+        let body = &production[start..];
+        body[..body.find("\n}\n").expect("the fn ends")].to_owned()
+    }
+
+    /// The tag comparison is constant-time: `CtOutput`, never `==` on bytes.
+    /// No test can time it, so the shape is pinned at the source, the way
+    /// `secret_copies_are_wiped_by_hand` pins the wipes.
+    #[test]
+    fn the_tag_is_compared_in_constant_time() {
+        let production = production_source();
+        let body = body_of(&production, "fn confirm_tag_matches(");
+        let compares: Vec<&str> = body.lines().filter(|l| l.contains("==")).collect();
+        assert_eq!(compares.len(), 1, "{body}");
+        assert_eq!(
+            compares[0].matches("CtOutput::<Sha256>::new(").count(),
+            2,
+            "the one comparison must be CtOutput == CtOutput: {}",
+            compares[0]
+        );
+        for leak in ["iter().eq(", ".as_slice() ==", "as_ref() ==", "!="] {
+            assert!(!body.contains(leak), "{leak} in {body}");
+        }
+        // The tag's HKDF wipes its PRK before any return (MR-2112).
+        let derive = body_of(&production, "fn hkdf_confirm_tag(");
+        assert!(!derive.contains("Hkdf::<Sha256>::new("), "{derive}");
+        let extract = derive
+            .find("let (mut prk, hk) = Hkdf::<Sha256>::extract(")
+            .expect("the PRK is kept to be wiped");
+        let wipe = derive
+            .find("prk.as_mut_slice().zeroize();")
+            .expect("the PRK is wiped");
+        let first_return = derive.find("?;").expect("the expand error is returned");
+        assert!(extract < wipe && wipe < first_return, "{derive}");
+    }
+
+    /// The tag is checked BEFORE the PSK is derived, and a mismatch derives
+    /// none: the only `hkdf_to_psk` call is on the confirmed branch, after
+    /// `confirm_tag_matches`; the C entry refuses a bad nonce before it calls
+    /// the derivation and copies the PSK out only on `Ok`.
+    #[test]
+    fn the_tag_is_checked_before_the_psk_is_derived() {
+        let production = production_source();
+        let body = body_of(&production, "fn derive_psk_into(");
+        let check = body
+            .find("confirm_tag_matches(")
+            .expect("the tag is checked");
+        let gate = body
+            .find("let status = if confirmed {")
+            .expect("the PSK is derived only when confirmed");
+        let derive = body.find("hkdf_to_psk(").expect("the PSK is derived");
+        assert_eq!(body.matches("hkdf_to_psk(").count(), 1, "{body}");
+        assert!(check < gate && gate < derive, "{body}");
+        assert!(body.contains("BirdoPqStatus::KeyMismatch"), "{body}");
+
+        let entry = body_of(
+            &production,
+            "pub unsafe extern \"C\" fn birdo_pq_derive_psk(",
+        );
+        assert!(!entry.contains("hkdf_to_psk("), "{entry}");
+        let nonce_rule = entry
+            .find("if nonce_len != BIRDO_PQ_NONCE_LEN {")
+            .expect("the nonce rule");
+        let decap = entry.find("derive_psk_into(").expect("the derivation");
+        let copy_out = entry
+            .find("if status == BirdoPqStatus::Ok {")
+            .expect("the PSK is copied out only on Ok");
+        assert!(nonce_rule < decap && decap < copy_out, "{entry}");
     }
 
     #[test]

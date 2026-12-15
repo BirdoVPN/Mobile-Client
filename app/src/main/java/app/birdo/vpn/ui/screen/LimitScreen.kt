@@ -52,6 +52,7 @@ import app.birdo.vpn.ui.components.BirdoButton
 import app.birdo.vpn.ui.components.BirdoButtonSize
 import app.birdo.vpn.ui.components.BirdoButtonVariant
 import app.birdo.vpn.ui.components.BirdoCard
+import app.birdo.vpn.ui.components.FairUseNote
 import app.birdo.vpn.ui.theme.BirdoAccent
 import app.birdo.vpn.ui.theme.BirdoColors
 import app.birdo.vpn.ui.theme.BirdoRed
@@ -69,7 +70,8 @@ import kotlin.math.sin
  * "Limit" section, shown for every user type: the current plan and its data
  * allowance. Free (RECON) plans get a speed-dial gauge of their monthly cap as
  * /vpn/stats reports it (never a number in the build; 50 GB since the owner's
- * 2026-10-13 decision, MR-1980); paid plans get the unlimited state. Reads
+ * 2026-10-13 decision, MR-1980); paid plans get the unlimited state, with its
+ * fair-use note (MR-3029). Reads
  * /vpn/stats (bandwidthUsedGb / bandwidthLimitGb / bandwidthPeriodEnd /
  * bandwidthIsFresh) — real per-user usage of BOTH directions (uploads +
  * downloads), synced from the nodes about every minute and flushed on
@@ -89,6 +91,8 @@ fun LimitScreen(
      * stale figure stays up and this sits beside it.
      */
     error: String? = null,
+    /** Opens the Terms from the fair-use note. */
+    onOpenUrl: (String) -> Unit = {},
 ) {
     val palette = BirdoColors.current
 
@@ -167,7 +171,11 @@ fun LimitScreen(
                     subscription == null && error != null && !isLoading ->
                         LoadFailedState(message = error, onRetry = onRefresh, palette = palette)
                     subscription == null -> LoadingState(palette)
-                    !hasCap -> UnlimitedState(palette)
+                    !hasCap -> UnlimitedState(
+                        devices = subscription.maxConnections,
+                        onOpenUrl = onOpenUrl,
+                        palette = palette,
+                    )
                     else -> Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -332,7 +340,9 @@ fun LimitScreen(
                             )
                         }
                         Text(
-                            stringResource(R.string.limit_upsell_body, limitGb),
+                            planCardDevices("OPERATIVE").let { devices ->
+                                pluralStringResource(R.plurals.limit_upsell_body, devices, limitGb, devices)
+                            },
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                             color = palette.onSurfaceMuted,
@@ -522,7 +532,11 @@ private fun LoadFailedState(
 }
 
 @Composable
-private fun UnlimitedState(palette: app.birdo.vpn.ui.theme.BirdoSemanticPalette) {
+private fun UnlimitedState(
+    devices: Int,
+    onOpenUrl: (String) -> Unit,
+    palette: app.birdo.vpn.ui.theme.BirdoSemanticPalette,
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -557,6 +571,7 @@ private fun UnlimitedState(palette: app.birdo.vpn.ui.theme.BirdoSemanticPalette)
             color = palette.onSurfaceMuted,
             textAlign = TextAlign.Center,
         )
+        FairUseNote(devices = devices, onOpenUrl = onOpenUrl, textAlign = TextAlign.Center)
     }
 }
 

@@ -425,6 +425,54 @@ the fleet.
 
 ---
 
+## 7b. Post-quantum fault codes: what changed after 1.4.40
+
+Read this before you trust a Sentry chart, alert or saved search that splits
+on the `birdo.fault` tag across app versions. #686 (MR-2597, the key-confirm
+tag) changed what two existing codes mean and added new ones. #692 (MR-2674
+prep) added one more. Both merged after android-v1.4.40, so 1.4.40 and earlier
+report the old meanings, and every later build reports the new ones (MR-2675).
+
+**Changed meaning** (path `quantum`; the nonce is the per-connect value
+birdo-web mints, 32 bytes):
+
+| Code | 1.4.40 and earlier | Builds with #686 |
+|---|---|---|
+| `pq_nonce_out_of_bounds` | the nonce decoded to 0 bytes or to more than 64 bytes | the nonce text is not 44 characters long (the canonical Base64 of 32 bytes). Checked before decoding, so the text is never decoded. |
+| `pq_nonce_malformed` | the nonce was not Base64 at all | the nonce is 44 characters but not the canonical Base64 of exactly 32 bytes |
+
+So the two counts move between each other across the upgrade:
+- a nonce that is not Base64 and not 44 characters long was `pq_nonce_malformed` and is now `pq_nonce_out_of_bounds`;
+- a Base64 nonce of 1 to 64 bytes other than 32 passed this check in 1.4.40, and is now `pq_nonce_out_of_bounds`.
+
+A step in either count at the version boundary is not, by itself, a server
+change. Split the chart by `release` before reading a trend across it.
+`pq_nonce_missing` is unchanged.
+
+**New codes** (no earlier build sends them; all on path `quantum`):
+
+| Code | Since | Meaning |
+|---|---|---|
+| `pq_key_mismatch` | #686 | the server's key-confirmation tag does not match this client's key. No PSK was derived and the connect is aborted. It is never a reason to fall back to the classical PSK. |
+| `pq_key_confirm_not_a_tag` | #686 | `pqKeyConfirmTag` is present but is not the canonical Base64 of a 32-byte tag. Treated as a mismatch. |
+| `connect_refused_pq_key_mismatch` | #686 | the service's refusal for either of the two above, one per refused connect. The state is terminal, so nothing re-dials it. |
+| `pq_key_confirm_missing` | #692 | a post-quantum answer with no tag (absent or `null`). NOT a failure today: the PSK is derived without the check, as before. It is counted for the soak that comes before the key-confirm floor (MR-2674, held). |
+
+Two places also name the mismatch outside `birdo.fault`, and neither is a
+dashboard:
+- The connect breadcrumb reads `manager state=Error(PQ_KEY_MISMATCH)` (`VpnManager.publishError`, the new `FailureKind.PQ_KEY_MISMATCH`). Earlier builds have no such kind.
+- The in-app alert deduplicates on the kind's name (`VpnNotificationManager`, `AlertModel.key`), on the device only.
+
+**Other platforms use the same name for a mismatch.** Desktop-Client's IPC
+error code is `pq_key_mismatch`. iOS has no Sentry. Its on-device failure
+counts (`iosApp/iosApp/Services/FailureCounts.swift`, `DialFailure`) keep
+`pq_key_mismatch` under its own key, mapped one for one from
+`PQFailure.keyMismatch` and pinned by `FailureCountsTests`. iOS does not split
+the nonce the way Android does: every nonce refusal is `pq_nonce_invalid`.
+So an iOS count is not a twin of either Android nonce code.
+
+---
+
 ## 8. Remaining human steps — checklist
 
 - [ ] **Step 1** — create the Sentry org + Android project (EU region), *or*

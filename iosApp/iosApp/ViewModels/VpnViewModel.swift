@@ -160,6 +160,15 @@ final class VpnViewModel: ObservableObject {
     /// UI never paints the Connected dot on a server the user merely tapped. nil
     /// unless a live session exists. (Review #3 — the live-switch truth fix.)
     @Published private(set) var connectedServerId: String?
+    /// MR-2373: the BirdoShield FLEET gate the current session was dialled
+    /// under (`VPNConnectionConfig.dialedShieldGate`), or nil when it is not
+    /// known. A gate the server flips while connected does not re-dial (owner
+    /// 2026-11-20); VPN Settings reads this to say "Applies when you next
+    /// connect" (`BirdoShieldGate.row(preference:available:customDns:sessionGate:)`).
+    /// Written only through `setSessionShieldGate`, which also persists it with
+    /// the session's key, and restored at launch for the restored key (review
+    /// of #674, M1: the tunnel extension outlives the app).
+    @Published private(set) var sessionShieldGate: Bool?
     /// The live Multi-Hop session, if any — nil for single-hop sessions.
     /// Drives Home's "Protected · Multi-Hop" surfaces (status pill, server
     /// card, globe focus) and forces the rebuild paths to preserve — or
@@ -358,6 +367,19 @@ final class VpnViewModel: ObservableObject {
     /// session then refused the user's own reconnects.
     private(set) var activeKeyId: String?
     private static let lastKeyIdDefaultsKey = "last_key_id"
+    /// MR-2524 review F1: the key whose route (server, pick, Multi-Hop pair)
+    /// this process holds in memory: the one it dialled (`setActiveKeyId`),
+    /// or a kept route it matched after a cold start. Any other session's
+    /// rebuild or move waits for its route or ends; it never dials a guess.
+    private var routeKeyId: String?
+    /// The route kept for `activeKeyId` by the process that dialled it
+    /// (`keepHeartbeatRoute`), loaded at a cold start and matched against the
+    /// server list once it has loaded (`heartbeatRouteKnowledge`).
+    private var keptRoute: HeartbeatRoute?
+    private static let lastRouteDefaultsKey = "last_heartbeat_route"
+    /// Review D1: when this process first waited for the server list to match
+    /// `keptRoute` against (`HeartbeatRouting.waitingForList`).
+    private var routeWaitSince: Date?
 
     /// REBUILD (Mobile-Client #159): an in-place live rebuild is in flight.
     /// Re-entrancy guard for `rebuildLive`; also suppresses the generic
@@ -381,10 +403,15 @@ final class VpnViewModel: ObservableObject {
     /// A-H15 / MR-2212: the one automatic relay retry. Refilled on a
     /// user-initiated connect and on the first inbound bytes, so a failed
     /// retry can never loop: at most one extra attempt per connect.
+    /// MR-2624: shared with a live switch's retry; also refilled by a live
+    /// switch of the user's own and by a rebuild's new peer that answered.
     private var relayRetryBudget = RelayRetryBudget()
+    /// MR-2624: the live-switch retries made and answered, for the log only.
+    private var liveSwitchRetryCounts = LiveSwitchRetryCounts()
     /// Bumped by `disconnect()` and by a user-initiated `connect()`, so a
     /// retry or a probe waiting out its teardown (or its answer) stands down
-    /// when the user acts in that window.
+    /// when the user acts in that window. Also by a sign-out, an account
+    /// deletion and (MR-2624) a live switch of the user's own.
     private var relayRetryGeneration = 0
     /// MR-2212: Home's "Trying another server…" / "Checking the connection…"
     /// (`RelayRecovery`). Never a reason to dial or not; only what is shown.
@@ -443,6 +470,15 @@ final class VpnViewModel: ObservableObject {
         // extension outlives the app, so the session this handle names may
         // still be up right now.
         activeKeyId = UserDefaults.standard.string(forKey: Self.lastKeyIdDefaultsKey)
+        // MR-2524 review F1: and the route it was dialled on, for that key only.
+        let restoredKeyId = activeKeyId
+        keptRoute = UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)
+            .flatMap { try? JSONDecoder().decode(HeartbeatRoute.self, from: $0) }
+            .flatMap { $0.keyId == restoredKeyId ? $0 : nil }
+        // MR-2373 (review of #674, M1): and the BirdoShield gate THAT session
+        // was dialled under, so VPN Settings keeps its note after a relaunch.
+        // Bound to the restored key: any other session reads unknown.
+        sessionShieldGate = BirdoShieldGate.SessionGateRecord.restore(keyId: activeKeyId)
 
         // Observe VPN status
         vpnManager.onStatusChange = { [weak self] status in
@@ -711,6 +747,7 @@ final class VpnViewModel: ObservableObject {
                     releaseServerSlot()
                     throw error
                 }
+                setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
                 // quantumActive: only when a true bilateral ML-KEM PSK was
                 // actually derived for this connection.
                 applyUpdateAdvisory(config.clientUpdate)
@@ -774,20 +811,49 @@ final class VpnViewModel: ObservableObject {
     }
 
     /// Sign-out variant: tears the tunnel down synchronously (the keychain the
-    /// extension reads must still exist at that point) and AWAITS the
-    /// server-side slot release before returning, so the caller can wipe
-    /// credentials immediately after without the DELETE racing token removal.
-    /// Order stays load-bearing: `await disconnectForSignOut()` BEFORE
-    /// `authVM.logout()`.
-    func disconnectForSignOut() async {
+    /// extension reads must still exist at that point). Order stays
+    /// load-bearing: `let release = await disconnectForSignOut()` BEFORE
+    /// `authVM.logout(releasing: release)`.
+    ///
+    /// MR-2613 (D-2, review of #475 / #666): the sign-out window opens here.
+    /// `api.beginSignOut()` runs first, so from now until the next sign-in a
+    /// dial or a heartbeat still out gets no refresh on its 401.
+    ///
+    /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
+    /// server-side slot release is ONE DELETE with the access token read here,
+    /// before the wipe, and no refresh on its 401
+    /// (`APIClient.releasePeerForSignOut`). With an access token already
+    /// unusable nothing is sent; the server's stale-connection sweep frees the
+    /// slot in about 5-10 minutes. It no longer holds the sign-out up either
+    /// (review of #666, M3): the local wipe that follows does not wait for
+    /// it. It used to await `api.disconnect(keyId:)`, whose 401 refreshed and
+    /// retried, each step bounded only by URLSession's 30 s / 60 s.
+    ///
+    /// MR-2613 (D-3): the release is RETURNED, not sent from here.
+    /// `AuthViewModel.logout(releasing:)` sends it and then the server half
+    /// in one detached task, the release bounded at 10 s in all. Sent from
+    /// here in a task of its own, it raced the server half: a bearer sign-out
+    /// that won revoked the session the DELETE presented, which then got a
+    /// 401 and left the slot to the sweep. Nil with no session to release.
+    ///
+    /// Review of #632 (L1, MR-2389): the sign-out confirmation, which cannot
+    /// be dismissed while signing out, no longer waits on the release at all,
+    /// so the 5 s cap L1 put around the awaited (and refreshing)
+    /// `api.disconnect(keyId:)` has nothing left to bound and is gone.
+    func disconnectForSignOut() async -> SignOutRelease? {
+        await api.beginSignOut()
         isReapplyingSettings = false
+        // Review of #662 (F2): a retry, a probe or a heartbeat redial still
+        // out stands down now, as for `disconnect()`, not only once
+        // `resetForLogout()` runs after the DELETE below.
+        relayRetryGeneration &+= 1
         let keyId = activeKeyId
         setActiveKeyId(nil)
         vpnManager.disconnect()
         resetSessionState()
-        if let keyId {
-            try? await api.disconnect(keyId: keyId)
-        }
+        guard let keyId else { return nil }
+        // The bearer is read now, before `logout` wipes the keychain.
+        return SignOutRelease(keyId: keyId, bearer: api.storedAccessToken)
     }
 
     /// Account-deletion variant (owner item 43): runs only once the server has
@@ -803,6 +869,8 @@ final class VpnViewModel: ObservableObject {
     func tearDownForAccountDeletion() -> Bool {
         let wasUp = isConnected || isConnecting
         isReapplyingSettings = false
+        // Review of #662 (F2): as for a sign-out, anything still out stands down.
+        relayRetryGeneration &+= 1
         setActiveKeyId(nil)
         vpnManager.disconnect()
         resetSessionState()
@@ -891,6 +959,7 @@ final class VpnViewModel: ObservableObject {
                 // downgrade) and Home renders the route that actually exists.
                 activeMultiHop = MultiHopSession(entry: entry, exit: exit,
                                                  route: confirmed.route)
+                setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
             } catch {
                 // The peer exists but is unusable (unconfirmed/mismatched
                 // route, or local tunnel setup failed): release it or it holds
@@ -979,7 +1048,8 @@ final class VpnViewModel: ObservableObject {
             legacyRebuild(target)
             return
         }
-        Task { [weak self] in await self?.rebuildLive(target, revertSelectionTo: nil) }
+        // MR-2624: the same route rebuilt, never a switch: no retry.
+        Task { [weak self] in _ = await self?.rebuildLive(target, cause: .settingsReapply, revertSelectionTo: nil) }
     }
 
     /// Review of #634 (MR-2371): a settings change `reapplySettings()` kept
@@ -1078,7 +1148,18 @@ final class VpnViewModel: ObservableObject {
         // except that here the cost is not a spin but a teardown. ContinuousClock
         // rather than Date, so an NTP step cannot shorten the window either.
         let startedAt = ContinuousClock.now
-        for _ in 0..<HandshakeArm.polls {
+        // Review of #689, I6 (MR-2680): the guard above ran at the start of
+        // the window only. A live switch or settings change tapped inside it
+        // owns the session's handshake wait and its revert, but never arms the
+        // rule: past the window the arm keeps sampling while that rebuild
+        // runs (bounded), so the rebuild's proof still arms it. The peer under
+        // the session when the window ended (`peerWhenWindowEnded`) tells the
+        // verdict whether that rebuild changed it (#696 review F1).
+        var pass = 0
+        var peerWhenWindowEnded: Int?
+        while HandshakeArm.keepsSampling(afterPass: pass, liveRebuildInFlight: isRebuildingLive) {
+            if pass >= HandshakeArm.polls, peerWhenWindowEnded == nil { peerWhenWindowEnded = handshakeLatch.session }
+            pass += 1
             try? await Task.sleep(for: .milliseconds(HandshakeArm.pollMs))
             // The user (or a settings blip) tore it down while we waited.
             guard isConnected else { return }
@@ -1114,8 +1195,14 @@ final class VpnViewModel: ObservableObject {
             }
         }
         guard isConnected else { return }
+        // MR-2680: read HERE, with no suspension point before the verdict
+        // acts on it: a rebuild still running at the bound, or one the arm
+        // outlasted its window for that changed the peer (#696 review F1).
         switch HandshakeArm.noHandshakeOutcome(
             ruleAlreadyArmed: ruleAlreadyArmed,
+            liveRebuildInFlight: HandshakeArm.liveRebuildOwnsVerdict(runningNow: isRebuildingLive,
+                                                                     peerWhenWindowEnded: peerWhenWindowEnded,
+                                                                     peerNow: handshakeLatch.session),
             elapsed: startedAt.duration(to: ContinuousClock.now),
             window: .milliseconds(HandshakeArm.windowMs)
         ) {
@@ -1124,6 +1211,16 @@ final class VpnViewModel: ObservableObject {
             // nothing about this peer. Decide nothing: no teardown, and no
             // message claiming a verdict. Whatever cancelled it owns the state.
             debugLog("[VpnViewModel] handshake arm ended before its window — no verdict, session left alone")
+
+        case .liveRebuildInFlight:
+            // MR-2680: a live rebuild is still running at the bound, or one
+            // that ran past the window changed the peer under the session
+            // (#696 review F1), and it decides the session: its own handshake
+            // wait, its revert, and a switch's one retry. No teardown here, and
+            // no retry on another relay that would stop the tunnel under it or
+            // spend the shared budget first. A rebuild that swapped nothing
+            // does not land here: the arm's own verdict stands.
+            debugLog("[VpnViewModel] handshake arm ended during a live rebuild — the rebuild decides")
 
         case .keepSessionFailClosed:
             // #351. This is the OLD peer a revert put back on a session that
@@ -1282,6 +1379,10 @@ final class VpnViewModel: ObservableObject {
     ///   * every `handleStatusChange`, so a state transition never races ahead
     ///     of the recovery.
     ///
+    /// MR-2524: the same four places carry out what the extension's own
+    /// heartbeat handed over (`actOnTunnelHeartbeat`, first), and a trip that
+    /// is the extension stopping an ENDED session says that ending.
+    ///
     /// ### Reset conditions (the complete list)
     /// | Event | Clears? |
     /// |---|---|
@@ -1293,6 +1394,7 @@ final class VpnViewModel: ObservableObject {
     /// | App foreground | NO — foreground is the trigger to ACT on a trip, not to forget it |
     /// | Network / interface change | NO — a new SSID does not revive a revoked peer; the cooldown covers the case where it would have helped |
     func checkCircuitBreaker() {
+        actOnTunnelHeartbeat()
         let store = TunnelBreakerStore.shared
         guard let record = store.record else {
             breakerTrip = nil
@@ -1304,7 +1406,26 @@ final class VpnViewModel: ObservableObject {
             // next failure knows it is the third, not the first) or a trip whose
             // cooldown has lapsed, which is spent state: drop it so the next
             // failure starts a clean streak.
-            if record.trippedAt != nil { store.clear() }
+            if record.trippedAt != nil {
+                // The extension stopped its liveness loop when it tripped and
+                // holds the dead tunnel in place. If the cooldown lapses while
+                // that tunnel is still up and no fail-open ran, clearing the
+                // record alone leaves the device blocked while Home says
+                // Protected -- so finish the fail-open first. Not clearing on a
+                // failed attempt keeps it retried next tick.
+                if isConnected, failOpenAppliedFor != record {
+                    // #605 review LOW-3: while the host's own rebuild, switch or
+                    // disconnect owns the session (the hand-off gate's `.wait`,
+                    // same `busy`), failing open would stop it mid-swap and
+                    // DELETE the key it is replacing. Retried next tick, like a
+                    // fail-open that could not run.
+                    guard !(isRebuildingLive || isTearingDownForRedial) else { return }
+                    guard vpnManager.failOpenAndStop() else { return }
+                    releaseServerSlot()
+                    resetSessionState()
+                }
+                store.clear()
+            }
             breakerTrip = nil
             failOpenAppliedFor = nil
             return
@@ -1322,6 +1443,21 @@ final class VpnViewModel: ObservableObject {
                  record.kind.rawValue, record.consecutiveFailures)
         guard vpnManager.failOpenAndStop() else { return }   // retried next tick
         failOpenAppliedFor = record
+        // MR-2524: the extension's heartbeat heard the server END this session
+        // (revoked, evicted, the Free allowance, a Multi-Hop node gone) and
+        // stopped it through this trip. Now it ends as when the host's own beat
+        // hears that reply (`endSessionForServer`): the key is already gone, so
+        // the handle is dropped rather than DELETEd; the trip has done its job
+        // and is forgotten; and the user reads that ending's sentence, not the
+        // trip's generic one.
+        if let ending = takeTunnelHeartbeatEnding() {
+            setActiveKeyId(nil)
+            resetSessionState()
+            clearCircuitBreaker()
+            heartbeatEnding = ending
+            error = ending.message
+            return
+        }
         // Best-effort, exactly like every other call site: the DELETE may well
         // fail while the tunnel is still tearing down, and the next connect from
         // this deviceId reclaims the slot server-side anyway.
@@ -1341,6 +1477,103 @@ final class VpnViewModel: ObservableObject {
     /// from `breakerTrip` so a pass that could not act (no manager loaded yet)
     /// retries, while a pass that did act does not re-tear-down every 30 s.
     private var failOpenAppliedFor: TunnelBreakerRecord?
+
+    // MARK: - The extension's heartbeat (MR-2524)
+
+    /// Carry out what the tunnel extension's own heartbeat decided with
+    /// `HeartbeatPolicy` and handed over (`TunnelBreakerStore.heartbeatHandOff`):
+    /// a rebuild or a move, which only the host can mint a key for, or an
+    /// ending whose trip has lapsed. While the app is suspended the extension's
+    /// beat is the only one running, and the host's own beat cannot hear a
+    /// reply through a tunnel whose node has dropped the peer, so without this
+    /// the host's decision was skipped whenever the extension heard first.
+    ///
+    /// Exactly what `sendHeartbeat` does with the same reply, under its gate:
+    /// only for the live session the verdict is about (`keyId`), never while a
+    /// disconnect, a switch or a rebuild owns it, through the same rebuild
+    /// budget and into the same paths. A verdict about another session is
+    /// dropped; one for a session not up yet (a cold start seeds the status a
+    /// moment later) waits for the next pass.
+    ///
+    /// An ending the extension stopped through the breaker is said by the
+    /// breaker's fail-open (`checkCircuitBreaker`), which stops the session
+    /// first. A rebuild or a move goes ahead even past a trip: the extension's
+    /// data-plane check trips on the very key the server released, and a fresh
+    /// key is the recovery that trip waits for (`TunnelFailureKind.revoked`).
+    /// The rebuild budget still bounds it, as it bounds the host's own beat.
+    ///
+    /// MR-2575: this is iOS's reap handler. A reap is recorded only after the
+    /// node has dropped the peer, so no beat that rides the tunnel can read
+    /// it. The chain that does:
+    /// 1. the extension's liveness check (MR-1622) judges the tunnel dead;
+    /// 2. its dead-key probe, sent outside the tunnel (MR-1623, the owner's
+    ///    decision (a) on MR-2339), reads `reaped`;
+    /// 3. the beat's path hands `.rebuild` over and leaves the tunnel up;
+    /// 4. this function carries it into `rebuildAfterReap`, first thing in
+    ///    each place `checkCircuitBreaker` runs.
+    ///
+    /// ReapChainGuardTests pins every link.
+    private func actOnTunnelHeartbeat() {
+        let store = TunnelBreakerStore.shared
+        guard let handOff = store.heartbeatHandOff else { return }
+        // The gate (`HeartbeatHandOffGate`, run by HeartbeatRouteTests).
+        switch HeartbeatHandOffGate.admit(handOffKeyId: handOff.keyId, activeKeyId: activeKeyId,
+                                          isConnected: isConnected,
+                                          busy: isRebuildingLive || isTearingDownForRedial) {
+        case .drop:
+            store.clearHeartbeatHandOff(handOff)
+            return
+        case .wait:
+            return
+        case .proceed:
+            break
+        }
+        let now = Date()
+        // MR-2524 review F1: the session's route first, as in `sendHeartbeat`.
+        // A rebuild or a move waits while a host started cold matches the
+        // route it kept, and without one it ends: never a guessed route.
+        let route = heartbeatRouteKnowledge(for: handOff.keyId)
+        let routed = HeartbeatRouting.carry(
+            handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil), knowing: route)
+        guard case .act(let decided, let clearTrip) = HeartbeatHandOffGate.step(
+            routed: routed, tripped: TunnelCircuitBreaker.isTripped(store.record, now: now)) else { return }
+        store.clearHeartbeatHandOff(handOff)
+        if clearTrip { clearCircuitBreaker() }
+        let outcome = heartbeatRebuildBudget.admit(decided, now: now)
+        let step: String
+        switch outcome {
+        case .keep: step = "keep"
+        case .rebuild: step = "rebuild"
+        case .moveServer: step = "move"
+        case .end: step = "end"
+        }
+        // Counts only, as Console shows it for the device check: the verdict,
+        // what the app did, and how long the verdict waited for the app.
+        debugLog("[VpnViewModel] extension heartbeat: %@ -> %@ after %.0f s",
+                 handOff.verdict.rawValue, step, max(0, now.timeIntervalSince1970 - handOff.decidedAt))
+        switch outcome {
+        case .keep:
+            break
+        case .rebuild:
+            rebuildAfterReap()
+        case .moveServer:
+            moveOffDrainedServer()
+        case .end(let ending):
+            endSessionForServer(ending)
+        }
+    }
+
+    /// The ending the extension's heartbeat stopped this session for, taken
+    /// once; nil when the trip is not one (the data-plane check's own).
+    private func takeTunnelHeartbeatEnding() -> HeartbeatEnding? {
+        let store = TunnelBreakerStore.shared
+        guard let handOff = store.heartbeatHandOff, let keyId = activeKeyId, handOff.keyId == keyId,
+              case .end(let ending) = handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil) else {
+            return nil
+        }
+        store.clearHeartbeatHandOff(handOff)
+        return ending
+    }
 
     // MARK: - Port Forwarding
 
@@ -1443,6 +1676,7 @@ final class VpnViewModel: ObservableObject {
             // Multi-Hop session the node this device talks to is the ENTRY node,
             // never the unrelated `selectedServer` the user last browsed to.
             connectedServerId = activeMultiHop?.entry.id ?? selectedServer?.id
+            keepHeartbeatRoute()
             isSwitching = false
             // On-demand is armed only after a REAL handshake — see
             // armKillSwitchAfterHandshake(). NEVPNStatus.connected means the
@@ -1568,6 +1802,7 @@ final class VpnViewModel: ObservableObject {
         quantumActive = false
         connectedSince = nil
         connectedServerId = nil
+        setSessionShieldGate(nil, keyId: nil)
         activeMultiHop = nil
         isSwitching = false
         bytesReceived = 0
@@ -1630,9 +1865,19 @@ final class VpnViewModel: ObservableObject {
             legacyRebuild(.single(server))
             return
         }
+        // MR-2624: a switch of the user's own is a new start, as a connect of
+        // theirs is (Android: a USER dial): its one retry again, shared with
+        // the fresh-connect retry, and anything older still waiting on a
+        // retry stands down, its "Trying another server…" with it.
+        relayRetryBudget.refill()
+        relayRetryGeneration &+= 1
+        relayRecovery = nil
         // REBUILD (Mobile-Client #159): swap the peer on the live session; the
-        // kill switch stays armed throughout. See `rebuildLive`.
-        Task { [weak self] in await self?.rebuildLive(.single(server), revertSelectionTo: previous) }
+        // kill switch stays armed throughout. See `rebuildLive`. MR-2624: a
+        // new server that never answers is retried once in its country.
+        Task { [weak self] in
+            _ = await self?.rebuildLive(.single(server), cause: .serverSwitch, revertSelectionTo: previous)
+        }
     }
 
     // MARK: - Live rebuild (Mobile-Client #159)
@@ -1645,6 +1890,8 @@ final class VpnViewModel: ObservableObject {
     /// Everything one rebuild attempt needs to finish, whichever way it ends.
     private struct RebuildContext {
         let target: RebuildTarget
+        /// MR-2624: what the rebuild is for: only a switch the user made retries.
+        let cause: LiveRebuildCause
         /// Selection to put back if the switch does not take (server switch only).
         let previous: ServerInfo?
         /// The key the live tunnel is riding — the one the server defers.
@@ -1674,23 +1921,36 @@ final class VpnViewModel: ObservableObject {
     /// not echo the key, or it refused the rebuild for a key it holds no live
     /// session under / a route change it will not make in place
     /// (`RebuildRefusal`). No error path stops the tunnel or disarms on-demand.
-    private func rebuildLive(_ target: RebuildTarget, revertSelectionTo previous: ServerInfo?) async {
-        guard !isRebuildingLive else { return }
+    ///
+    /// MR-2624: `attemptRebuild` makes the attempt and `finishRebuild` ends it.
+    /// A switch the user made whose new server never answered is swapped
+    /// back, and its one retry (`retrySilentSwitch`) starts once this
+    /// rebuild has ended. The retry's own rebuild comes through here too
+    /// (`.switchRetry`), and never takes the disconnect-first path.
+    /// - Returns: what the rebuild's attempt observed; nil when none ran.
+    @discardableResult
+    private func rebuildLive(_ target: RebuildTarget, cause: LiveRebuildCause,
+                             revertSelectionTo previous: ServerInfo?) async -> LiveRebuildEvent? {
+        guard !isRebuildingLive else { return nil }
         guard let oldKeyId = activeKeyId else {
+            // MR-2624: a switch's retry never stops the tunnel; it ends here.
+            if cause == .switchRetry { return nil }
             // No server handle for the live session (an install upgraded under a
             // live tunnel from a build that never stored one): nothing the server
             // could defer against — today's path.
             debugLog("[VpnViewModel] rebuild: live session has no connection handle — using the disconnect-first path")
             legacyRebuild(target)
-            return
+            return nil
         }
         let snapshot: TunnelProfileSnapshot
         do {
             snapshot = try vpnManager.snapshotRunningProfile()
         } catch {
+            // MR-2624: a switch's retry never stops the tunnel; it ends here.
+            if cause == .switchRetry { return nil }
             debugLog("[VpnViewModel] rebuild: could not snapshot the live profile — using the disconnect-first path")
             legacyRebuild(target)
-            return
+            return nil
         }
         isRebuildingLive = true
         var flagsOwnedElsewhere = false
@@ -1703,8 +1963,21 @@ final class VpnViewModel: ObservableObject {
             // Review of #634: a settings change kept while this rebuild ran.
             applyQueuedReapply()
         }
-        var ctx = RebuildContext(target: target, previous: previous, oldKeyId: oldKeyId,
+        var ctx = RebuildContext(target: target, cause: cause, previous: previous, oldKeyId: oldKeyId,
                                  snapshot: snapshot, newConfig: nil, confirmedRoute: nil)
+        let event = await attemptRebuild(&ctx)
+        flagsOwnedElsewhere = await finishRebuild(event, ctx)
+        return event
+    }
+
+    /// MR-2624: steps 1-5 of one in-place rebuild, for a switch, a settings
+    /// change and a switch's retry alike. Returns what it observed, for
+    /// `finishRebuild` to end; `ctx` takes the minted config and the
+    /// confirmed route. A step that fails puts its words on screen first,
+    /// as before, and returns.
+    private func attemptRebuild(_ ctx: inout RebuildContext) async -> LiveRebuildEvent {
+        let target = ctx.target
+        let oldKeyId = ctx.oldKeyId
 
         // 1. /connect THROUGH the live tunnel, telling the server which key it rides.
         let config: VPNConnectionConfig
@@ -1721,8 +1994,7 @@ final class VpnViewModel: ObservableObject {
             // peer mid-request, so use the pre-#159 path (leaks the gap as
             // today; never a blackhole).
             debugLog("[VpnViewModel] rebuild: server does not know the rebuild fields — using the disconnect-first path")
-            flagsOwnedElsewhere = await finishRebuild(.serverDoesNotKnowRebuild, ctx)
-            return
+            return .serverDoesNotKnowRebuild
         } catch let refusal as RebuildRefusedError {
             // The server REFUSED the rebuild before touching anything (2xx
             // {success:false, rebuildRefused}): nothing evicted, nothing minted.
@@ -1737,11 +2009,10 @@ final class VpnViewModel: ObservableObject {
             // Not a connect refusal: whatever the banner shows next, it is no
             // longer one that offers the plans.
             connectRefusal = nil
-            if !LiveRebuildPolicy.directive(for: event).stopsTheTunnel {
+            if !LiveSwitchRetry.directive(for: event, cause: ctx.cause).stopsTheTunnel {
                 self.error = refusal.message
             }
-            flagsOwnedElsewhere = await finishRebuild(event, ctx)
-            return
+            return event
         } catch {
             // Old tunnel untouched, still protected. MR-1948: a retryable 503
             // lands here too — the live PQ session is kept, exactly as for any
@@ -1753,13 +2024,12 @@ final class VpnViewModel: ObservableObject {
             noteDialFailure(after: error)
             self.error = error.localizedDescription
             reportUnauthorized(error)
-            flagsOwnedElsewhere = await finishRebuild(.configRequestFailed, ctx)
-            return
+            return .configRequestFailed
         }
         // Server-side the NEW peer now exists (and, if honoured, the OLD one is
         // deferred rather than evicted).
         ctx.newConfig = config
-        // MR-2374: the rebuild's PQ pair ends with the rebuild: an unconfirmed
+        // MR-2374: the rebuild's PQ pair ends with this attempt: an unconfirmed
         // route, an unhonoured deferral or a failed swap ends it early, and a
         // swap has already decapsulated it (then this is a no-op).
         defer { BirdoPQManager.shared.discardHandOff(publicKey: config.pqUploadedKey) }
@@ -1774,8 +2044,7 @@ final class VpnViewModel: ObservableObject {
             } catch {
                 connectRefusal = nil
                 self.error = error.localizedDescription
-                flagsOwnedElsewhere = await finishRebuild(.routeNotConfirmed, ctx)
-                return
+                return .routeNotConfirmed
             }
         }
 
@@ -1787,8 +2056,7 @@ final class VpnViewModel: ObservableObject {
             // or a handle it no longer holds), so the old peer may already be
             // gone. Today's path, minus the key this attempt minted.
             debugLog("[VpnViewModel] rebuild: server did not defer this device's current key — using the disconnect-first path")
-            flagsOwnedElsewhere = await finishRebuild(.deferralNotHonoured, ctx)
-            return
+            return .deferralNotHonoured
         }
 
         // 4. Swap the peer on the RUNNING session. On-demand stays armed.
@@ -1805,8 +2073,7 @@ final class VpnViewModel: ObservableObject {
             // re-dialled OLD tunnel down once the sweeper retires that key) and
             // telling a user who just disconnected that traffic is blocked.
             debugLog("[VpnViewModel] rebuild: session gone before the swap — releasing the minted key")
-            flagsOwnedElsewhere = await finishRebuild(.sessionGoneBeforeSwap, ctx)
-            return
+            return .sessionGoneBeforeSwap
         } catch let swapError {
             debugLog("[VpnViewModel] rebuild: in-place swap refused — reverting to the previous profile: %@",
                      swapError.localizedDescription)
@@ -1822,8 +2089,7 @@ final class VpnViewModel: ObservableObject {
             noteDialFailure(after: swapError)
             connectRefusal = nil
             self.error = swapError.localizedDescription
-            flagsOwnedElsewhere = await finishRebuild(.swapFailed, ctx)
-            return
+            return .swapFailed
         }
         // MR-974: a different peer is under the session now, and it is not
         // "Protected" until IT answers. Reset after the swap, so every sample
@@ -1832,15 +2098,19 @@ final class VpnViewModel: ObservableObject {
         resetHandshakeProof()
 
         // 5. Only the NEW peer's bytes prove the switch.
-        flagsOwnedElsewhere = await finishRebuild(await awaitNewPeerHandshake(), ctx)
+        return await awaitNewPeerHandshake()
     }
 
     /// The single interpreter of `LiveRebuildPolicy`. Returns true when the
     /// in-flight flags (`isSwitching` / `isReapplyingSettings`) are now owned by
     /// a later `.connected` or the stalled-flags watchdog rather than by
     /// `rebuildLive`'s exit.
+    ///
+    /// MR-2624: read through `LiveSwitchRetry.directive`, which is
+    /// `LiveRebuildPolicy` for a switch and a settings change, and never stops
+    /// the tunnel for a switch's retry.
     private func finishRebuild(_ event: LiveRebuildEvent, _ ctx: RebuildContext) async -> Bool {
-        let directive = LiveRebuildPolicy.directive(for: event)
+        let directive = LiveSwitchRetry.directive(for: event, cause: ctx.cause)
         // No identifiers in this line: no key ids, no hosts (node-agent privacy
         // guard convention, applied to client logs too).
         debugLog("[VpnViewModel] rebuild outcome: %@ -> %@", String(describing: event), String(describing: directive))
@@ -1872,6 +2142,14 @@ final class VpnViewModel: ObservableObject {
             // session clears it (handleStatusChange, resetSessionState).
             if HandshakeArm.restoresPeerInPlace(followUp) {
                 revertRestoredPeerAwaitingConnected = true
+            }
+            // MR-2373 (review of #674, L2): DERIVED from the table as well.
+            // Every ending that leaves the NEW peer as the session (a commit,
+            // the OS re-dialling the persisted new profile, failing closed on
+            // the new key) carries the gate the NEW request was built under,
+            // persisted with the new key; every other ending keeps the old one.
+            if followUp.sessionIsNewPeer {
+                setSessionShieldGate(ctx.newConfig?.dialedShieldGate, keyId: ctx.newConfig?.keyId)
             }
             switch followUp {
             case .nothing:
@@ -1909,6 +2187,18 @@ final class VpnViewModel: ObservableObject {
                 // Real inbound bytes on the new peer: the breaker's streak is
                 // spent history (same rule as armKillSwitchAfterHandshake).
                 clearCircuitBreaker()
+                // MR-2624: and a relay answered, so the next one that stays
+                // silent gets its one retry again (as that arm's proof does).
+                relayRetryBudget.refill()
+                // #696 review F2: the new peer's proof arms the rule of a
+                // session whose rule is not armed yet (a fresh dial's, whose
+                // arm may have ended at its bound or missed this proof).
+                if HandshakeArm.commitArmsRule(ruleArmed: vpnManager.killSwitchState?.redialsOnDrop ?? false,
+                                               sessionUp: isConnected,
+                                               tearingDownForRedial: isTearingDownForRedial) {
+                    let killSwitch = UserDefaults.standard.object(forKey: "kill_switch") as? Bool ?? true
+                    vpnManager.applyKillSwitchFlag(killSwitch)
+                }
                 killSwitchSystem = vpnManager.killSwitchState
                 error = nil
                 // Belt-and-braces: the server retires the old key itself once
@@ -1978,9 +2268,29 @@ final class VpnViewModel: ObservableObject {
                     connectedServerId = previous.id
                 }
                 if let newId = ctx.newConfig?.keyId { release(keyId: newId) }
-                // A refused swap already put its own reason on screen (rebuildLive).
+                // MR-2624 (owner 2026-12-02): a switch the user made whose new
+                // server never answered gets ONE retry in that server's country,
+                // from the previous peer, which carries the session again. It
+                // starts once this rebuild has ended: the flag is down, so the
+                // restored peer's own `.connected` arm runs as before, and a
+                // newer dial of the user's own can overtake it. Its ending is
+                // the retry's.
+                if LiveSwitchRetry.applies(after: event, cause: ctx.cause, multiHop: activeMultiHop != nil),
+                   case .single(let switchedTo) = ctx.target {
+                    let previous = ctx.previous
+                    // Review of #689 (F2): the key the revert put back, the
+                    // session the retry is planned for.
+                    let ridingKey = ctx.oldKeyId
+                    let generation = relayRetryGeneration
+                    relayRecovery = .tryingAnotherServer
+                    Task { [weak self] in
+                        await self?.retrySilentSwitch(to: switchedTo, revertingTo: previous, ridingKey: ridingKey, generation: generation)
+                    }
+                    return false
+                }
+                // A refused swap already put its own reason on screen (attemptRebuild).
                 if event != .swapFailed {
-                    error = "Couldn't reach that server. You're still connected to your previous location."
+                    error = LiveSwitchRetry.revertedMessage
                 }
                 return false
 
@@ -2015,6 +2325,123 @@ final class VpnViewModel: ObservableObject {
                 return false
             }
         }
+    }
+
+    /// MR-2624 (owner 2026-12-02, "Retry once, same country"; Android #675's
+    /// `retrySilentSwitch`): a switch the user made whose NEW server never
+    /// answered, now swapped back onto the server it left (`.revertToOld`),
+    /// gets the ONE retry a connect that never came up gets:
+    ///   * from a fresh `/vpn/servers` only (capped, as the fresh-connect
+    ///     retry's); no list in time, no retry;
+    ///   * the target by `LiveSwitchRetry.plan`, `RelayRetry.next`'s rule for
+    ///     a location the user picked: the same city, then the same country
+    ///     as the server switched TO, never abroad, never the server the
+    ///     session rides again;
+    ///   * the one allowance shared with the fresh-connect retry
+    ///     (`relayRetryBudget`), taken only once a server is chosen;
+    ///   * only on the session the switch left, with nothing else under way
+    ///     on it (`TunnelDialGate`);
+    ///   * an in-place rebuild like the switch (`rebuildLive`), which never
+    ///     retries again (`.switchRetry`) and never stops the tunnel
+    ///     (`LiveSwitchRetry.directive`, and no disconnect-first fallback).
+    ///     The session never stops, so with the kill switch ON the block
+    ///     holds from the no-answer to the next tunnel, and with it OFF
+    ///     nothing is forced on;
+    ///   * no attestation: iOS dials attest nothing;
+    ///   * counts only, and counted only when it ends.
+    /// It runs once the switch's own rebuild has ended, so the restored
+    /// peer's `.connected` arm runs as it always did. A disconnect, a
+    /// sign-out, an account deletion or a newer dial of the user's own (each
+    /// moves `relayRetryGeneration`) ends it: it then says nothing, dials
+    /// nothing and is not counted. With nothing chosen, the switch ends as it
+    /// did before (`endSilentSwitch`).
+    private func retrySilentSwitch(to switchedTo: ServerInfo, revertingTo previous: ServerInfo?,
+                                   ridingKey: String, generation: Int) async {
+        // The list the switch was chosen from, read before the fresh one
+        // replaces it: a switched-to server deleted meanwhile keeps its country.
+        let cached = servers
+        let fresh = await freshServerList(within: Self.retryListCap)
+        // A disconnect, a sign-out, an account deletion or a newer dial of the
+        // user's own came while the list was out: theirs is the state now.
+        guard generation == relayRetryGeneration else { return }
+        if let fresh {
+            servers = fresh
+            serverCacheTimestamp = Date()
+        }
+        // The restore can leave the session `.reasserting` for a moment
+        // (bounded, as the revert's own settle).
+        var settleTicks = 0
+        while isConnected, isConnecting, settleTicks < 10 {
+            try? await Task.sleep(for: .milliseconds(100))
+            settleTicks += 1
+        }
+        guard generation == relayRetryGeneration else { return }
+        // Only on the session the switch left, up and with nothing else under
+        // way on it (a settings change, the heartbeat's rebuild or move): the
+        // same gate every dial reads. Review of #689 (F2): and still THAT
+        // session, the previous peer under the key the revert put back,
+        // single-hop. A Multi-Hop dial or the heartbeat's move replaces it
+        // without moving the generation.
+        let sessionFree = isConnected
+            && LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,
+                                                   multiHop: activeMultiHop != nil)
+            && TunnelDialGate.mayStartDial(isConnecting: isConnecting,
+                                           isRebuildingLive: isRebuildingLive,
+                                           isTearingDownForRedial: isTearingDownForRedial)
+        let spentBefore = relayRetryBudget.spent
+        var planned: RelayRetry.Choice<ServerInfo>?
+        if sessionFree {
+            planned = LiveSwitchRetry.plan(after: switchedTo.id, leaving: previous?.id ?? connectedServerId, fresh: fresh,
+                                           cached: cached, budget: &relayRetryBudget)
+        }
+        // Counts and reasons only, never which server.
+        debugLog(LiveSwitchRetry.logLine(for: planned, alreadySpent: spentBefore,
+                                         listed: fresh != nil, sessionUp: sessionFree))
+        guard let next = planned else {
+            // Nothing the rule allows: the switch ends as it did before. A
+            // session that went down meanwhile has had its own say.
+            endSilentSwitch(ridingKey: ridingKey)
+            return
+        }
+        // A switch to that server, the user's location as the one it replaces.
+        error = nil
+        isSwitching = true
+        relayRecovery = .tryingAnotherServer
+        selectedServer = next.server
+        let event = await rebuildLive(.single(next.server), cause: .switchRetry, revertSelectionTo: previous)
+        // Counted once the retry has ended, never when the user ended it first.
+        guard generation == relayRetryGeneration else { return }
+        guard let event else {
+            // The rebuild could not start (no handle, no snapshot): nothing
+            // was dialled, and the session is the previous one.
+            isSwitching = false
+            if let previous { selectedServer = previous }
+            endSilentSwitch(ridingKey: ridingKey)
+            return
+        }
+        debugLog(liveSwitchRetryCounts.settle(answered: event == .newPeerHandshaked))
+        if relayRecovery == .tryingAnotherServer { relayRecovery = nil }
+        // Where a user's switch would have gone disconnect-first (the server
+        // could not take the rebuild in place), the retry ended on the
+        // previous peer with nothing on screen: the switch's own ending.
+        if error == nil, isConnected, LiveRebuildPolicy.directive(for: event).stopsTheTunnel {
+            error = LiveSwitchRetry.revertedMessage
+        }
+    }
+
+    /// MR-2624: a live switch whose new server never answered ends without
+    /// a retry, as it did before MR-2624: on the previous location, with
+    /// `LiveSwitchRetry.revertedMessage`. Review of #689 (F3): said, and the
+    /// retry's "Trying another server…" cleared, only while the session is up
+    /// and still the one the retry was planned for. A heartbeat move, a
+    /// settings change or a Multi-Hop dial that took it over keeps its own
+    /// words and its own recovery.
+    private func endSilentSwitch(ridingKey: String) {
+        guard isConnected,
+              LiveSwitchRetry.ridesPlannedSession(activeKeyId: activeKeyId, ridingKey: ridingKey,
+                                                  multiHop: activeMultiHop != nil) else { return }
+        if relayRecovery == .tryingAnotherServer { relayRecovery = nil }
+        error = LiveSwitchRetry.revertedMessage
     }
 
     /// After `replace_peers` the old peer's counters left with it, so any rx on
@@ -2321,6 +2748,9 @@ final class VpnViewModel: ObservableObject {
         disconnect()
         // The next account must not inherit a trip recorded against this one.
         clearCircuitBreaker()
+        // MR-2524 review F3: nor this session's heartbeat records (the hand-off
+        // and the last good beat name its key, which D-13 scrubs too).
+        TunnelBreakerStore.shared.clearHeartbeatRecords()
         servers = []
         selectedServer = nil
         serversError = nil
@@ -2335,12 +2765,92 @@ final class VpnViewModel: ObservableObject {
 
     private func setActiveKeyId(_ keyId: String?) {
         activeKeyId = keyId
+        // MR-2524 review F1: a key set here is one this process dialled (or
+        // restored to), so the route in memory is that session's.
+        routeKeyId = keyId
+        keptRoute = nil
+        routeWaitSince = nil
         let defaults = UserDefaults.standard
         if let keyId {
             defaults.set(keyId, forKey: Self.lastKeyIdDefaultsKey)
         } else {
             defaults.removeObject(forKey: Self.lastKeyIdDefaultsKey)
+            defaults.removeObject(forKey: Self.lastRouteDefaultsKey)
+            // MR-2373 (review of #674, M1): no session handle, so the persisted
+            // gate describes no session a relaunch could adopt.
+            BirdoShieldGate.SessionGateRecord.clear()
         }
+    }
+
+    /// MR-2524 review F1: keep the route of the session this process dialled,
+    /// next to `last_key_id`, at each `.connected`, so a host started cold can
+    /// carry out a heartbeat rebuild or move on it. Server ids, who picked the
+    /// server, and the pair: no secret, no address.
+    private func keepHeartbeatRoute() {
+        guard let keyId = activeKeyId, routeKeyId == keyId else { return }
+        let route = HeartbeatRoute(keyId: keyId,
+                                   serverId: activeMultiHop == nil ? (connectedServerId ?? selectedServer?.id) : nil,
+                                   automatic: selectionOrigin == .automatic,
+                                   entryId: activeMultiHop?.entry.id,
+                                   exitId: activeMultiHop?.exit.id,
+                                   pairRoute: activeMultiHop?.route)
+        guard let data = try? JSONEncoder().encode(route) else { return }
+        UserDefaults.standard.set(data, forKey: Self.lastRouteDefaultsKey)
+    }
+
+    /// MR-2524 review F1: what this process knows of the route of `keyId`'s
+    /// session, before a heartbeat rebuild or move is carried out
+    /// (`HeartbeatRouting.carry`). A route kept by the process that dialled
+    /// the session is matched against the server list once it has loaded and
+    /// put back into memory (the server, who picked it, the pair), exactly as
+    /// that process held it.
+    private func heartbeatRouteKnowledge(for keyId: String) -> HeartbeatRouteKnowledge {
+        if routeKeyId == keyId { return .known }
+        guard let route = keptRoute, route.keyId == keyId else { return .unknown }
+        guard !servers.isEmpty else {
+            // Review D1: ask for the list once, and stop waiting for it when
+            // its load fails or it has not come within `listWait`: through a
+            // dead tunnel it never comes, and waiting kept the device blocked
+            // until the extension's breaker tripped minutes later.
+            let now = Date()
+            if routeWaitSince == nil {
+                routeWaitSince = now
+                if !isLoadingServers { loadServers() }
+            }
+            return HeartbeatRouting.waitingForList(since: routeWaitSince ?? now, now: now,
+                                                   loadFailed: serversError != nil && !isLoadingServers)
+        }
+        let origin: SelectionOrigin = route.automatic ? .automatic : .user
+        switch route.match(in: servers) {
+        case .single(let server):
+            activeMultiHop = nil
+            selectedServer = server
+            selectionOrigin = origin
+            connectedServerId = server.id
+        case .pair(let entry, let exit):
+            activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: route.pairRoute ?? "")
+            connectedServerId = entry.id
+        case .unlisted:
+            // Gone from the list: a move starts from the kept server and pick
+            // (a user pick then stays in its country or stops), a rebuild ends.
+            connectedServerId = route.serverId ?? route.entryId
+            selectionOrigin = origin
+            return .unlisted(pair: route.isPair)
+        }
+        routeKeyId = keyId
+        keptRoute = nil
+        debugLog("[VpnViewModel] heartbeat: the session's route is back after a cold start (%@)",
+                 route.isPair ? "pair" : "single")
+        return .known
+    }
+
+    /// MR-2373: the BirdoShield gate of the session `keyId` names, in memory
+    /// for VPN Settings and persisted with that key (review of #674, M1), so a
+    /// relaunch under the same live tunnel still shows "Applies when you next
+    /// connect". `nil` forgets both.
+    private func setSessionShieldGate(_ gate: Bool?, keyId: String?) {
+        sessionShieldGate = gate
+        BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)
     }
 
     /// Fire-and-forget `DELETE /vpn/connections/{keyId}`. Best effort: if the
@@ -2367,7 +2877,12 @@ final class VpnViewModel: ObservableObject {
         stopHeartbeat()
         // MR-2343: the session's reap clock starts with its heartbeat. A
         // repeated `.connected` (a reassert) keeps the one already running.
-        if lastHeartbeatOkAt == nil { lastHeartbeatOkAt = Date() }
+        // MR-2524 review F2: a host started cold under a live session picks the
+        // clock up where the extension left it (its last good beat of this
+        // key), so an overnight reap is not read as an ending.
+        if lastHeartbeatOkAt == nil {
+            lastHeartbeatOkAt = activeKeyId.flatMap { TunnelBreakerStore.shared.heartbeatLastOk(for: $0) } ?? Date()
+        }
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatInterval,
                                               repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -2409,10 +2924,16 @@ final class VpnViewModel: ObservableObject {
         // server writes. This function only carries it out.
         let now = Date()
         let sinceLastOk = lastHeartbeatOkAt.map { now.timeIntervalSince($0) } ?? 0
-        let outcome = heartbeatRebuildBudget.admit(
+        // MR-2524 review F1: the session's route first (a host started cold
+        // matches the kept one), then a rebuild or a move only on that route:
+        // it waits while the route is being matched, and is never dialled on a
+        // guessed one. A keep or an ending is unaffected.
+        let route = heartbeatRouteKnowledge(for: keyId)
+        guard let routed = HeartbeatRouting.carry(
             HeartbeatPolicy.outcome(of: result, sinceLastOk: sinceLastOk,
                                     multiHop: activeMultiHop != nil, now: now),
-            now: now)
+            knowing: route) else { return }
+        let outcome = heartbeatRebuildBudget.admit(routed, now: now)
         switch outcome {
         case .keep(let nodeOffline, let grace):
             if result.valid { lastHeartbeatOkAt = now }
@@ -2423,6 +2944,11 @@ final class VpnViewModel: ObservableObject {
                 debugLog("[VpnViewModel] heartbeat: current server reports offline")
             }
         case .rebuild:
+            // MR-2575: kept, but this branch only fires if this beat ever
+            // travels outside the tunnel. It rides the tunnel, and a reap is
+            // recorded only after the node has dropped the peer. A reap on a
+            // dead tunnel reaches `rebuildAfterReap` through the extension's
+            // dead-key probe and the hand-off instead (`actOnTunnelHeartbeat`).
             rebuildAfterReap()
         case .moveServer:
             moveOffDrainedServer()
@@ -2450,20 +2976,45 @@ final class VpnViewModel: ObservableObject {
     /// `HeartbeatRebuildBudget` has already admitted it; a second reap inside
     /// its window ends the session instead.
     ///
-    /// Disconnect-first, like `retryOnAnotherRelay`. The key is gone, so the
-    /// in-place rebuild (#159) would be refused for it and would fall back to
-    /// this path anyway. Like every disconnect-first path, it leaves a gap
-    /// unprotected. The teardown is waited out behind `isTearingDownForRedial`
-    /// so that no second peer is minted while the first tunnel goes down.
+    /// MR-2525: in place first (`redialInPlace`): the new key is minted over
+    /// the session that is still up and swapped onto it, so the kill switch
+    /// keeps blocking throughout. Only when that does not end with a proven
+    /// new peer does the disconnect-first path run (`rebuildDisconnectFirst`).
     private func rebuildAfterReap() {
         let pair = activeMultiHop
         let server = servers.first { $0.id == connectedServerId } ?? selectedServer
-        guard pair != nil || server != nil else {
+        let target: RebuildTarget
+        if let pair {
+            target = .multiHop(entry: pair.entry, exit: pair.exit)
+        } else if let server {
+            target = .single(server)
+        } else {
             endSessionForServer(.revoked)
             return
         }
         let origin = selectionOrigin
         let generation = relayRetryGeneration
+        relayRecovery = .reconnecting
+        // Raised here, in the same main-actor step as the outcome: no beat,
+        // dial, switch or settings rebuild starts while the attempt is out.
+        isRebuildingLive = true
+        Task { [weak self] in
+            guard let self else { return }
+            let directive = await self.redialInPlace(target, generation: generation)
+            guard case .disconnectFirst = directive else { return }
+            self.rebuildDisconnectFirst(pair: pair, server: server, origin: origin, generation: generation)
+        }
+    }
+
+    /// The pre-MR-2525 rebuild: disconnect-first, like `retryOnAnotherRelay`.
+    /// The key is gone, so the deferred in-place rebuild (#159) would be
+    /// refused for it. Like every disconnect-first path, it leaves a gap
+    /// unprotected; it runs only after the in-place attempt did not keep a
+    /// new peer. The teardown is waited out behind `isTearingDownForRedial`
+    /// so that no second peer is minted while the first tunnel goes down.
+    private func rebuildDisconnectFirst(pair: MultiHopSession?, server: ServerInfo?,
+                                        origin: SelectionOrigin, generation: Int) {
+        guard generation == relayRetryGeneration else { return }
         relayRecovery = .reconnecting
         setActiveKeyId(nil)
         isTearingDownForRedial = true
@@ -2496,18 +3047,19 @@ final class VpnViewModel: ObservableObject {
     }
 
     /// MR-2343: the key went with its drained or deleted server. Connect to
-    /// a different one, chosen by the owner's rule (2026-11-19,
-    /// `HeartbeatPolicy.moveTarget`). A server the client chose moves to the
-    /// best server anywhere. A location the user picked stays in its country,
-    /// read from the cached list when the server was deleted, and the session
-    /// stops when nothing qualifies there. When no relay qualifies, the
-    /// session ends and the banner says so. Multi-Hop never comes here:
-    /// HeartbeatPolicy ends a pair's session, because the pair is the user's
-    /// to choose.
+    /// a different one, chosen by `HeartbeatPolicy.moveTarget` (the retry
+    /// rule, `RelayRetry.next`, MR-2535): the same city first; then a server
+    /// the client chose moves to the best server anywhere, and a location the
+    /// user picked stays in its country, read from the cached list when the
+    /// server was deleted. When no relay qualifies, the session ends and the
+    /// banner says so. Multi-Hop never comes here: HeartbeatPolicy ends a
+    /// pair's session, because the pair is the user's to choose.
     ///
-    /// Disconnect-first, like `retryOnAnotherRelay`, from a fresh
-    /// `/vpn/servers` (capped; else the cached list), so the drained node is
-    /// not dialled again.
+    /// MR-2525: the session stays up (and the kill switch blocking) while the
+    /// target is chosen from a fresh `/vpn/servers` (capped; else the cached
+    /// list) and dialled in place (`redialInPlace`). Only when that does not
+    /// end with a proven new peer does the disconnect-first path run
+    /// (`moveDisconnectFirst`), to the same target.
     private func moveOffDrainedServer() {
         guard let goneId = connectedServerId ?? selectedServer?.id else {
             endSessionForServer(.serverOffline)
@@ -2516,21 +3068,18 @@ final class VpnViewModel: ObservableObject {
         let origin = selectionOrigin
         let generation = relayRetryGeneration
         relayRecovery = .tryingAnotherServer
-        setActiveKeyId(nil)
-        isTearingDownForRedial = true
-        vpnManager.disconnect()
+        // Raised here, in the same main-actor step as the outcome: no beat,
+        // dial, switch or settings rebuild starts while the move is out.
+        isRebuildingLive = true
         Task { [weak self] in
-            await self?.awaitTeardown()
             guard let self else { return }
-            self.isTearingDownForRedial = false
-            // The user disconnected, signed out or dialled again while we waited.
-            guard generation == self.relayRetryGeneration else { return }
-            self.resetSessionState()
+            // The list the session was dialled from, read before the fresh one
+            // replaces it: a deleted server's country comes from it.
             let cached = self.servers
             let fresh = await self.freshServerList(within: Self.retryListCap)
-            guard generation == self.relayRetryGeneration else { return }
-            guard !self.isConnected, !self.isConnecting else {
-                self.relayRecovery = nil
+            // The user disconnected, signed out or dialled again while we waited.
+            guard generation == self.relayRetryGeneration else {
+                self.isRebuildingLive = false
                 return
             }
             if let fresh {
@@ -2539,9 +3088,10 @@ final class VpnViewModel: ObservableObject {
             }
             guard let next = HeartbeatPolicy.moveTarget(from: goneId, in: self.servers, cached: cached,
                                                         origin: origin) else {
-                self.relayRecovery = nil
-                self.heartbeatEnding = .serverOffline
-                self.error = HeartbeatEnding.serverOffline.message
+                self.isRebuildingLive = false
+                // Nothing the rule allows: the session ends, as for any stop the
+                // server asked for, and the banner says why.
+                self.endSessionForServer(.serverOffline)
                 // Round 2 (owner rule): a user pick stops with #648's one tap
                 // beside the notice (MR-2493). It is chosen from a fresh list
                 // only, and never dialled until tapped.
@@ -2554,8 +3104,216 @@ final class VpnViewModel: ObservableObject {
             self.selectedServer = next.server
             // Chosen under the rule of the pick it replaces, as the retry does.
             self.selectionOrigin = origin
+            let directive = await self.redialInPlace(.single(next.server), generation: generation)
+            guard case .disconnectFirst = directive else { return }
+            self.moveDisconnectFirst(to: next.server, origin: origin, generation: generation)
+        }
+    }
+
+    /// The pre-MR-2525 move: disconnect-first, like `retryOnAnotherRelay`, to
+    /// the target the move already chose. It runs only after the in-place
+    /// attempt did not keep a new peer.
+    private func moveDisconnectFirst(to server: ServerInfo, origin: SelectionOrigin, generation: Int) {
+        guard generation == relayRetryGeneration else { return }
+        relayRecovery = .tryingAnotherServer
+        setActiveKeyId(nil)
+        isTearingDownForRedial = true
+        vpnManager.disconnect()
+        Task { [weak self] in
+            await self?.awaitTeardown()
+            guard let self else { return }
+            self.isTearingDownForRedial = false
+            // The user disconnected, signed out or dialled again while we waited.
+            guard generation == self.relayRetryGeneration else { return }
+            self.resetSessionState()
+            guard !self.isConnected, !self.isConnecting else {
+                self.relayRecovery = nil
+                return
+            }
+            self.selectedServer = server
+            self.selectionOrigin = origin
             self.connect(userInitiated: false)
         }
+    }
+
+    // MARK: - MR-2525: the heartbeat's rebuild and move, in place
+
+    /// One in-place attempt for a heartbeat rebuild or move, carried out by
+    /// `HeartbeatRedial.directive`, which this returns. The caller raised
+    /// `isRebuildingLive` in the same main-actor step as the outcome; it is
+    /// lowered here on every exit.
+    ///
+    /// 1. `/vpn/connect` (or the Multi-Hop one) over the session that is still
+    ///    up, capped at `HeartbeatRedial.mintCap`. No `rebuild` flag: the
+    ///    server has already removed the key the session rides.
+    /// 2. Multi-Hop: the route the server confirmed must be the one asked for.
+    /// 3. `VPNManager.swapConfig`: the new peer on the RUNNING session.
+    ///    On-demand and `includeAllNetworks` are not touched.
+    /// 4. The new peer's own bytes prove it (`awaitNewPeerHandshake`).
+    ///
+    /// Not kept, the new key is released and the caller runs its
+    /// disconnect-first path. A server that ANSWERED the request with a
+    /// refusal or an error has given the outcome, as it would to that path's
+    /// own dial: the session ends with its words (`stopAfterRefusedRedial`),
+    /// and nothing is asked again. The user acting meanwhile wins: the key is
+    /// released and nothing else changes.
+    private func redialInPlace(_ target: RebuildTarget, generation: Int) async -> HeartbeatRedialDirective {
+        let attempt = await attemptRedialInPlace(target, generation: generation)
+        isRebuildingLive = false
+        let directive = HeartbeatRedial.directive(after: attempt.step)
+        // The step and the directive only: no key ids, no hosts.
+        debugLog("[VpnViewModel] heartbeat redial in place: %@ -> %@",
+                 String(describing: attempt.step), String(describing: directive))
+        switch directive {
+        case .commit:
+            if let minted = attempt.minted { commitRedial(target, config: minted, route: attempt.route) }
+        case .stopAfterRefusal:
+            stopAfterRefusedRedial()
+        case .standDown(let releaseNewKey), .disconnectFirst(let releaseNewKey):
+            if releaseNewKey, let newId = attempt.minted?.keyId {
+                release(keyId: newId)
+                // A user disconnect has already cleared the handle; anything
+                // else still names the key just released.
+                if activeKeyId == newId { setActiveKeyId(nil) }
+            }
+        }
+        // Review of #634: a settings change kept while the attempt ran.
+        applyQueuedReapply()
+        return directive
+    }
+
+    /// Where one in-place attempt ended, with what it minted on the way.
+    private struct RedialAttempt {
+        let step: HeartbeatRedialStep
+        var minted: VPNConnectionConfig?
+        var route: String?
+    }
+
+    /// Steps 1-4 of `redialInPlace`. The user acting meanwhile (a disconnect
+    /// or a sign-out bumps `relayRetryGeneration`) ends it as `.userActed`.
+    private func attemptRedialInPlace(_ target: RebuildTarget, generation: Int) async -> RedialAttempt {
+        guard isConnected, !isConnecting else { return RedialAttempt(step: .sessionNotUp) }
+        // 1. The request runs in a task of its own so the cap can cancel it,
+        //    which also ends its PQ pair (`getConnectConfig`'s own defer).
+        let api = self.api
+        let ids: (first: String, exit: String?)
+        switch target {
+        case .single(let server): ids = (server.id, nil)
+        case .multiHop(let entry, let exit): ids = (entry.id, exit.id)
+        }
+        let mint = RedialMint()
+        let work = Task { @MainActor in
+            do {
+                if let exitId = ids.exit {
+                    mint.config = try await api.getMultiHopConfig(entryId: ids.first, exitId: exitId)
+                } else {
+                    mint.config = try await api.getConnectConfig(serverId: ids.first)
+                }
+            } catch {
+                mint.error = error
+            }
+        }
+        let cap = Task {
+            try? await Task.sleep(for: HeartbeatRedial.mintCap)
+            work.cancel()
+        }
+        await work.value
+        cap.cancel()
+        guard let config = mint.config else {
+            guard generation == relayRetryGeneration else { return RedialAttempt(step: .userActed) }
+            // No answer (the old path is gone too, or the cap): the
+            // disconnect-first path dials again, outside it.
+            guard let error = mint.error, HeartbeatRedial.serverAnswered(error) else {
+                return RedialAttempt(step: .mintFailed)
+            }
+            // The server answered: recorded as every dial records it (MR-1948,
+            // MR-1661, MR-139, MR-2287), and that answer is the outcome.
+            holdAutomaticDials(after: error)
+            showUpdateRequired(after: error)
+            noteRefusal(after: error)
+            noteDialFailure(after: error)
+            self.error = error.localizedDescription
+            reportUnauthorized(error)
+            return RedialAttempt(step: .mintRefused)
+        }
+        // MR-2374: the attempt's PQ pair ends with the attempt (a no-op once
+        // the swap has decapsulated it).
+        defer { BirdoPQManager.shared.discardHandOff(publicKey: config.pqUploadedKey) }
+        func ended(_ step: HeartbeatRedialStep, route: String? = nil) -> RedialAttempt {
+            RedialAttempt(step: generation == relayRetryGeneration ? step : .userActed, minted: config, route: route)
+        }
+        guard generation == relayRetryGeneration else { return ended(.userActed) }
+        // 2. Multi-Hop: refuse a route the server did not confirm.
+        var route: String?
+        if case .multiHop(let entry, let exit) = target {
+            do {
+                route = try MultiHopRouteCheck.validate(
+                    config.multiHop, requestedEntryId: entry.id, requestedExitId: exit.id
+                ).route
+            } catch {
+                return ended(.routeNotConfirmed)
+            }
+        }
+        // 3. The new peer on the RUNNING session, while there still is one
+        //    (review of #662, F2: never install a key over a teardown).
+        guard isConnected else { return ended(.sessionGoneBeforeSwap, route: route) }
+        setActiveKeyId(config.keyId)
+        do {
+            try await vpnManager.swapConfig(config: config)
+        } catch VPNManagerError.noLiveSession {
+            return ended(.sessionGoneBeforeSwap, route: route)
+        } catch let swapError {
+            debugLog("[VpnViewModel] heartbeat redial: in-place swap refused: %@", swapError.localizedDescription)
+            noteDialFailure(after: swapError)
+            return ended(.swapFailed, route: route)
+        }
+        // MR-974: the new peer is not "Protected" until IT answers.
+        resetHandshakeProof()
+        // 4. Only the new peer's bytes prove it.
+        let probed = await awaitNewPeerHandshake()
+        return ended(probed == .newPeerHandshaked ? .newPeerHandshaked : .newPeerSilent, route: route)
+    }
+
+    /// The server answered the in-place request with a refusal or an error,
+    /// which the banner already says. The key the session rode is gone, so
+    /// the session ends here, as the disconnect-first path would have ended
+    /// after its own dial got the same answer; nothing is asked again.
+    private func stopAfterRefusedRedial() {
+        relayRecovery = nil
+        setActiveKeyId(nil)
+        vpnManager.disconnect()
+        resetSessionState()
+    }
+
+    /// The new peer answered: it is the session now, on the route the attempt
+    /// was for. The old key needs no release: the server removed it, which is
+    /// why the attempt ran.
+    private func commitRedial(_ target: RebuildTarget, config: VPNConnectionConfig, route: String?) {
+        switch target {
+        case .single(let server):
+            activeMultiHop = nil
+            connectedServerId = server.id
+            lastDialRelayHost = config.serverAddress
+        case .multiHop(let entry, let exit):
+            activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: route ?? "")
+            connectedServerId = entry.id
+        }
+        // MR-2373 (review of #674, N1): the 4th tunnel start. The session is
+        // the new key's now, dialled under the gate its own request read, and
+        // that gate is persisted with the new key, as at every other start.
+        setSessionShieldGate(config.dialedShieldGate, keyId: config.keyId)
+        applyUpdateAdvisory(config.clientUpdate)
+        deviceNotice = config.deviceNotice?.text == nil ? nil : config.deviceNotice
+        quantumActive = BirdoPQManager.shared.currentMode == .bilateral
+        // Real inbound bytes on the new peer: the breaker's streak is spent
+        // history (same rule as armKillSwitchAfterHandshake).
+        clearCircuitBreaker()
+        killSwitchSystem = vpnManager.killSwitchState
+        // A new key, so a new reap clock; its grace notice is its own.
+        lastHeartbeatOkAt = Date()
+        quotaGrace = nil
+        relayRecovery = nil
+        error = nil
     }
 
     // MARK: - Stats Timer
@@ -2637,4 +3395,12 @@ final class VpnViewModel: ObservableObject {
         statsTimer?.invalidate()
         heartbeatTimer?.invalidate()
     }
+}
+
+/// MR-2525: where the in-place request task of `attemptRedialInPlace` leaves
+/// its answer (main-actor isolated, so the task and the caller share it).
+@MainActor
+private final class RedialMint {
+    var config: VPNConnectionConfig?
+    var error: Error?
 }
