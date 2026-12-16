@@ -7,7 +7,7 @@ package app.birdo.vpn.service
  * tunnel, unconditionally, because Xray runs as a separate process whose
  * socket the app cannot protect(). Everything the app said went around the
  * tunnel with it: the heartbeat every minute (bearer token + key id), every
- * API call, the DoH lookups and opted-in crash reports, all from the user's
+ * API call and the DoH lookups, all from the user's
  * real IP — and for a Stealth user, TLS to api.birdo.app outside the Reality
  * disguise. These rules are what replaced that one line, so each is a unit
  * test instead of a device session:
@@ -39,10 +39,7 @@ internal object TunnelAppRules {
      * own API traffic still leaves outside the tunnel (it uses the bypass path,
      * with DoH, as before the overhaul). MR-953 F5 bounds it: that DoH never
      * falls back to the network's resolver while Stealth runs
-     * (DohResolver.resolveWith), and opted-in crash reports are held on the
-     * device, across a crash, until the app is inside a tunnel without Stealth
-     * or the user ends the session (CrashReporting.StealthHoldTransportGate).
-     * That covers the app's own API lookups and crash reports.
+     * (DohResolver.resolveWith). That covers the app's own API lookups.
      * Running Xray in-process with a protect callback remains the full fix.
      *
      * A persisted split-tunnel list can still name this app (the picker hides

@@ -66,73 +66,25 @@ class AppPreferencesTest {
         assertTrue(prefs.dnsFilteringEnabled)
     }
 
-    // ── Crash reports: OPT-IN (audit 2026-09-29, P1-6 / C-3) ─────────────
+    // ── Crash reports: the choice that 1.4.41 and earlier stored ─────────
 
     @Test
-    fun `crash reports are OFF on a device that never chose`() {
-        assertFalse(prefs.crashReportsEnabled)
-        verify(exactly = 1) { store.getBoolean("crash_reports_enabled", false) }
-    }
+    fun `the stored crash-report choice is forgotten`() {
+        every { store.contains("crash_reports_enabled") } returns true
+        every { editor.remove(any()) } returns editor
 
-    @Test
-    fun `opting in is durable and records when it happened`() {
-        val before = System.currentTimeMillis()
-        prefs.crashReportsEnabled = true
+        prefs.forgetCrashReportChoice()
 
-        verify(exactly = 1) { editor.putBoolean("crash_reports_enabled", true) }
-        verify(exactly = 1) {
-            editor.putLong("crash_reports_enabled_since", match { it >= before })
-        }
-        verify(exactly = 1) { editor.commit() }
-        verify(exactly = 0) { editor.apply() }
-    }
-
-    @Test
-    fun `re-affirming an existing opt-in keeps the original moment`() {
-        every { store.getBoolean("crash_reports_enabled", any()) } returns true
-        prefs.crashReportsEnabled = true
-        verify(exactly = 0) { editor.putLong("crash_reports_enabled_since", any()) }
-    }
-
-    @Test
-    fun `opting out forgets the opt-in moment`() {
-        every { store.getBoolean("crash_reports_enabled", any()) } returns true
-        prefs.crashReportsEnabled = false
-
-        verify(exactly = 1) { editor.putBoolean("crash_reports_enabled", false) }
+        verify(exactly = 1) { editor.remove("crash_reports_enabled") }
         verify(exactly = 1) { editor.remove("crash_reports_enabled_since") }
-    }
-
-    // ── MR-953 F5: crash reports held for a Stealth session ─────────────
-
-    @Test
-    fun `nothing is held on a device that never ran stealth`() {
-        assertFalse(prefs.crashReportsHeldForStealth)
-        verify(exactly = 1) { store.getBoolean("crash_reports_held_for_stealth", false) }
+        verify(exactly = 2) { editor.remove(any()) }
     }
 
     @Test
-    fun `a stored hold is read back as held`() {
-        every { store.getBoolean("crash_reports_held_for_stealth", any()) } returns true
-        assertTrue(prefs.crashReportsHeldForStealth)
-    }
-
-    /** A crash moments after Stealth starts must still find the hold on disk. */
-    @Test
-    fun `setting the hold is synchronous`() {
-        prefs.crashReportsHeldForStealth = true
-        verify(exactly = 1) { editor.putBoolean("crash_reports_held_for_stealth", true) }
-        verify(exactly = 1) { editor.commit() }
-        verify(exactly = 0) { editor.apply() }
-    }
-
-    /** A lost release only holds reports longer, so it does not block the caller. */
-    @Test
-    fun `releasing the hold is asynchronous`() {
-        prefs.crashReportsHeldForStealth = false
-        verify(exactly = 1) { editor.putBoolean("crash_reports_held_for_stealth", false) }
-        verify(exactly = 1) { editor.apply() }
-        verify(exactly = 0) { editor.commit() }
+    fun `a device without a stored choice is not written to`() {
+        every { store.contains(any()) } returns false
+        prefs.forgetCrashReportChoice()
+        verify(exactly = 0) { store.edit() }
     }
 
     // ── LIVE-PORT53: the port is no longer a setting ────────────────────
@@ -167,7 +119,7 @@ class AppPreferencesTest {
 
     @Test
     fun `the tamper reset rewrites the store AppPreferences owns, durably`() {
-        prefs.resetProtectedSettingsToSafeDefaults()
+        assertTrue(prefs.resetProtectedSettingsToSafeDefaults())
 
         // The safe defaults land in the store every getter here reads, and
         // with commit(): the tunnel that reads them may start right after.
@@ -175,5 +127,16 @@ class AppPreferencesTest {
         verify(exactly = 1) { editor.putBoolean("local_network_sharing", false) }
         verify(atLeast = 1) { editor.commit() }
         verify(exactly = 0) { editor.apply() }
+    }
+
+    /** The refused values are still there: a signature would make them the user's own at the next start. */
+    @Test
+    fun `a tamper reset that fails says so and signs nothing`() {
+        every { editor.remove(any()) } throws IllegalStateException("storage")
+
+        assertFalse(prefs.resetProtectedSettingsToSafeDefaults())
+
+        verify(exactly = 0) { editor.putString("settings_hmac_sha256", any()) }
+        verify(exactly = 0) { editor.commit() }
     }
 }

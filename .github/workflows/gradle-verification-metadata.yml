@@ -20,9 +20,10 @@ name: Gradle verification metadata
 # its own invocation: -PplayBuild=true flips BuildConfig.IS_PLAY_BUILD for
 # EVERY variant, and the unit tests assert the default build is not a Play
 # build (run 44216762860 ran them with it: 62 failed, then the worker OOMed).
-# aapt2 and the Kotlin/Native compiler (kotlin-native-prebuilt) are per-OS
-# artifacts, so the Windows job adds its own on top: a build there needs those
-# entries. It runs resource processing only. Lint and the unit tests resolve
+# aapt2 is a per-OS artifact (kotlin-native-prebuilt was one too, until
+# :shared dropped its Apple targets in MR-2858), so the Windows job adds its
+# own on top: a build there needs those entries. It runs resource processing
+# only. Lint and the unit tests resolve
 # no per-OS artifact on Linux, so a Windows run of them is expected to need
 # nothing more, but that is not exercised here (Windows minutes cost double);
 # a Windows build that does stop on a missing entry adds it with the local
@@ -68,9 +69,8 @@ name: Gradle verification metadata
 # checksum), and commit it as gradle/verification-metadata.xml. Do not answer a
 # verification failure with --dependency-verification off.
 #
-# The release flags (-PallowMissingSentryDsn=true and an all-zero signing
-# fingerprint) are safe here for the reason they are safe in android-ci.yml's
-# r8 job: nothing this workflow builds is uploaded, only the XML.
+# The release flag (an all-zero signing fingerprint) is safe here for the
+# reason it is safe in android-ci.yml's r8 job: nothing this workflow builds is uploaded, only the XML.
 
 # No `paths:` filter (MR-2437): a required check that never starts blocks the
 # merge. The list it held is in the `changes` job.
@@ -92,7 +92,6 @@ env:
   JAVA_VERSION: '17'
   JAVA_DISTRIBUTION: 'temurin'
   RELEASE_FLAGS: >-
-    -PallowMissingSentryDsn=true
     -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
 
 jobs:

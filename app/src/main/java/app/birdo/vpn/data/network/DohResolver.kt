@@ -347,7 +347,7 @@ object DohResolver {
         // A PINNER failure means the pin set no longer matches the live chain:
         // leak protection is off for every user on this build and only a
         // release can restore it. That is worth waking up for, in either mode
-        // (one call site: a fault code has one throttle bucket).
+        // (one call site: a fault code belongs to one place).
         val pinRejected = dohFailure is javax.net.ssl.SSLPeerUnverifiedException
         if (pinRejected) {
             FaultReporter.report(

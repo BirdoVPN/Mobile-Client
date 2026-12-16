@@ -92,7 +92,7 @@ class PaywallFeatureListTest {
     @Test
     fun `no paywall hard-codes the free plan's data allowance`() {
         val ios = literals(source("iosApp/iosApp/Views/SubscriptionView.swift"))
-        val gbLine = Regex("""\b\d+(\.\d+)?\s*GB monthly""", RegexOption.IGNORE_CASE)
+        val gbLine = Regex("""\b\d+(\.\d+)?\s*GB (monthly|of data a month)""", RegexOption.IGNORE_CASE)
         assertEquals("a GB figure is back on the iOS paywall", emptyList<String>(), ios.filter { gbLine.containsMatchIn(it) })
         assertTrue(source("iosApp/iosApp/Views/SubscriptionView.swift").contains("FreePlanCap.featureLine(gb: freeCapGb)"))
         val android = source("app/src/main/java/app/birdo/vpn/ui/screen/SubscriptionScreen.kt")
