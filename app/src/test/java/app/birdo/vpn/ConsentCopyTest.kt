@@ -68,45 +68,26 @@ class ConsentCopyTest {
         "Your email (or anonymous account number), plan, the devices you add, and your usage " +
             "totals. Full list: birdo.app/privacy."
 
-    // Second-pass #7 (option A): FaultReporter also sends non-fatal events when
-    // a feature fails, so the disclosure names error reports and never says
-    // "crash details" or "only".
-    private val crashReports =
-        "Off by default. If you turn this on, the app sends crash and error reports to Sentry " +
-            "so we can fix bugs: crashes, and errors when an app feature such as connecting or " +
-            "the kill switch fails, with the app and OS version and device model. No account " +
-            "details, IP address or browsing data. Change it any time in Settings."
-
     @Test
     fun `android consent items use the approved wording`() {
         assertEquals(noActivityLogs, androidStrings["consent_no_logs_desc"])
         assertEquals(accountHolds, androidStrings["consent_minimal_data_desc"])
-        assertEquals(crashReports, androidStrings["consent_crash_reports_desc"])
     }
 
     /**
-     * Owner 2026-11-07: the Settings toggle carries one short line in the
-     * owner's words, the same on Desktop. The full disclosure is said where
-     * the user opts in (the consent text above, which still names error
-     * reports and Settings). Second-pass #7: never "crash details only".
+     * The app sends no crash reports since the reporter was removed, so no
+     * screen offers or describes them. Nobody is asked to consent again: the
+     * statements of the consent screen did not change otherwise.
      */
     @Test
-    fun `the Settings crash-report toggle carries one short line and the disclosure stays on the consent screen`() {
-        val line = "Sends crash and error reports to Sentry. Off by default."
-        assertEquals("Crash Reports", androidStrings["settings_crash_reports"])
-        assertEquals(line, androidStrings["settings_crash_reports_desc"])
-        assertFalse(line.contains("only", ignoreCase = true))
-
-        val settings = source("app/src/main/java/app/birdo/vpn/ui/screen/SettingsScreen.kt")
-        val tag = settings.indexOf("testTag = TestTags.CRASH_REPORTS_TOGGLE")
-        assertTrue("the crash-report toggle is missing from SettingsScreen.kt", tag > 0)
-        val call = settings.substring(settings.lastIndexOf("SettingsToggle(", tag), tag)
-        assertTrue(call.contains("title = stringResource(R.string.settings_crash_reports)"))
-        assertTrue(call.contains("description = stringResource(R.string.settings_crash_reports_desc)"))
-
-        val consent = androidStrings["consent_crash_reports_desc"].orEmpty()
-        assertTrue(consent.contains("crash and error reports"))
-        assertTrue(consent.contains("Change it any time in Settings."))
+    fun `no Android screen offers or describes crash reports`() {
+        val offers = androidStrings.filter { (name, value) ->
+            name.contains("crash", ignoreCase = true) || value.contains("crash", ignoreCase = true) ||
+                value.contains("sentry", ignoreCase = true) || value.contains("error report", ignoreCase = true)
+        }
+        assertEquals(emptyMap<String, String>(), offers)
+        val prefs = source("app/src/main/java/app/birdo/vpn/data/preferences/AppPreferences.kt")
+        assertTrue("the consent version moved: every user would be asked again", prefs.contains("CURRENT_CONSENT_VERSION = 2"))
     }
 
     @Test

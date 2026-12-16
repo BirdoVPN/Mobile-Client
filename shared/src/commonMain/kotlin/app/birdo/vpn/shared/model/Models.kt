@@ -209,6 +209,19 @@ data class UserProfile(
      * credential: never log it, never put it in a crash report.
      */
     val accountNumber: String? = null,
+    /**
+     * MR-3030: the dates of the account's WEBSITE subscription (birdo-web,
+     * backend/src/payments/billing-dates.ts), never of a store one. All four
+     * are null from an older server. This one is the next charge while the
+     * plan renews, and the end of access, credit included, once
+     * [cancelAtPeriodEnd] is set.
+     */
+    val nextBillingDate: String? = null,
+    val cancelAtPeriodEnd: Boolean? = null,
+    /** Only while it renews with credit: how many days run after the paid period. */
+    val creditDays: Int? = null,
+    /** Only while it renews with credit: when access ends if nothing is paid again. */
+    val accessUntil: String? = null,
 ) {
     /** Leaves out [email] and [accountNumber]: either can carry an anonymous account's credential. */
     override fun toString(): String =

@@ -74,8 +74,8 @@ NOT_EXPECTED_TO_MATCH_YET = (
     "stripped/armeabi-v7a/libxray.so", "stripped/x86/libxray.so",
 )
 NOT_EXPECTED_WHY = (
-    "APK and AAB: never compared with an unsigned build of the same commit, and "
-    "SENTRY_DSN (a CI secret) and R8 change classes.dex; libxray.so armeabi-v7a and "
+    "APK and AAB: never compared with an unsigned build of the same commit, and no "
+    "second machine has reproduced R8's classes.dex; libxray.so armeabi-v7a and "
     "x86: built from source with the NDK clang (cgo), no rebuild has matched them yet"
 )
 

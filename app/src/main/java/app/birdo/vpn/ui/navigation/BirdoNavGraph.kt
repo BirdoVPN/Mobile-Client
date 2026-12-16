@@ -491,14 +491,10 @@ fun BirdoNavGraph(
                 AdaptiveContainer {
                     val consentContext = androidx.compose.ui.platform.LocalContext.current
                     ConsentScreen(
-                        onAccept = { crashReportsEnabled ->
+                        onAccept = {
                             appPreferences.hasAcceptedPrivacyPolicy = true
                             appPreferences.acceptedConsentVersion = AppPreferences.CURRENT_CONSENT_VERSION
                             appPreferences.privacyConsentTimestamp = System.currentTimeMillis()
-                            // The optional crash-report choice. Persisted, then
-                            // applied by BirdoApp: the SDK starts only if the
-                            // user switched it on, and stays off otherwise.
-                            settingsViewModel.setCrashReports(crashReportsEnabled)
                             hasConsented = true
                             // Everything the view models hold back until
                             // consent (audit D-12, A2-028): the two public
@@ -668,7 +664,11 @@ fun BirdoNavGraph(
                     val context = LocalContext.current
                     // Refresh subscription whenever the Profile tab gains focus so the
                     // displayed plan is always current (no stale RECON → SOVEREIGN flicker).
-                    LaunchedEffect(Unit) { vpnViewModel.fetchSubscription() }
+                    // The profile has the website subscription's dates (MR-3030).
+                    LaunchedEffect(Unit) {
+                        vpnViewModel.fetchSubscription()
+                        authViewModel.refreshProfile()
+                    }
                     ProfileScreen(
                         user = authState.user,
                         subscription = vpnState.subscription,
@@ -833,7 +833,6 @@ fun BirdoNavGraph(
                     ) == true
                     SettingsScreen(
                         state = settingsState,
-                        onDismissSettingsResetNotice = { settingsViewModel.dismissSettingsResetNotice() },
                         onAutoConnectChange = { settingsViewModel.setAutoConnect(it) },
                         onNotificationsChange = { settingsViewModel.setNotifications(it) },
                         onShowIpInNotificationChange = { settingsViewModel.setShowIpInNotification(it) },
@@ -860,7 +859,6 @@ fun BirdoNavGraph(
                         onKillSwitchChange = { settingsViewModel.setKillSwitch(it) },
                         onBiometricLockChange = { settingsViewModel.setBiometricLock(it) },
                         onThemeModeChange = { settingsViewModel.setThemeMode(it) },
-                        onCrashReportsChange = { settingsViewModel.setCrashReports(it) },
                         onOpenLicenses = { navController.navigate(Screen.Licenses.route) },
                         portForwardUnlocked = portForwardEntitled,
                         quantumUnlocked = true,

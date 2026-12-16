@@ -55,52 +55,19 @@ class AppPreferences @Inject constructor(
      * An acceptance of an older version does not count. Version 1 (every build
      * up to 1.4.31) described "RAM-only volatile infrastructure" and "no
      * connection timestamps or IP addresses logged", asked for the privacy
-     * policy only, never mentioned the Terms or the minimum age, and had no
-     * crash-report choice. Users who accepted that text are shown the corrected
-     * screen once, and make the crash-report choice for themselves (audit
-     * 2026-09-29, P0-1 / B-1 / B-13 / P1-6).
+     * policy only and never mentioned the Terms or the minimum age. Users who
+     * accepted that text are shown the corrected screen once (audit
+     * 2026-09-29, P0-1 / B-1 / B-13). Version 2 also offered crash reports; the
+     * reporter is gone, and nobody is asked again for that.
      */
     val hasAcceptedCurrentConsent: Boolean
         get() = hasAcceptedPrivacyPolicy && acceptedConsentVersion >= CURRENT_CONSENT_VERSION
 
-    // ── Crash reports (Sentry) — OPT-IN ──────────────────────────
-    /**
-     * Whether the user has chosen to send crash reports. OFF by default, and
-     * nothing turns it on except the user: the toggle on the consent screen or
-     * the one in Settings. BirdoApp.applyCrashReportingConsent() starts the SDK
-     * only while this is true and closes it the moment it is false.
-     *
-     * Until 1.4.31 Sentry started in Application.onCreate for every release
-     * build, with release-health sessions on, before the consent screen was
-     * even drawn and with no way to turn it off (audit 2026-09-29, P1-6 / C-3 /
-     * D-12). Defaulting this to false is what makes an upgraded install go
-     * quiet until its owner says otherwise.
-     *
-     * commit() so a choice made immediately before the SDK starts (or stops) is
-     * durable first. Not HMAC-protected: a forged value can only switch crash
-     * reporting on for the device it is on, which is exactly what the user can
-     * already do from Settings, and a new protected key would force a
-     * signature migration for every installed user.
-     */
-    var crashReportsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_CRASH_REPORTS, false)
-        set(value) {
-            val wasOn = crashReportsEnabled
-            prefs.edit(commit = true) {
-                putBoolean(KEY_CRASH_REPORTS, value)
-                // The moment of opt-in, kept so BirdoApp's beforeSend can drop
-                // anything that HAPPENED before it — the SDK reads historical
-                // ANRs from the OS on its first start, and those predate the
-                // user's consent. Re-affirming an existing opt-in keeps the
-                // original moment; opting out forgets it.
-                if (value && !wasOn) putLong(KEY_CRASH_REPORTS_SINCE, System.currentTimeMillis())
-                if (!value) remove(KEY_CRASH_REPORTS_SINCE)
-            }
-        }
-
-    /** Epoch millis of the current opt-in, or 0 when crash reports are off. */
-    val crashReportsEnabledSince: Long
-        get() = prefs.getLong(KEY_CRASH_REPORTS_SINCE, 0L)
+    /** The choice about crash reports that earlier versions stored; the app sends none any more. */
+    fun forgetCrashReportChoice() {
+        if (!prefs.contains(KEY_CRASH_REPORTS) && !prefs.contains(KEY_CRASH_REPORTS_SINCE)) return
+        prefs.edit { remove(KEY_CRASH_REPORTS).remove(KEY_CRASH_REPORTS_SINCE) }
+    }
 
     // ── Auto-Connect ─────────────────────────────────────────────
     var autoConnect: Boolean
@@ -381,17 +348,49 @@ class AppPreferences @Inject constructor(
      * name and call SettingsHmac itself, a second owner of the store that
      * this class could not see (P1-dk-dead-lastserver-verifyintegrity).
      */
-    fun verifyIntegrity(): Boolean = SettingsHmac.verify(prefs)
+    fun verifyIntegrity(): Boolean {
+        // The activity can be made anew in the process that made the change. It
+        // was verified before that change; only the new signature is missing.
+        if (settingsUnsigned) {
+            signSettings()
+            return true
+        }
+        return SettingsHmac.verify(prefs)
+    }
 
     /**
      * The tamper response: every HMAC-protected setting back to its safe
-     * default, re-signed ([SettingsHmac.resetToSafeDefaults]). Run when
+     * default ([SettingsHmac.resetToSafeDefaults]), re-signed. Run when
      * [verifyIntegrity] says false.
+     *
+     * @return false when the reset failed: the refused values are still in
+     *   force, and not signed.
      */
-    fun resetProtectedSettingsToSafeDefaults() = SettingsHmac.resetToSafeDefaults(prefs)
+    fun resetProtectedSettingsToSafeDefaults(): Boolean {
+        if (!SettingsHmac.resetToSafeDefaults(prefs)) return false
+        signSettings()
+        return true
+    }
+
+    /**
+     * The user's last change is stored, but its signature failed (MR-1007).
+     *
+     * In memory only, and that is the point: this process knows that it made
+     * the change itself. The same mark in the file would let whoever can write
+     * the file ask for a signature under any values.
+     */
+    @Volatile
+    private var settingsUnsigned = false
 
     /** Re-sign settings HMAC after a protected setting changes. */
-    private fun signSettings() = SettingsHmac.sign(prefs)
+    private fun signSettings() {
+        settingsUnsigned = !SettingsHmac.sign(prefs)
+    }
+
+    /** One more try for a signature that failed. Run when the app leaves the screen. */
+    fun signSettingsAgainIfNeeded() {
+        if (settingsUnsigned) signSettings()
+    }
 
     // ── Last Connected Server ────────────────────────────────────
     var lastServerId: String?
@@ -470,10 +469,11 @@ class AppPreferences @Inject constructor(
 
     /**
      * The settings-integrity check reset the protected settings (kill switch,
-     * custom DNS, split tunnel) to safe defaults. Settings says so once; the
-     * reset used to be silent, which reads as the app forgetting settings
-     * (A2-047). Deliberately NOT a protected key: it describes the reset and
-     * must survive the re-sign that follows it.
+     * custom DNS, split tunnel) to safe defaults, and the user has not been
+     * told yet. The app says so once, wherever it opens; the reset used to be
+     * silent, which reads as the app forgetting settings (A2-047). Deliberately
+     * NOT a protected key: it describes the reset and must survive the re-sign
+     * that follows it.
      */
     var settingsResetNoticePending: Boolean
         get() = prefs.getBoolean(KEY_SETTINGS_RESET_NOTICE, false)
