@@ -12,7 +12,6 @@ import app.birdo.vpn.security.LegacyEncryptedPrefsLeftover
 import app.birdo.vpn.security.LegacyLeftover
 import app.birdo.vpn.security.SecureStore
 import dagger.hilt.android.qualifiers.ApplicationContext
-import io.sentry.Sentry
 import org.json.JSONObject
 import java.io.File
 import javax.inject.Inject
@@ -118,7 +117,6 @@ class TokenManager @VisibleForTesting internal constructor(
                 backend.open()
             } catch (e2: Exception) {
                 Log.e(TAG, "Recovery failed — using empty in-memory store (user must re-login)", e2)
-                Sentry.captureException(e2)
                 usingInsecureFallback = true
                 // F-15: never fall back to plaintext SharedPreferences. A
                 // WireGuard private key in plaintext XML is unacceptable; an

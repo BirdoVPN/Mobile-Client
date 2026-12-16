@@ -7,7 +7,7 @@ package app.birdo.vpn.service
  * tunnel, unconditionally, because Xray runs as a separate process whose
  * socket the app cannot protect(). Everything the app said went around the
  * tunnel with it: the heartbeat every minute (bearer token + key id), every
- * API call, the DoH lookups and opted-in crash reports, all from the user's
+ * API call and the DoH lookups, all from the user's
  * real IP — and for a Stealth user, TLS to api.birdo.app outside the Reality
  * disguise. These rules are what replaced that one line, so each is a unit
  * test instead of a device session:

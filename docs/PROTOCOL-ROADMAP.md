@@ -134,5 +134,5 @@ not internal effort.
    step is idempotent on re-runs since 2026-09-13: a DUPLICATE for our own
    CFBundleVersion is treated as already uploaded.)
 3. *F-Droid distribution* — **shipped.** `fdroid.yml` builds and indexes the
-   repo (`fdroid/config.yml`, `fdroid/metadata/app.birdo.vpn.yml`); the F-Droid
-   flavour omits Sentry.
+   repo (`fdroid/config.yml`, `fdroid/metadata/app.birdo.vpn.yml`); it serves
+   the same APK as the GitHub release.

@@ -731,11 +731,10 @@ class BirdoPqManagerTest {
     }
 
     /**
-     * What the count puts in the diagnostics (the opt-in crash reports): the
-     * code under the quantum path and one fixed sentence, the same for every
-     * reply, with no throwable. Nothing from the reply (key, ciphertext,
-     * nonce, PSK), no digit, nothing about a server or an account: what the
-     * reports add up to is a number per code, and nothing else.
+     * What a reply without a tag puts in a debug build's log: the code under the
+     * quantum path and one fixed sentence, the same for every reply, with no
+     * throwable. Nothing from the reply (key, ciphertext, nonce, PSK), no digit,
+     * nothing about a server or an account.
      */
     @Test
     fun `the no-tag count carries its code and a fixed sentence, nothing from the reply`() = runTest {

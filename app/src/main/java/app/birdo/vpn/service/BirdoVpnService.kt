@@ -426,14 +426,12 @@ class BirdoVpnService : VpnService() {
             _stateFlow.value = newState
             // Drift guard. There are ~19 places that publish a VpnState.Error
             // and there will be more; requiring each new one to remember a
-            // report call is exactly the shape of bug that put us here. A
-            // breadcrumb is unconditional, costs a ring-buffer slot and never
-            // a network request, and rides along on whatever event
-            // FaultReporter.report does raise — so an error branch nobody
-            // wired up still leaves a trace in the report next to it.
-            // Deliberately NOT an event: "connection timed out" and "network
-            // is blocking the VPN" are routine, and burying the engine
-            // failures under them would undo the point of reporting at all.
+            // report call is exactly the shape of bug that put us here. This
+            // line is unconditional, so an error branch nobody wired up still
+            // leaves a trace in a debug build's log. Deliberately NOT a
+            // report: "connection timed out" and "network is blocking the VPN"
+            // are routine, and burying the engine failures under them would
+            // undo the point of naming those.
             if (newState is VpnState.Error) {
                 FaultReporter.trail(FaultReporter.PATH_CONNECT, "state=Error: ${newState.message}")
             }
@@ -1204,9 +1202,9 @@ class BirdoVpnService : VpnService() {
         isKillSwitchEnabled = true
         if (notArmed(activateKillSwitch())) {
             // Silent failure of a security control is worse than a loud one:
-            // the user believes they are fail-closed and they are not.
-            // "Loud" has to mean loud to the OPERATOR too — Log.e is
-            // stripped from release builds, so this reports.
+            // the user believes they are fail-closed and they are not. The
+            // user is told below (publishKillSwitchFailure); the report names
+            // the failure in a debug build's log.
             FaultReporter.report(
                 FaultReporter.PATH_KILL_SWITCH,
                 "kill_switch_rearm_failed_restart",

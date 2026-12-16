@@ -80,8 +80,8 @@ WIREGUARD_CLASS = "Lcom/wireguard/android/backend/GoBackend;"
 WIREGUARD_METHODS = ("wgTurnOn", "wgTurnOff", "wgGetSocketV4", "wgGetSocketV6", "wgGetConfig")
 
 # RosenpassNative: seven @JvmStatic external fun, bound by JNI name mangling.
-# nativeImplName / nativeCpuFeatures are the crash-attribution exports (Sentry
-# tags birdo.pq.impl and cpu.*); losing them is silent -- the load path
+# nativeImplName / nativeCpuFeatures name the implementation and the CPU in a
+# debug build's log; losing them is silent -- the load path
 # catches the UnsatisfiedLinkError and logs one warning.
 ROSENPASS_CLASS = "Lapp/birdo/vpn/service/RosenpassNative;"
 ROSENPASS_NATIVE_METHODS = (

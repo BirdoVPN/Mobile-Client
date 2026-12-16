@@ -108,8 +108,8 @@ class GuardTest(unittest.TestCase):
                 self.refused("may write only the certificate fingerprint to GITHUB_ENV")
 
     def test_a_password_in_the_job_env(self) -> None:
-        self.change("      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}\n",
-                    "      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}\n"
+        self.change('      GRADLE_RETRY_WAITS: "300 600"\n',
+                    '      GRADLE_RETRY_WAITS: "300 600"\n'
                     "      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}\n")
         self.refused("but another line names one: `RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}`")
 

@@ -135,7 +135,7 @@ object RosenpassNative {
                 // and which ML-KEM implementation this .so was built with.
                 // The 1.3.25..1.4.25 SIGILL (FEAT_SHA3 opcodes in a library
                 // with no runtime dispatch) took three investigations to
-                // attribute because no report carried this. Read-only, no
+                // attribute because nothing recorded this. Read-only, no
                 // self-test: a SIGILL here would only move the crash to
                 // library load. Failure to read is logged, never thrown --
                 // this is a load path.
@@ -186,9 +186,8 @@ object RosenpassNative {
      * `"mlkem1024-rustcrypto"` (RustCrypto's pure-Rust `ml-kem`, exact-pinned
      * -- see the decision record in `native/rosenpass-jni/Cargo.toml`). It was
      * `"mlkem1024-clean"` (PQClean's portable CLEAN C) up to 1.4.28, which is
-     * how a native crash report is attributed to one implementation or the
-     * other. Tagged on Sentry as `birdo.pq.impl`. A build-time fact, not a
-     * probe.
+     * how a native crash is attributed to one implementation or the other. A
+     * build-time fact, not a probe.
      */
     @JvmStatic
     external fun nativeImplName(): String
