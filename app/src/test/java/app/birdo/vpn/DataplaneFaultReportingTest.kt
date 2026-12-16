@@ -1,33 +1,25 @@
 package app.birdo.vpn
 
 import app.birdo.vpn.utils.FaultReporter
-import io.sentry.Sentry
-import io.sentry.SentryEvent
-import io.sentry.SentryLevel
-import io.sentry.SentryOptions
-import io.sentry.transport.NoOpTransport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Before
 import org.junit.Test
 import java.io.File
 
 /**
- * Regression pins for issue "every failure on the connect, kill-switch and
- * native-integrity paths is reported to nobody".
+ * Every failure on the connect, kill-switch and native-integrity paths goes
+ * through FaultReporter, under a code of its own.
  *
- * The defect was not a wrong line of code — it was an ABSENCE. `Log.e` is
- * stripped from release builds by `-assumenosideeffects` in
- * app/proguard-rules.pro, and `Sentry` was called from exactly one place in the
- * whole app (TokenManager), so on the shipped artifact a wg-go failure or a
- * kill switch that refused to arm produced nothing at all: no crash, no log
- * line, no event. The operator's first signal was a user writing in.
+ * These pins began with a defect that was an ABSENCE: a wg-go failure or a kill
+ * switch that refused to arm named itself nowhere. An absence cannot be caught
+ * by a behavioural test on the code that is missing, so these are structural
+ * scans of the REAL shipped sources — the same technique PrivacyBoundaryTest
+ * uses. They fail the build when a data-plane failure has no code.
  *
- * An absence cannot be caught by a behavioural test on the code that is
- * missing, so these are structural scans of the REAL shipped sources — the same
- * technique PrivacyBoundaryTest uses. They fail the build when a future change
- * puts a data-plane failure back on a channel that R8 deletes.
+ * Until 1.4.41 the reporter also sent the codes to Sentry, for users who had
+ * switched that on. The app sends no reports any more: a debug build logs them,
+ * a release build does nothing (FaultReporterTest, CrashReporterOffTest).
  *
  * Two rounds. The first closed the file the finding cited (WgNative) and the
  * kill-switch root. An adversarial review then showed the finding AS STATED
@@ -397,9 +389,6 @@ class DataplaneFaultReportingTest {
             )
         }
     }
-
-    @Before
-    fun clearThrottle() = FaultReporter.resetThrottleForTest()
 
     // ── The JNI bridges ───────────────────────────────────────────────────
 
@@ -1082,12 +1071,11 @@ class DataplaneFaultReportingTest {
     // ── The invariant behind all of the above ─────────────────────────────
 
     /**
-     * On the shipped artifact a bare `Log.e` is not a quieter channel, it is
-     * no channel. Error severity means FaultReporter.report (which does its
-     * own Log.e for debug builds); a routine outcome is Log.w plus the
-     * breadcrumb the state funnels leave. This is the rule every per-code pin
-     * above is an instance of, and it is what stops the NEXT silent branch —
-     * the one nobody has thought to pin.
+     * Error severity means FaultReporter.report, which names the failure by a
+     * code and does its own Log.e; a routine outcome is Log.w plus the line the
+     * state funnels leave. This is the rule every per-code pin above is an
+     * instance of, and it is what stops the NEXT nameless branch — the one
+     * nobody has thought to pin.
      *
      * Scoped to the whole of app/src/main, NOT to [dataPlaneFiles]. When this
      * scan owned only a nine-file list, a file could stay silent simply by not
@@ -1107,15 +1095,12 @@ class DataplaneFaultReportingTest {
         // about a file that no longer logs.
         val allowed = mapOf(
             "app/src/main/java/app/birdo/vpn/utils/FaultReporter.kt" to
-                "the reporter's own line — what every other error routes THROUGH; it is the " +
-                    "convenience half, and the Sentry capture below it is the signal half",
+                "the reporter's own line — what every other error routes THROUGH",
             "app/src/main/java/app/birdo/vpn/BirdoApp.kt" to
-                "Sentry and Play Billing initialisation: FaultReporter cannot report that " +
-                    "Sentry itself failed to initialise, and billing is not a data-plane path",
+                "Play Billing initialisation: billing is not a data-plane path",
             "app/src/main/java/app/birdo/vpn/data/auth/TokenManager.kt" to
                 "the auth / Keystore-recovery path — a different finding, deliberately not " +
-                    "reworked here. TokenManager is the one file that already talks to Sentry " +
-                    "directly. Named so this is a DISCLOSED exclusion, not an invisible one",
+                    "reworked here. Named so this is a DISCLOSED exclusion, not an invisible one",
         )
         var logCalls = 0
         val offenders = mutableListOf<String>()
@@ -1145,10 +1130,9 @@ class DataplaneFaultReportingTest {
         }
         assertTrue("found only $logCalls Log calls under app/src/main — the scan is vacuous", logCalls >= 40)
         assertEquals(
-            "android.util.Log.e/wtf outside the named exceptions. R8 deletes it from the " +
-                "release build (-assumenosideeffects in proguard-rules.pro), so on the artifact " +
-                "users run it reports to NOBODY. If it is an error, call FaultReporter.report " +
-                "(it logs too); if it is a routine outcome, Log.w it and let the VpnState.Error " +
+            "android.util.Log.e/wtf outside the named exceptions. If it is an error, give it a " +
+                "code and call FaultReporter.report (it logs too); if it is a routine outcome, " +
+                "Log.w it and let the VpnState.Error " +
                 "breadcrumb carry it; if it genuinely cannot use the reporter, add it to " +
                 "`allowed` above WITH the reason. Offending: $offenders",
             emptyList<String>(),
@@ -1164,8 +1148,7 @@ class DataplaneFaultReportingTest {
     }
 
     /**
-     * A duplicated code means two failures share one throttle bucket, so the
-     * second is muted for five minutes by the first — silently. And a call the
+     * A duplicated code means two failures read as one in the log. And a call the
      * scanner cannot parse is a code it cannot check: every report call site
      * must be spelled `FaultReporter.report(FaultReporter.PATH_x, "literal"`,
      * so the count of call sites and the count of scannable codes must agree.
@@ -1200,15 +1183,15 @@ class DataplaneFaultReportingTest {
         )
         val duplicates = codes.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
         assertEquals(
-            "duplicate fault codes share a throttle bucket and mute each other: $duplicates",
+            "two failures with one fault code cannot be told apart: $duplicates",
             emptySet<String>(),
             duplicates,
         )
     }
 
     /**
-     * The scrubber is the backstop, not the plan: no report may interpolate an
-     * endpoint, a path or key material into its message in the first place.
+     * No report may interpolate an endpoint, a path or key material into its
+     * message: a debug build writes it to logcat.
      */
     @Test
     fun `report messages never interpolate an endpoint, a path or key material`() {
@@ -1225,156 +1208,22 @@ class DataplaneFaultReportingTest {
                 forbidden.find(call)?.let { "${file.name}: ${it.value} in ${call.take(160).replace('\n', ' ')}" }
             }.toList()
         }
-        assertEquals("a report interpolates a value that must never leave the device: $offenders", emptyList<String>(), offenders)
+        assertEquals("a report interpolates a value that belongs in no log: $offenders", emptyList<String>(), offenders)
     }
 
-    // The invariant that keeps this whole channel alive in a release build —
-    // `-assumenosideeffects` must name android.util.Log and NOTHING else, since
-    // adding io.sentry there would delete the reporter silently (R8 does not
-    // report what it removed) — is already pinned by
-    // PrivacyBoundaryTest.`sentry is never added to the proguard strip list`
-    // (P6-CLI-SENTRY-01). Not duplicated here on purpose: two copies of one pin
-    // is how the pair drifts apart. If that test moves, this comment is the
-    // pointer to follow.
-
-    // ── Throttle behaviour ───────────────────────────────────────────────
-
-    @Test
-    fun `the first occurrence of a fault code always sends`() {
-        assertTrue(FaultReporter.shouldSend("test_code_first"))
-    }
-
-    @Test
-    fun `a repeat inside the window is throttled, and codes do not share a bucket`() {
-        assertTrue(FaultReporter.shouldSend("test_code_a"))
-        // The polling loops (socket protect, stall detection) call into the
-        // reporter every cycle while a fault lasts; without this the quota is
-        // gone in minutes.
-        assertFalse(FaultReporter.shouldSend("test_code_a"))
-        assertFalse(FaultReporter.shouldSend("test_code_a"))
-        // A DIFFERENT failure must not be muted by an unrelated one — that
-        // would turn the throttle into a single-event-per-process reporter.
-        assertTrue(FaultReporter.shouldSend("test_code_b"))
-        assertFalse(FaultReporter.shouldSend("test_code_b"))
-        assertFalse(FaultReporter.shouldSend("test_code_a"))
-    }
-
-    /**
-     * Unit tests never initialise Sentry, which is the real disabled state — the
-     * one a release build is in between process start and SentryAndroid.init,
-     * and permanently when the DSN is blank. A capture that is a no-op must not
-     * spend the throttle window, or the first REAL occurrence after init is
-     * muted for five minutes.
-     */
-    @Test
-    fun `report does not consume the throttle window while Sentry is disabled`() {
-        FaultReporter.report(FaultReporter.PATH_CONNECT, "test_code_disabled", "message")
-        assertTrue(FaultReporter.shouldSend("test_code_disabled"))
-    }
-
-    /**
-     * Breadcrumbs are never throttled against quota, but a reconnect loop
-     * publishing the same VpnState.Error every few seconds would evict the
-     * auto-instrumented crumbs from the 100-slot ring buffer — the context the
-     * breadcrumb exists to preserve. Identical crumbs collapse; distinct ones,
-     * and the same text on a different path, do not.
-     */
-    @Test
-    fun `identical breadcrumbs inside the window are collapsed, distinct ones are not`() {
-        assertTrue(FaultReporter.shouldTrail("connect", "state=Error: timed out"))
-        assertFalse(FaultReporter.shouldTrail("connect", "state=Error: timed out"))
-        assertTrue(FaultReporter.shouldTrail("connect", "state=Error: no handshake"))
-        assertTrue(FaultReporter.shouldTrail("tunnel", "state=Error: timed out"))
-        assertFalse(FaultReporter.shouldTrail("tunnel", "state=Error: timed out"))
-    }
+    // That release builds strip the log, and nothing else, is pinned by
+    // PrivacyBoundaryTest.`release builds strip the Android log and no other class`.
 
     /** The reporter runs inside catch blocks; it may never throw. */
     @Test
-    fun `report and trail are safe when Sentry was never initialised`() {
-        // Unit tests never call SentryAndroid.init, which is the same state a
-        // debug build is in (initSentry returns early) — so this is the real
-        // uninitialised path, not a mock of it.
-        FaultReporter.report(FaultReporter.PATH_CONNECT, "test_code_no_sentry", "message")
+    fun `report and trail never throw`() {
+        FaultReporter.report(FaultReporter.PATH_CONNECT, "test_code", "message")
         FaultReporter.report(
             FaultReporter.PATH_KILL_SWITCH,
-            "test_code_no_sentry_throwable",
+            "test_code_throwable",
             "message",
             IllegalStateException("boom"),
         )
         FaultReporter.trail(FaultReporter.PATH_TUNNEL, "message")
-    }
-
-    /**
-     * The enabled half of the throttle test above, and the only test that
-     * exercises the channel END TO END against the real SDK: with Sentry
-     * enabled, one report is one event carrying the two tags a fleet-wide
-     * regression is filtered on, the throwable (with `exceptions` already
-     * populated — the field BirdoApp's scrubber walks), and the breadcrumb
-     * trail() left before it; a repeat inside the window is not a second
-     * event; a different code is; and closing Sentry returns the reporter to
-     * the no-op state. A no-op transport and a beforeSend that captures and
-     * DROPS every event mean nothing leaves the JVM.
-     */
-    @Test
-    fun `with Sentry enabled a report is one tagged event and a repeat is throttled`() {
-        val captured = mutableListOf<SentryEvent>()
-        Sentry.init { options ->
-            options.dsn = "https://examplePublicKey@o0.ingest.sentry.io/0"
-            options.isEnableUncaughtExceptionHandler = false
-            options.isEnableShutdownHook = false
-            options.isEnableBackpressureHandling = false
-            options.isAttachServerName = false
-            options.setTransportFactory { _, _ -> NoOpTransport.getInstance() }
-            options.beforeSend = SentryOptions.BeforeSendCallback { event, _ ->
-                captured += event
-                null // captured for assertion, never sent
-            }
-        }
-        try {
-            assertTrue("Sentry.init did not enable the SDK — this test would be vacuous", Sentry.isEnabled())
-
-            FaultReporter.trail(FaultReporter.PATH_TUNNEL, "context crumb")
-            FaultReporter.report(
-                FaultReporter.PATH_CONNECT,
-                "test_code_enabled",
-                "engine failed",
-                IllegalStateException("boom"),
-            )
-            assertEquals("one report must raise exactly one event", 1, captured.size)
-            val event = captured[0]
-            assertEquals("connect", event.getTag("birdo.path"))
-            assertEquals("test_code_enabled", event.getTag("birdo.fault"))
-            assertEquals(SentryLevel.ERROR, event.level)
-            assertTrue(
-                "the message must carry the code so events group on it when there is no throwable",
-                event.message?.formatted?.contains("test_code_enabled") == true,
-            )
-            assertTrue(
-                "the throwable must reach the event so Sentry groups on its stack",
-                event.throwable is IllegalStateException,
-            )
-            assertTrue(
-                "exceptions must be populated before beforeSend, or the scrubber cannot walk them",
-                !event.exceptions.isNullOrEmpty(),
-            )
-            assertTrue(
-                "the breadcrumb trail() left must ride along on the event that follows it",
-                event.breadcrumbs?.any { it.category == "birdo.tunnel" } == true,
-            )
-
-            // The window is spent now — and only now — that a capture happened.
-            FaultReporter.report(FaultReporter.PATH_CONNECT, "test_code_enabled", "engine failed again")
-            assertEquals("a repeat inside the window must not be a second event", 1, captured.size)
-            FaultReporter.report(FaultReporter.PATH_KILL_SWITCH, "test_code_enabled_other", "different fault")
-            assertEquals("a different code must not be muted by the first", 2, captured.size)
-            assertEquals("kill-switch", captured[1].getTag("birdo.path"))
-        } finally {
-            Sentry.close()
-        }
-        assertFalse("Sentry.close() must return the SDK to the disabled state", Sentry.isEnabled())
-        // ...and the reporter to costing nothing: no event, no window spent.
-        FaultReporter.report(FaultReporter.PATH_CONNECT, "test_code_after_close", "message")
-        assertEquals(2, captured.size)
-        assertTrue(FaultReporter.shouldSend("test_code_after_close"))
     }
 }

@@ -166,10 +166,10 @@ Attribution for the next incident: `nativeCpuFeatures()` returns
 a crash report is attributed to one implementation or the other — see
 `pq_impl_name_matches_linked_crate`). The iOS twin exports the same value as
 `birdo_pq_impl_name()`, which `BirdoPQManager.implementationName` reads and
-logs at first use — iOS has no crash reporter yet, so it is not attached to
-crash metadata the way Android's is; it is the value one would attach. `CpuFeatures.kt` logs one line at library load and tags
-Sentry (`cpu.sha3=true|false` etc., `birdo.pq.impl`, `birdo.abi`). The triage
-runbook is in [`docs/SENTRY-SETUP.md` § 7a](../docs/SENTRY-SETUP.md).
+logs at first use. Neither app sends crash reports, so on both platforms the
+value is in the log only: `CpuFeatures.kt` logs one line at library load, in a
+debug build (`abi=... features=... pq.impl=...`). The triage runbook is in
+[`docs/CRASH-RUNBOOK.md`](../docs/CRASH-RUNBOOK.md).
 
 Running the gate locally needs a disassembler that knows every Android ELF
 machine: the NDK's `llvm-objdump` (found through `ANDROID_NDK_HOME`) or

@@ -66,41 +66,25 @@ class AppPreferencesTest {
         assertTrue(prefs.dnsFilteringEnabled)
     }
 
-    // ── Crash reports: OPT-IN (audit 2026-09-29, P1-6 / C-3) ─────────────
+    // ── Crash reports: the choice that 1.4.41 and earlier stored ─────────
 
     @Test
-    fun `crash reports are OFF on a device that never chose`() {
-        assertFalse(prefs.crashReportsEnabled)
-        verify(exactly = 1) { store.getBoolean("crash_reports_enabled", false) }
-    }
+    fun `the stored crash-report choice is forgotten`() {
+        every { store.contains("crash_reports_enabled") } returns true
+        every { editor.remove(any()) } returns editor
 
-    @Test
-    fun `opting in is durable and records when it happened`() {
-        val before = System.currentTimeMillis()
-        prefs.crashReportsEnabled = true
+        prefs.forgetCrashReportChoice()
 
-        verify(exactly = 1) { editor.putBoolean("crash_reports_enabled", true) }
-        verify(exactly = 1) {
-            editor.putLong("crash_reports_enabled_since", match { it >= before })
-        }
-        verify(exactly = 1) { editor.commit() }
-        verify(exactly = 0) { editor.apply() }
-    }
-
-    @Test
-    fun `re-affirming an existing opt-in keeps the original moment`() {
-        every { store.getBoolean("crash_reports_enabled", any()) } returns true
-        prefs.crashReportsEnabled = true
-        verify(exactly = 0) { editor.putLong("crash_reports_enabled_since", any()) }
-    }
-
-    @Test
-    fun `opting out forgets the opt-in moment`() {
-        every { store.getBoolean("crash_reports_enabled", any()) } returns true
-        prefs.crashReportsEnabled = false
-
-        verify(exactly = 1) { editor.putBoolean("crash_reports_enabled", false) }
+        verify(exactly = 1) { editor.remove("crash_reports_enabled") }
         verify(exactly = 1) { editor.remove("crash_reports_enabled_since") }
+        verify(exactly = 2) { editor.remove(any()) }
+    }
+
+    @Test
+    fun `a device without a stored choice is not written to`() {
+        every { store.contains(any()) } returns false
+        prefs.forgetCrashReportChoice()
+        verify(exactly = 0) { store.edit() }
     }
 
     // ── LIVE-PORT53: the port is no longer a setting ────────────────────

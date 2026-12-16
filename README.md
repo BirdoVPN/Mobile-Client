@@ -97,7 +97,7 @@ Compiled to:
   that resume rather than cancelling it. With "Block connections without VPN"
   on, Android keeps blocking through the gap.
 - **The app's own traffic** -- while connected, BirdoVPN's own requests (sign-in,
-  the server list, the once-a-minute heartbeat, opted-in crash reports) go
+  the server list, the once-a-minute heartbeat) go
   through the VPN tunnel like every other app's. They go around it, from your
   own IP address, only where they have to: before the first tunnel is up,
   behind the kill switch's block and while reconnecting; for the one heartbeat
@@ -114,12 +114,6 @@ Compiled to:
 - **Multi-Hop** -- your traffic enters one server and leaves from another, so
   sites see the exit server's address. It is not onion routing: the entry
   server can see your IP address and the destinations you connect to.
-- **Crash reporting** -- Sentry, Android only, OFF unless the user turns it on
-  (first screen or Settings). When on it sends crash and error reports:
-  crashes, and errors when an app feature such as connecting or the kill
-  switch fails, with the app and OS version and device model. No sessions, no
-  account details, IP address or browsing data. The iOS/macOS app has no
-  crash-reporting SDK.
 
 ---
 
@@ -260,8 +254,7 @@ version.properties     Centralized version (single source of truth)
   nightly backups. Our daily encrypted copy of the database files (kept 4 days,
   used for point-in-time recovery) does not contain it either
   -- see [birdo.app/privacy](https://birdo.app/privacy)
-- No advertising or analytics SDKs; optional crash reporting (Android, off
-  unless you turn it on)
+- No advertising or analytics SDKs, and no crash reports: the apps send us none
 - Release artifacts signed with Sigstore for provenance verification
 - CI uses pinned action SHAs and minimal permissions
 - ProGuard/R8 obfuscation on release builds (Android)

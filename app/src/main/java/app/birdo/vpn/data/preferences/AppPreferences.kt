@@ -55,52 +55,19 @@ class AppPreferences @Inject constructor(
      * An acceptance of an older version does not count. Version 1 (every build
      * up to 1.4.31) described "RAM-only volatile infrastructure" and "no
      * connection timestamps or IP addresses logged", asked for the privacy
-     * policy only, never mentioned the Terms or the minimum age, and had no
-     * crash-report choice. Users who accepted that text are shown the corrected
-     * screen once, and make the crash-report choice for themselves (audit
-     * 2026-09-29, P0-1 / B-1 / B-13 / P1-6).
+     * policy only and never mentioned the Terms or the minimum age. Users who
+     * accepted that text are shown the corrected screen once (audit
+     * 2026-09-29, P0-1 / B-1 / B-13). Version 2 also offered crash reports; the
+     * reporter is gone, and nobody is asked again for that.
      */
     val hasAcceptedCurrentConsent: Boolean
         get() = hasAcceptedPrivacyPolicy && acceptedConsentVersion >= CURRENT_CONSENT_VERSION
 
-    // ── Crash reports (Sentry) — OPT-IN ──────────────────────────
-    /**
-     * Whether the user has chosen to send crash reports. OFF by default, and
-     * nothing turns it on except the user: the toggle on the consent screen or
-     * the one in Settings. BirdoApp.applyCrashReportingConsent() starts the SDK
-     * only while this is true and closes it the moment it is false.
-     *
-     * Until 1.4.31 Sentry started in Application.onCreate for every release
-     * build, with release-health sessions on, before the consent screen was
-     * even drawn and with no way to turn it off (audit 2026-09-29, P1-6 / C-3 /
-     * D-12). Defaulting this to false is what makes an upgraded install go
-     * quiet until its owner says otherwise.
-     *
-     * commit() so a choice made immediately before the SDK starts (or stops) is
-     * durable first. Not HMAC-protected: a forged value can only switch crash
-     * reporting on for the device it is on, which is exactly what the user can
-     * already do from Settings, and a new protected key would force a
-     * signature migration for every installed user.
-     */
-    var crashReportsEnabled: Boolean
-        get() = prefs.getBoolean(KEY_CRASH_REPORTS, false)
-        set(value) {
-            val wasOn = crashReportsEnabled
-            prefs.edit(commit = true) {
-                putBoolean(KEY_CRASH_REPORTS, value)
-                // The moment of opt-in, kept so BirdoApp's beforeSend can drop
-                // anything that HAPPENED before it — the SDK reads historical
-                // ANRs from the OS on its first start, and those predate the
-                // user's consent. Re-affirming an existing opt-in keeps the
-                // original moment; opting out forgets it.
-                if (value && !wasOn) putLong(KEY_CRASH_REPORTS_SINCE, System.currentTimeMillis())
-                if (!value) remove(KEY_CRASH_REPORTS_SINCE)
-            }
-        }
-
-    /** Epoch millis of the current opt-in, or 0 when crash reports are off. */
-    val crashReportsEnabledSince: Long
-        get() = prefs.getLong(KEY_CRASH_REPORTS_SINCE, 0L)
+    /** The choice about crash reports that earlier versions stored; the app sends none any more. */
+    fun forgetCrashReportChoice() {
+        if (!prefs.contains(KEY_CRASH_REPORTS) && !prefs.contains(KEY_CRASH_REPORTS_SINCE)) return
+        prefs.edit { remove(KEY_CRASH_REPORTS).remove(KEY_CRASH_REPORTS_SINCE) }
+    }
 
     // ── Auto-Connect ─────────────────────────────────────────────
     var autoConnect: Boolean

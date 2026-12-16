@@ -165,7 +165,7 @@ class GuardTest(unittest.TestCase):
             "step env, quoted": {".github/workflows/android-ci.yml": ci
                                  + "      - env:\n          VERIFY: \"-Foff\"\n        run: ./gradlew $VERIFY help\n"},
             "block scalar (RELEASE_FLAGS' shape)": {".github/workflows/android-ci.yml": ci.replace(
-                "jobs:\n", "env:\n  VERIFY: >-\n    -PallowMissingSentryDsn=true\n    -F off\njobs:\n", 1)
+                "jobs:\n", "env:\n  VERIFY: >-\n    -PbirdoSigningCertFingerprint=00:00\n    -F off\njobs:\n", 1)
                 + "      - run: ./gradlew assembleRelease $VERIFY\n"},
             "shell variable": {"scripts/build.sh": "#!/bin/bash\nVERIFY=\"lintDebug -F off\"\n./gradlew $VERIFY\n"},
             "exported elsewhere": {
@@ -231,7 +231,7 @@ class GuardTest(unittest.TestCase):
         # What the repository does today: RELEASE_FLAGS (a block scalar of -P
         # flags), a task array, a path variable; and -F kept for grep.
         ci = CLEAN[".github/workflows/android-ci.yml"].replace(
-            "jobs:\n", "env:\n  RELEASE_FLAGS: >-\n    -PallowMissingSentryDsn=true\n    -PplayBuild=true\n"
+            "jobs:\n", "env:\n  RELEASE_FLAGS: >-\n    -PbirdoSigningCertFingerprint=00:00\n    -PplayBuild=true\n"
             "  GREP_ARGS: -F -x\njobs:\n", 1)
         rc, out = self.run_guard({
             ".github/workflows/android-ci.yml": ci

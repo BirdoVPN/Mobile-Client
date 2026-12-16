@@ -118,6 +118,30 @@ class SettingsSignatureTest {
         assertFalse(nextStart().verifyIntegrity())
     }
 
+    /**
+     * Up to 1.4.41 the choice "crash reports on" stood in the same file, and the
+     * app now deletes it. If the signature covered it, the update would look like
+     * tampering and cost everyone who had it on their own settings.
+     */
+    @Test
+    fun `deleting the crash-report choice of an earlier version costs no setting`() {
+        file.edit(commit = true) {
+            putBoolean("crash_reports_enabled", true)
+            putLong("crash_reports_enabled_since", 1_764_547_200_000)
+        }
+        app.killSwitchEnabled = false // signed the way 1.4.41 does it, with the choice in the file
+
+        nextStart().forgetCrashReportChoice()
+
+        val next = nextStart()
+        assertTrue("the next start would take the update for tampering", next.verifyIntegrity())
+        assertFalse(next.killSwitchEnabled)
+        assertEquals("9.9.9.9", next.customDnsPrimary)
+        assertTrue(next.multiHopEnabled)
+        assertFalse(file.contains("crash_reports_enabled"))
+        assertFalse(file.contains("crash_reports_enabled_since"))
+    }
+
     @Test
     fun `a reset turns the kill switch on and the user's own routes off, signed`() {
         app.killSwitchEnabled = false

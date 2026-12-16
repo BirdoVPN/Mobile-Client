@@ -2,13 +2,11 @@ package app.birdo.vpn.utils
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 /**
- * The HWCAP decoder behind the `cpu.*` Sentry tags. The bit layout is the
+ * The HWCAP decoder behind the CpuFeatures log line. The bit layout is the
  * Linux uapi `arch/arm64/include/uapi/asm/hwcap.h`; the fixtures below are
  * real `/proc/cpuinfo` Features lines from the SoCs in the 1.4.25 SIGILL
  * cluster, turned back into the words the kernel derived them from. If a
@@ -34,8 +32,9 @@ class CpuFeaturesTest {
         val d = CpuFeatures.decode("arm64-v8a", 1L shl 17, 0L)
         assertTrue(d.has("sha3"))
         assertEquals(setOf("sha3"), d.present)
-        assertEquals("true", d.sentryTags()["cpu.sha3"])
-        assertEquals("false", d.sentryTags()["cpu.atomics"])
+        assertFalse(d.has("atomics"))
+        assertTrue(d.summary(), d.summary().contains(" features=sha3 missing="))
+        assertTrue(d.summary(), d.summary().contains(" atomics "))
     }
 
     @Test
@@ -56,11 +55,7 @@ class CpuFeaturesTest {
         assertTrue(d.has("sha2"))
         assertTrue(d.has("aes"))
         assertTrue(d.has("fphp"))
-        val tags = d.sentryTags()
-        assertEquals("false", tags["cpu.sha3"])
-        assertEquals("true", tags["cpu.atomics"])
-        assertEquals("true", tags["cpu.asimddp"])
-        assertEquals("0x" + hwcap.toULong().toString(16), tags["cpu.hwcap"])
+        assertTrue(d.summary(), d.summary().startsWith("abi=arm64-v8a hwcap=0x" + hwcap.toULong().toString(16) + " hwcap2=0x0 features="))
         assertTrue(d.summary(), d.summary().contains("missing=sha3 sha512"))
     }
 
@@ -89,8 +84,6 @@ class CpuFeaturesTest {
         for (f in listOf("sha3", "sha512", "sve", "i8mm", "bf16", "bti", "mte", "sm3", "sm4")) {
             assertTrue("expected $f", d.has(f))
         }
-        assertEquals("true", d.sentryTags()["cpu.sha3"])
-        assertEquals("true", d.sentryTags()["cpu.mte"])
         assertTrue(d.summary(), d.summary().contains("missing=-"))
     }
 
@@ -107,57 +100,31 @@ class CpuFeaturesTest {
         // once it reaches a Kotlin Long via jlong.
         val d = CpuFeatures.decode("arm64-v8a", 1L shl 31, -1L)
         assertTrue(d.has("pacg"))
-        assertEquals("0x80000000", d.sentryTags()["cpu.hwcap"])
-        assertEquals("0xffffffffffffffff", d.sentryTags()["cpu.hwcap2"])
+        assertTrue(d.summary(), d.summary().contains(" hwcap=0x80000000 hwcap2=0xffffffffffffffff "))
     }
 
     @Test
     fun `other ABIs keep the raw words but decode nothing`() {
         // armeabi-v7a and x86 have their own HWCAP layouts; claiming "sha3=false"
-        // there would be a fabricated tag. The raw words still ship.
+        // there would be made up. The raw words are still logged.
         for (abi in listOf("armeabi-v7a", "x86_64", "x86", "unknown")) {
             val d = CpuFeatures.decode(abi, 0x1234L, 0x5L)
             assertFalse(abi, d.decodable)
             assertTrue(abi, d.present.isEmpty())
-            val tags = d.sentryTags()
-            assertEquals("0x1234", tags["cpu.hwcap"])
-            assertNull("no cpu.sha3 tag for $abi", tags["cpu.sha3"])
+            assertEquals("abi=$abi hwcap=0x1234 hwcap2=0x5 (HWCAP layout not decoded for this ABI)", d.summary())
         }
     }
 
     @Test
-    fun `every tagged feature name exists in one of the bit tables`() {
+    fun `every feature named in the log line exists in one of the bit tables`() {
         val known = CpuFeatures.ARM64_HWCAP_BITS.values + CpuFeatures.ARM64_HWCAP2_BITS.values
         for (f in CpuFeatures.TAGGED_FEATURES) assertTrue("$f has no bit", f in known)
-        // The names are the kernel's /proc/cpuinfo strings, so a Sentry search
-        // for cpu.sha3 and a grep of a cpuinfo dump agree; and every tagged
-        // bit is unique.
+        // The names are the kernel's /proc/cpuinfo strings, so the log line and
+        // a cpuinfo dump agree; and every bit is unique.
         assertEquals(CpuFeatures.ARM64_HWCAP_BITS.size, CpuFeatures.ARM64_HWCAP_BITS.values.toSet().size)
         assertEquals(17, CpuFeatures.ARM64_HWCAP_BITS.entries.single { it.value == "sha3" }.key)
         assertEquals(8, CpuFeatures.ARM64_HWCAP_BITS.entries.single { it.value == "atomics" }.key)
         assertEquals(20, CpuFeatures.ARM64_HWCAP_BITS.entries.single { it.value == "asimddp" }.key)
         assertEquals(21, CpuFeatures.ARM64_HWCAP_BITS.entries.single { it.value == "sha512" }.key)
-    }
-
-    @Test
-    fun `cpuinfo Features line is read from the first core only and trimmed`() {
-        val f = File.createTempFile("cpuinfo", ".txt")
-        try {
-            f.writeText(
-                "processor\t: 0\n" +
-                    "BogoMIPS\t: 38.40\n" +
-                    "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n" +
-                    "CPU implementer\t: 0x51\n" +
-                    "processor\t: 1\n" +
-                    "Features\t: fp asimd sha3\n",
-            )
-            assertEquals(
-                "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp",
-                CpuFeatures.procCpuinfoFeatures(f.absolutePath),
-            )
-        } finally {
-            f.delete()
-        }
-        assertNull(CpuFeatures.procCpuinfoFeatures("/nonexistent/cpuinfo"))
     }
 }

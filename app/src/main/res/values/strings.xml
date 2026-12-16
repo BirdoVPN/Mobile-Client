@@ -278,11 +278,6 @@
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_system">System</string>
-    <!-- Crash reports: one short line under the Settings toggle, the owner's
-         wording (2026-11-07), the same on Desktop. The full opt-in disclosure
-         is on the consent screen: consent_crash_reports_desc. -->
-    <string name="settings_crash_reports">Crash Reports</string>
-    <string name="settings_crash_reports_desc">Sends crash and error reports to Sentry. Off by default.</string>
     <!-- Port forwarding -->
     <string name="port_forward_title">Port Forwarding</string>
     <string name="port_forward_info">Forward external ports on your VPN server to a local port on your device. Useful for hosting services behind the VPN.</string>
@@ -379,16 +374,6 @@
     <string name="consent_no_logs_desc">Our VPN servers don\'t record the sites you visit, your DNS queries or your traffic. While you\'re connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. We also count your data use per billing period.</string>
     <string name="consent_minimal_data_title">What Your Account Holds</string>
     <string name="consent_minimal_data_desc">Your email (or anonymous account number), plan, the devices you add, and your usage totals. Full list: birdo.app/privacy.</string>
-    <!-- OPT-IN, off by default: the switch next to this text starts unticked,
-         and BirdoApp starts Sentry only if the user ticks it here or in
-         Settings. Wording: REMEDIATION-DECISIONS §1.3 / §1.5 (audit
-         2026-09-29; second-pass #7, option A: FaultReporter's non-fatal
-         connect / kill-switch / stealth / PQ / DNS fault events are disclosed,
-         not dropped). Do not reintroduce "anonymous", "no personal data" or
-         "only" — a report carries device model and OS version, which are
-         personal data. -->
-    <string name="consent_crash_reports_title">Crash Reports (optional)</string>
-    <string name="consent_crash_reports_desc">Off by default. If you turn this on, the app sends crash and error reports to Sentry so we can fix bugs: crashes, and errors when an app feature such as connecting or the kill switch fails, with the app and OS version and device model. No account details, IP address or browsing data. Change it any time in Settings.</string>
     <string name="consent_no_data_sales_title">No Data Sales</string>
     <string name="consent_no_data_sales_desc">Your data is never sold, shared with advertisers, or used for profiling.</string>
     <string name="consent_read_privacy_policy">Read the full Privacy Policy</string>
