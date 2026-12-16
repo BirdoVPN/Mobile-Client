@@ -668,7 +668,11 @@ fun BirdoNavGraph(
                     val context = LocalContext.current
                     // Refresh subscription whenever the Profile tab gains focus so the
                     // displayed plan is always current (no stale RECON → SOVEREIGN flicker).
-                    LaunchedEffect(Unit) { vpnViewModel.fetchSubscription() }
+                    // The profile has the website subscription's dates (MR-3030).
+                    LaunchedEffect(Unit) {
+                        vpnViewModel.fetchSubscription()
+                        authViewModel.refreshProfile()
+                    }
                     ProfileScreen(
                         user = authState.user,
                         subscription = vpnState.subscription,
