@@ -85,7 +85,7 @@ struct AcknowledgementsView: View {
                 .buttonStyle(PressScaleButtonStyle())
                 .accessibilityLabel("Back")
 
-                Text("Acknowledgements")
+                WholeWordText("Acknowledgements")
                     .birdoFont(17, weight: .semibold)
                     .foregroundStyle(BirdoTheme.onSurface)
                     .accessibilityAddTraits(.isHeader)

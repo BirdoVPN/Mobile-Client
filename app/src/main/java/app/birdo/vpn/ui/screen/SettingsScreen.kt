@@ -27,9 +27,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,9 +48,7 @@ import app.birdo.vpn.utils.InputValidator
  * and help text"): Appearance · Privacy & Security · Connection ·
  * Notifications · VPN · About. A row is its title and its control, with no
  * description of what it does (owner 2026-11-07, replacing P1-010's help
- * text). Text under a row is only a state (the split-tunnel count) or Crash
- * Reports' one line, the owner's wording; the full disclosure is on the
- * consent screen, where the user opts in.
+ * text). Text under a row is only a state (the split-tunnel count).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,11 +70,8 @@ fun SettingsScreen(
     onKillSwitchChange: (Boolean) -> Unit,
     onBiometricLockChange: (Boolean) -> Unit = {},
     onThemeModeChange: (String) -> Unit = {},
-    onCrashReportsChange: (Boolean) -> Unit = {},
     /** Settings > About > Open-source licences (MR-1686). */
     onOpenLicenses: () -> Unit = {},
-    /** The user has read the settings-reset notice (A2-047). */
-    onDismissSettingsResetNotice: () -> Unit = {},
     // ── Plan gating ──────────────────────────────────────────────
     // A locked row does not toggle; it taps through to the upgrade flow,
     // the same affordance Stealth Mode uses on the VPN Settings sub-page.
@@ -112,10 +104,6 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state.settingsResetNoticePending) {
-                item { SettingsResetNotice(onDismiss = onDismissSettingsResetNotice) }
-            }
-
             // ── Appearance ───────────────────────────────────────
             item { BirdoSectionHeader(stringResource(R.string.settings_section_appearance)) }
 
@@ -180,23 +168,6 @@ fun SettingsScreen(
                     title = stringResource(R.string.settings_hide_app_contents),
                     checked = state.biometricLockEnabled,
                     onCheckedChange = onBiometricLockChange,
-                )
-            }
-
-            item {
-                // Crash reports are OPT-IN (off by default). This is the "change
-                // it any time in Settings" the consent screen promises; flipping
-                // it starts or closes the SDK immediately (BirdoApp). One short
-                // line, the owner's (2026-11-07), as on Desktop; the full
-                // disclosure is the consent screen's consent_crash_reports_desc.
-                SettingsToggle(
-                    icon = Icons.Default.BugReport,
-                    iconColor = BirdoWhite60,
-                    title = stringResource(R.string.settings_crash_reports),
-                    description = stringResource(R.string.settings_crash_reports_desc),
-                    checked = state.crashReportsEnabled,
-                    onCheckedChange = onCrashReportsChange,
-                    testTag = TestTags.CRASH_REPORTS_TOGGLE,
                 )
             }
 
@@ -465,46 +436,6 @@ private fun DnsAddressField(
     )
 }
 
-/**
- * The one-time notice after the settings-integrity check reset the protected
- * settings (A2-047). Its absence made a Keystore hiccup look like the app
- * forgetting the user's kill switch, DNS and split-tunnel choices.
- */
-@Composable
-private fun SettingsResetNotice(onDismiss: () -> Unit) {
-    val palette = BirdoColors.current
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .semantics { liveRegion = LiveRegionMode.Polite },
-        shape = RoundedCornerShape(14.dp),
-        color = BirdoYellowBg,
-        border = androidx.compose.foundation.BorderStroke(1.dp, BirdoYellow.copy(alpha = 0.3f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(start = 14.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(Icons.Default.Info, contentDescription = null, tint = BirdoYellow, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(10.dp))
-            Text(
-                stringResource(R.string.settings_reset_notice),
-                color = palette.onSurface,
-                fontSize = 13.sp,
-                modifier = Modifier.weight(1f).padding(vertical = 8.dp),
-            )
-            IconButton(onClick = onDismiss) {
-                Icon(
-                    Icons.Default.Close,
-                    contentDescription = stringResource(R.string.dismiss),
-                    tint = palette.onSurfaceMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-    }
-}
-
 /** The row's icon. Decorative: the row's title already names it (A2-032). */
 @Composable
 private fun SettingIconChip(
@@ -529,9 +460,6 @@ private fun SettingsToggle(
     icon: ImageVector,
     iconColor: Color,
     title: String,
-    // Crash Reports' one line only: rows carry no description of what they
-    // do (owner 2026-11-07). Never cut to an ellipsis.
-    description: String? = null,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     testTag: String? = null,
@@ -565,9 +493,6 @@ private fun SettingsToggle(
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(title, color = palette.onBackground, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                if (description != null) {
-                    Text(description, color = palette.onSurfaceMuted, fontSize = 12.sp, modifier = Modifier.padding(top = 1.dp))
-                }
             }
             Spacer(Modifier.width(8.dp))
             if (locked) {

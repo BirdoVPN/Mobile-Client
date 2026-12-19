@@ -59,8 +59,8 @@ class BaselineProfileIntegrityTest {
     fun `the profile is a recording, not a hand-written guess`() {
         val lines = profile.readLines().filter { it.isNotBlank() }
 
-        // A recorded cold start of a Compose + Hilt + OkHttp + Sentry app is tens
-        // of thousands of entries. Both hand-written attempts were under a
+        // A recorded cold start of a Compose + Hilt + OkHttp app is tens of
+        // thousands of entries. Both hand-written attempts were under a
         // thousand. 5000 is far below a genuine recording of THIS app (the one
         // committed with this test is ~22,700 lines) and far above anything a
         // person would produce by hand, so it fails forgeries without failing on

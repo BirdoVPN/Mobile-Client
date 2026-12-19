@@ -139,8 +139,7 @@ internal object SensitiveClipboard {
      */
     private fun fallBack(context: Context, copy: Copy, main: Handler, error: Throwable) {
         Log.w(TAG, "Clipboard clear not scheduled; using the in-process timer", error)
-        // Release builds strip Log; the breadcrumb is what survives. The event
-        // only: nothing of the clip.
+        // The event only: nothing of the clip.
         FaultReporter.trail(FaultReporter.PATH_CLIPBOARD, "clipboard clear fell back to the in-process timer")
         main.postDelayed({
             if (latest.get() === copy) clear(context)

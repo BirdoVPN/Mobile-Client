@@ -22,8 +22,8 @@ import org.junit.Test
  * WHAT THIS DOES AND DOES NOT COVER
  *
  * It walks COLD-START paths and nothing else: process start, Application
- * (Hilt graph + Sentry init), MainActivity, the Compose runtime, and the first
- * screen the nav graph resolves to. Those are the paths launches pay for, and
+ * (Hilt graph), MainActivity, the Compose runtime, and the first screen the
+ * nav graph resolves to. Those are the paths launches pay for, and
  * the only ones where a profile is unambiguously a win. It does NOT connect a
  * tunnel or navigate deeper: a baseline profile is a fixed budget, and padding
  * it with screens launches never reach is how a profile makes startup SLOWER,

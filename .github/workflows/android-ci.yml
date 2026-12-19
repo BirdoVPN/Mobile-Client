@@ -303,6 +303,33 @@ jobs:
           python3 -I "$guard" --root . || rc=1
           exit "$rc"
 
+      # MR-2959: no internal handles (vpn- and two hex digits) in tracked
+      # files. This repository is public, so review notes cite the pull
+      # request, the row or the review round. As above, the self-test runs
+      # first and the BASE commit's copy runs too, so a pull request cannot
+      # loosen the pattern. Runs on every pull request, iOS-only ones included.
+      - name: No internal handles in tracked files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          guard=scripts/check_no_internal_ids.py
+          python3 scripts/tests/check_no_internal_ids_test.py
+          rc=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --quiet --depth=1 origin "$BASE_SHA"
+            if git cat-file -e "$BASE_SHA:$guard" 2>/dev/null; then
+              git show "$BASE_SHA:$guard" > "$RUNNER_TEMP/base-ids-guard.py"
+              echo "== the base commit's $guard"
+              python3 -I "$RUNNER_TEMP/base-ids-guard.py" --root . || rc=1
+            else
+              echo "::notice::$BASE_SHA has no $guard yet (this change adds it); only this change's copy runs."
+            fi
+          fi
+          echo "== this change's $guard"
+          python3 -I "$guard" --root . || rc=1
+          exit "$rc"
+
       # Every action here is SHA-pinned, which is correct. But a SHA is opaque, so
       # the trailing `# vX` comment is the only readable handle on what actually
       # runs -- and a bad action ref fails as `startup_failure`: zero jobs, no
@@ -365,10 +392,13 @@ jobs:
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
       # (MR-2536), and the build asc-create-version.yml attaches to a version,
-      # which runs only by hand (MR-2691), and the wait-and-retry of
+      # which runs only by hand (MR-2691), and the release signing values, which
+      # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
-      # Play listing's one language, published only by hand (MR-3008).
+      # Play listing's one language, published only by hand (MR-3008), and that a
+      # self-test which makes a repository never writes into the caller's one
+      # (MR-3060).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -377,8 +407,10 @@ jobs:
           python3 scripts/tests/check_r8_keeps_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
           python3 scripts/tests/asc_create_version_test.py
+          python3 scripts/tests/check_release_workflow_gates_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
           bash .github/scripts/gradle-cache-write-test.sh
+          bash scripts/tests/self_tests_keep_to_their_own_repo_test.sh
           bash .github/scripts/gradlew-offline-first-test.sh
           bash .github/scripts/gradlew-retry-transient-test.sh
           python3 scripts/tests/play_listing_test.py
@@ -405,8 +437,8 @@ jobs:
       # build is CLEAN-only (PQ-DOCS-OK: named, not claimed), that the
       # C/asm path is "removed entirely", or that the crash class is
       # "structurally impossible" (PQ-DOCS-OK: named, not claimed). The 1.4.25
-      # SIGILL was attributed by a human reading docs/SENTRY-SETUP.md; wrong
-      # docs mis-attribute the next incident.
+      # SIGILL was attributed by a human reading what is now docs/CRASH-RUNBOOK.md;
+      # wrong docs mis-attribute the next incident.
       - name: Assert no falsified PQ claims survive in the tree
         run: bash scripts/check_pq_docs.sh
 
@@ -1216,9 +1248,9 @@ jobs:
   # We run the R8 TASK, not assembleRelease: packageRelease needs the Azure
   # keystore, which a fork or dependabot PR does not have, whereas
   # minifyReleaseWithR8 produces the shrunk DEX plus
-  # mapping/seeds/usage/configuration with no signing material at all. The two
-  # -P flags exist only to get past validateReleaseSecurityConfig and
-  # validateSentryDsn; nothing is packaged, so neither value ships.
+  # mapping/seeds/usage/configuration with no signing material at all. The -P
+  # flag exists only to get past validateReleaseSecurityConfig; nothing is
+  # packaged, so its value does not ship.
   r8:
     name: R8 (minified release)
     needs: changes
@@ -1282,8 +1314,7 @@ jobs:
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
-            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
-            -PallowMissingSentryDsn=true
+            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
 
       # Asserts against the shrunk DEX that R8 did not silently delete the
       # WireGuard/Rosenpass JNI bindings or a kotlinx.serialization serializer.
@@ -1308,7 +1339,7 @@ jobs:
         run: python3 scripts/check_native_hashes.py
 
       # MR-2359: the REFERENCE lines a third-party rebuild is compared with.
-      # Nothing here is secret (no signing material, no Sentry DSN reaches the
+      # Nothing here is secret (no signing material reaches the
       # native code), so these .so files are what a rebuild of native/build.sh
       # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
       # produce from the same commit (label reference-android). android.yml

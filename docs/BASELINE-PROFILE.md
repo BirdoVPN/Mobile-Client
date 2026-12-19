@@ -91,8 +91,12 @@ An emulator needs hardware virtualisation.
 ## What the recording covers
 
 `BaselineProfileGenerator.startup` walks the cold-start path and stops: process
-start, `BirdoApp` (Hilt graph, Sentry init), `MainActivity`, the Compose runtime,
-and the first screen the nav graph resolves to for a signed-out user.
+start, `BirdoApp` (Hilt graph), `MainActivity`, the Compose runtime, and the first
+screen the nav graph resolves to for a signed-out user.
+
+The committed recording was made while the app still started its crash reporter.
+Its lines about that name code that no longer runs at start. They are few (under
+2 % of the file), and the next recording drops them.
 
 It deliberately does **not** sign in, connect a tunnel or navigate deeper.
 Padding a profile with screens most launches never reach is precisely the
