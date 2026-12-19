@@ -100,6 +100,13 @@ class TransportProbe(
          * be answered with a surprise reconnect.
          */
         ABORTED,
+
+        /**
+         * The probe could not look, so it knows nothing. NOT a transport
+         * verdict either: the caller must neither publish Connected, which is
+         * a safety claim, nor try the stealth transport (MR-980).
+         */
+        UNVERIFIED,
     }
 
     /**
@@ -109,25 +116,19 @@ class TransportProbe(
     fun await(): Result {
         val deadline = System.currentTimeMillis() + windowMs
 
-        // A build without config-read support cannot be probed. Report
-        // HANDSHAKE_OK rather than BLOCKED: with no evidence of failure we must
-        // not trigger a fallback, because a false BLOCKED costs every user on
-        // that build an unnecessary reconnect onto the slower transport.
+        // A build without config-read support cannot be probed: no evidence of
+        // a handshake, so no HANDSHAKE_OK, and none of a block, so no BLOCKED
+        // (a false one costs every user on that build a reconnect onto the
+        // slower transport). No such build may ship: scripts/check_r8_keeps.py
+        // requires wgGetConfig in the release. If this ever fires in the
+        // field, nobody on that build can connect.
         if (!canReadConfig()) {
-            // FAIL-OPEN, and deliberately so — but it must not be silent. The
-            // caller treats HANDSHAKE_OK as evidence and publishes Connected;
-            // here there is no evidence at all, only the absence of a way to
-            // look. That is the same "Connected with nothing behind it" state
-            // as transport_probe_threw, so it gets the same visibility. If this
-            // ever fires in the field it means the wg-go config bridge is gone
-            // on that build and Adaptive Transport is dead fleet-wide on it.
             FaultReporter.report(
                 FaultReporter.PATH_CONNECT,
                 "transport_probe_unavailable",
-                "wg-go config is unreadable — the transport probe was skipped and Connected " +
-                    "is published unverified",
+                "wg-go config is unreadable — the tunnel cannot be checked, so the connect fails",
             )
-            return Result.HANDSHAKE_OK
+            return Result.UNVERIFIED
         }
 
         while (System.currentTimeMillis() < deadline) {

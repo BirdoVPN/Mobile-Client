@@ -66,6 +66,50 @@ runs:
           echo "::endgroup::"
         done
 
+    # The step above runs the host's default code, and the library that ships
+    # does not: .cargo/config.toml picks the portable SHA-256 for the Android
+    # targets only, while an x86 host with SHA instructions uses those. With one
+    # wrong constant in the portable code all 24 tests above still pass; with the
+    # shipped flags 6 of them fail. So the same tests run once more with
+    # the --cfg flags of the shipped library, read from that file and never
+    # copied here. The instruction count shows that the flags took effect.
+    - name: rosenpass-jni tests with the crypto code that ships
+      shell: bash
+      working-directory: native/rosenpass-jni
+      run: |
+        set -euo pipefail
+        flags=$(python3 -I - <<'PY'
+        import json, tomllib
+        with open(".cargo/config.toml", "rb") as f:
+            targets = tomllib.load(f)["target"]
+        cfgs = {json.dumps([x for flag, value in zip(t["rustflags"], t["rustflags"][1:]) if flag == "--cfg" for x in (flag, value)])
+                for name, t in targets.items() if "-linux-android" in name}
+        if len(cfgs) != 1 or cfgs == {"[]"}:
+            raise SystemExit(f"::error::expected the same --cfg flags for every Android target, found {sorted(cfgs)}")
+        print(cfgs.pop())
+        PY
+        )
+        echo "flags of the shipped library: $flags"
+        build() { # <target folder> [cargo arguments]: builds the tests, prints the program's path
+          cargo test --lib --locked --no-run --message-format=json-render-diagnostics --target-dir "$1" "${@:2}" \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+        }
+        sha_instructions() { objdump -d "$1" | grep -cE '[[:space:]]sha256(rnds2|msg1|msg2)[[:space:]]' || true; }
+        default=$(build target)
+        shipped=$(build "$RUNNER_TEMP/shipped-code" --config "build.rustflags=$flags")
+        with=$(sha_instructions "$default") without=$(sha_instructions "$shipped")
+        echo "x86 SHA-256 instructions: $with in the default tests, $without with the shipped flags"
+        if [ "$with" -eq 0 ] || [ "$without" -ne 0 ]; then
+          echo "::error::the flags of native/rosenpass-jni/.cargo/config.toml did not change this test build, so the crypto code that ships was not tested"
+          exit 1
+        fi
+        "$shipped" 2>&1 | tee "$RUNNER_TEMP/shipped-code-tests.log"
+        passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$RUNNER_TEMP/shipped-code-tests.log")
+        if [ "${passed:-0}" -lt 24 ]; then
+          echo "::error::rosenpass-jni ran ${passed:-0} test(s) with the shipped flags, expected at least 24, as in the step above"
+          exit 1
+        fi
+
     # The advisory check the ml-kem migration was FOR: pqcrypto-mlkem,
     # pqcrypto-traits and pqcrypto-internals are unmaintained by advisory
     # (RUSTSEC-2026-0161/-0162/-0163). `--deny warnings` on purpose: a crypto

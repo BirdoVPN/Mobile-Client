@@ -62,6 +62,8 @@ struct BirdoTextField: View {
                 Text(label)
                     .birdoFont(13, weight: .medium)
                     .foregroundStyle(BirdoTheme.white60)
+                    // MR-2486: a squeezed stack never cuts it, nor the line below.
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 4)
                     .padding(.bottom, 6)
             }
@@ -115,6 +117,7 @@ struct BirdoTextField: View {
                 Text(supporting)
                     .font(BirdoTheme.Fonts.bodySmall)
                     .foregroundStyle(error != nil ? BirdoTheme.red : BirdoTheme.white60)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 4)
                     .padding(.top, 6)
             }

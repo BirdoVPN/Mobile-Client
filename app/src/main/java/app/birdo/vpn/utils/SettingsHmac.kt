@@ -59,10 +59,10 @@ object SettingsHmac {
      * Key sets this app has previously signed with, newest first.
      *
      * Adding a key to [PROTECTED_KEYS] changes the canonical string, so every
-     * already-installed app would fail [verify] exactly once and get its
-     * settings wiped by [resetToSafeDefaults] — kill switch, DNS and split
-     * tunnel reset on upgrade, for every user, looking exactly like the tamper
-     * response it is not.
+     * already-installed app would fail [verify] exactly once and be put back to
+     * the safe defaults by [resetToSafeDefaults] — kill switch on, Multi-Hop,
+     * custom DNS and split tunnel off, on upgrade, for every user, looking
+     * exactly like the tamper response it is not.
      *
      * So a mismatch is re-checked against each historical set before being
      * called tampering. A match means "signed by an older version of us", which
@@ -108,12 +108,14 @@ object SettingsHmac {
     )
 
     /**
-     * Reset EVERY protected setting to a hardened, safe default, then re-sign.
+     * Reset EVERY protected setting to a hardened, safe default. The caller
+     * signs them when this returns true, and must not when it returns false:
+     * then the untrusted values are still there.
      *
      * Called when [verify] fails (tamper detected). Resetting only a SUBSET of
      * the protected keys — as the old call site did (kill switch / stealth /
      * quantum / split-tunnel-enabled only) — leaves attacker-controlled values in
-     * place for the rest, and the subsequent [sign] blesses them with a valid
+     * place for the rest, and the [sign] that follows blesses them with a valid
      * HMAC. The dangerous survivors are `custom_dns_*` (redirect all DNS to a
      * hostile resolver) and `split_tunnel_apps` (add apps that bypass the VPN).
      *
@@ -122,8 +124,8 @@ object SettingsHmac {
      * automatically), then explicitly pin the security-critical values for
      * defense-in-depth and clarity.
      */
-    fun resetToSafeDefaults(prefs: SharedPreferences) {
-        try {
+    fun resetToSafeDefaults(prefs: SharedPreferences): Boolean {
+        return try {
             prefs.edit(commit = true) {
                 PROTECTED_KEYS.forEach { remove(it) }
                 putBoolean("kill_switch_enabled", true)
@@ -152,7 +154,7 @@ object SettingsHmac {
                 // key; pin it for defense-in-depth like the others.
                 putBoolean("local_network_sharing", false)
             }
-            sign(prefs)
+            true
         } catch (e: Exception) {
             // FAIL-OPEN: the tamper response did NOT run, so the settings that
             // were just judged untrustworthy are still live — kill switch,
@@ -163,15 +165,19 @@ object SettingsHmac {
                 "Tampered settings could not be reset to safe defaults — they are still in force",
                 e,
             )
+            false
         }
     }
 
     /**
      * Compute and store HMAC of current protected settings.
      * Call after any protected setting changes.
+     *
+     * @return false when it failed and the settings are left without a valid
+     *   signature. The caller has to try again before the process ends (MR-1007).
      */
-    fun sign(prefs: SharedPreferences) {
-        try {
+    fun sign(prefs: SharedPreferences): Boolean {
+        return try {
             val key = getOrCreateHmacKey()
             val hmac = computeHmac(key, buildCanonicalData(prefs, PROTECTED_KEYS))
             // commit(), NOT apply(): every protected VALUE is written with
@@ -180,16 +186,19 @@ object SettingsHmac {
             // signature — next launch then failed verify() and wiped every
             // protected setting, indistinguishable from tampering.
             prefs.edit(commit = true) { putString(HMAC_PREF_KEY, hmac) }
+            true
         } catch (e: Exception) {
-            // The settings are now unsigned. The NEXT launch reads that as
-            // tampering and wipes every protected setting, so the user loses
-            // their kill switch for a reason nothing records.
+            // The settings are now unsigned. If they stay so, the NEXT launch
+            // reads that as tampering and puts every protected setting back to
+            // its safe default: the kill switch is ON, and the user's Multi-Hop
+            // route, custom DNS, split tunnel and app cover are gone.
             FaultReporter.report(
                 FaultReporter.PATH_KILL_SWITCH,
                 "settings_sign_failed",
                 "Protected settings could not be signed — the next launch will read them as tampered",
                 e,
             )
+            false
         }
     }
 
@@ -227,8 +236,8 @@ object SettingsHmac {
             }
 
             // Not a match under the CURRENT key set. Before calling this
-            // tampering — which wipes the user's kill switch, DNS and split
-            // tunnel — check whether it was signed by an older version of us.
+            // tampering — which puts every protected setting back to its safe
+            // default — check whether it was signed by an older version of us.
             // Adding a protected key changes the canonical string, so every
             // existing install lands here exactly once on upgrade.
             for ((index, legacy) in LEGACY_PROTECTED_KEY_SETS.withIndex()) {

@@ -434,6 +434,9 @@ class AuthViewModel @Inject constructor(
      * Only a 401 ends the session, here as anywhere.
      */
     fun onAppForeground() {
+        // Signed in or not: a password sign-in after an abandoned SSO one
+        // leaves that one's secret behind as well.
+        oauthStore.dropExpired()
         if (!_uiState.value.isLoggedIn) return
         viewModelScope.launch {
             if (repository.retryHeldRefresh() == app.birdo.vpn.data.repository.RefreshOutcome.UNAUTHORIZED) {

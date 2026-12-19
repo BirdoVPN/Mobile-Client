@@ -36,6 +36,7 @@ import app.birdo.vpn.ui.components.BirdoCard
 import app.birdo.vpn.ui.components.BirdoIconAction
 import app.birdo.vpn.ui.components.BirdoSegmentedControl
 import app.birdo.vpn.ui.components.BirdoTopBar
+import app.birdo.vpn.ui.components.FairUseNote
 import app.birdo.vpn.ui.theme.*
 
 private data class PlanInfo(
@@ -138,7 +139,7 @@ private val plans = listOf(
         features = listOf(
             PlanFeature.Counted(R.plurals.subscription_feature_devices, 3),
             PlanFeature.Plain(R.string.subscription_feature_all_locations),
-            PlanFeature.Plain(R.string.subscription_feature_unlimited_bandwidth),
+            PlanFeature.Counted(R.plurals.subscription_feature_unlimited_data, 3),
             PlanFeature.Plain(R.string.subscription_feature_wireguard),
             PlanFeature.Plain(R.string.subscription_feature_post_quantum),
             PlanFeature.Plain(R.string.subscription_feature_kill_switch),
@@ -161,7 +162,7 @@ private val plans = listOf(
         features = listOf(
             PlanFeature.Counted(R.plurals.subscription_feature_devices, 5),
             PlanFeature.Plain(R.string.subscription_feature_all_locations),
-            PlanFeature.Plain(R.string.subscription_feature_unlimited_bandwidth),
+            PlanFeature.Counted(R.plurals.subscription_feature_unlimited_data, 5),
             PlanFeature.Plain(R.string.subscription_feature_wireguard),
             PlanFeature.Plain(R.string.subscription_feature_post_quantum),
             PlanFeature.Plain(R.string.subscription_feature_kill_switch),
@@ -177,6 +178,12 @@ private val plans = listOf(
         ),
     ),
 )
+
+/** The device limit the card of plan [id] sells, for copy elsewhere that offers that plan (the Limit tab). */
+internal fun planCardDevices(id: String): Int = plans.single { it.id == id }.features
+    .filterIsInstance<PlanFeature.Counted>()
+    .single { it.text == R.plurals.subscription_feature_devices }
+    .count
 
 /** Where a plan card's price comes from. */
 internal enum class PriceLabel { PLAY, WEB, CHECKING, NOT_ON_PLAY }
@@ -300,7 +307,7 @@ fun SubscriptionScreen(
         ) {
             // Current plan hero card — dense, single row of metrics.
             if (currentSubscription != null) {
-                CurrentPlanHero(currentSubscription)
+                CurrentPlanHero(currentSubscription, onOpenUrl)
                 Spacer(Modifier.height(20.dp))
             }
 
@@ -513,7 +520,7 @@ fun SubscriptionScreen(
 }
 
 @Composable
-private fun CurrentPlanHero(sub: SubscriptionStatus) {
+private fun CurrentPlanHero(sub: SubscriptionStatus, onOpenUrl: (String) -> Unit) {
     val isActive = sub.status.equals("ACTIVE", ignoreCase = true)
     val palette = BirdoColors.current
     val planAccent = BirdoBrand.planAccent(sub.plan)
@@ -568,7 +575,7 @@ private fun CurrentPlanHero(sub: SubscriptionStatus) {
                     Modifier.weight(1f),
                 )
                 MetricCell(
-                    stringResource(R.string.subscription_metric_bandwidth),
+                    stringResource(R.string.subscription_metric_data),
                     if (sub.bandwidthLimitGb > 0) {
                         stringResource(R.string.data_gb, sub.bandwidthLimitGb.toString())
                     } else {
@@ -581,6 +588,9 @@ private fun CurrentPlanHero(sub: SubscriptionStatus) {
                     stringResource(if (sub.hasPremiumServers) R.string.yes else R.string.no),
                     Modifier.weight(1f),
                 )
+            }
+            if (sub.bandwidthLimitGb <= 0) {
+                FairUseNote(devices = sub.maxConnections, onOpenUrl = onOpenUrl, modifier = Modifier.padding(top = 6.dp))
             }
         }
     }

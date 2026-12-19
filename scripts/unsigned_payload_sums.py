@@ -35,7 +35,8 @@ platform are the ones app/build.gradle.kts names (buildToolsVersion,
 compileSdk, compileSdkMinor), read from it, never copied here. A field it
 cannot read is written as "unknown"; it never fails the build over one.
 The JDK field is the JVM's version banner and nothing else `java -version`
-prints, so a JAVA_TOOL_OPTIONS value is never published.
+prints, so a JAVA_TOOL_OPTIONS value is never published. Every field is one
+line: a line break in a value becomes a space.
 It also writes not_expected_to_match_yet: fnmatch patterns over the names in
 the sums file for the lines a rebuild is NOT expected to match yet, and why.
 A line no pattern matches is a rebuild target.
@@ -61,7 +62,7 @@ EOCD_SIG = 0x06054B50
 ZIP64_LOCATOR_SIG = 0x07064B50
 APK_SIG_BLOCK_MAGIC = b"APK Sig Block 42"
 JAR_SIGNATURE_FILE = re.compile(r"^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$", re.IGNORECASE)
-LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 GRADLE_APP = os.path.join("app", "build.gradle.kts")
 
 # Published lines a rebuild is NOT expected to match yet: fnmatch patterns over the
@@ -73,8 +74,8 @@ NOT_EXPECTED_TO_MATCH_YET = (
     "stripped/armeabi-v7a/libxray.so", "stripped/x86/libxray.so",
 )
 NOT_EXPECTED_WHY = (
-    "APK and AAB: never compared with an unsigned build of the same commit, and "
-    "SENTRY_DSN (a CI secret) and R8 change classes.dex; libxray.so armeabi-v7a and "
+    "APK and AAB: never compared with an unsigned build of the same commit, and no "
+    "second machine has reproduced R8's classes.dex; libxray.so armeabi-v7a and "
     "x86: built from source with the NDK clang (cgo), no rebuild has matched them yet"
 )
 
@@ -153,7 +154,7 @@ def file_lines(label: str, arg: str) -> list[tuple[str, str]]:
 
 
 def cmd_sums(label: str, out: str, args: list[str]) -> int:
-    if not LABEL.match(label):
+    if not LABEL.fullmatch(label):
         raise Refused(f"label {label!r} must be letters, digits, '.', '_' or '-'")
     if not args:
         raise Refused("no file listed")
@@ -250,7 +251,7 @@ def gradle_sdk_pins(path: str = GRADLE_APP) -> tuple[str, str]:
 
 
 def cmd_buildinfo(label: str, out: str) -> int:
-    if not LABEL.match(label):
+    if not LABEL.fullmatch(label):
         raise Refused(f"label {label!r} must be letters, digits, '.', '_' or '-'")
     env = os.environ
     sdk = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT") or ""
@@ -279,7 +280,9 @@ def cmd_buildinfo(label: str, out: str) -> int:
     with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write(f"[{label}]\n")
         for k, v in fields:
-            f.write(f"{k}={v}\n")
+            # One line each: several values come from the environment, and a line
+            # break in one would write a line of its own (MR-2952).
+            f.write(f"{k}={' '.join(v.split())}\n")
         f.write("\n")
     print(f"unsigned_payload_sums: build info for {label} -> {out}")
     return 0
