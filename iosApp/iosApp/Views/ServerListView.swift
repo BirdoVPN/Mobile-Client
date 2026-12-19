@@ -263,6 +263,10 @@ struct ServerListView: View {
             .padding(.horizontal, BirdoTheme.Spacing.md)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: Back clear of the iPad's window buttons, and the row in
+            // the content's column (the 560 above), as VPN Settings does.
+            .windowControlsClearance()
+            .adaptiveColumn(560)
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)
