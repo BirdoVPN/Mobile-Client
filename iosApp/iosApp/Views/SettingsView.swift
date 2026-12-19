@@ -48,7 +48,7 @@ struct SettingsView: View {
     @State private var diagnosticsNotice: String?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        ClientIdentity.displayVersion(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
     }
 
     var body: some View {

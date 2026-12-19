@@ -44,4 +44,12 @@ enum ClientIdentity {
     static func userAgent(version: String) -> String {
         "Birdo-\(platformToken)/\(version) (\(platformToken))"
     }
+
+    /// The version as Settings shows it. A build without one says so
+    /// ("Version unknown") and never names a version it is not (MR-3146). For
+    /// the eye only: a request sends `0.0.0-unknown` instead.
+    static func displayVersion(_ bundleVersion: String?) -> String {
+        guard let bundleVersion, !bundleVersion.isEmpty else { return "unknown" }
+        return bundleVersion
+    }
 }
