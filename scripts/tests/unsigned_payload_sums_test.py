@@ -23,7 +23,10 @@ rule is shown on synthetic archives:
   - a properties or Gradle file that is not UTF-8 costs a field, never the file
   - BUILDINFO keeps only the JVM's version banner: what `java -version` prints
     for JAVA_TOOL_OPTIONS and the like is never published (MR-2922)
-  - the release job runs `both`, after its keystore is removed (MR-2922)
+  - the release job runs `both`, after its keystore is removed (MR-2922), and
+    removes it whether or not the steps before it passed (MR-2952)
+  - a line break never starts a new line in either file: a name or a label that
+    holds one is refused, a BUILDINFO value keeps its text on one line (MR-2952)
 Run: python3 scripts/tests/unsigned_payload_sums_test.py
 """
 from __future__ import annotations
@@ -163,6 +166,9 @@ class Test(unittest.TestCase):
             "same name twice": ("android", f"n.so={so}", f"n.so={so}"),
             "absolute name": ("android", f"/etc/n.so={so}"),
             "climbs out": ("android", f"../n.so={so}"),
+            "a line feed in a name": ("android", f"a\nb.so={so}"),
+            "a carriage return in a name": ("android", f"a\rb.so={so}"),
+            "a line feed after the label": ("android\n", so),
             "no inputs": ("android",),
         }
         for why, args in cases.items():
@@ -331,6 +337,43 @@ class Test(unittest.TestCase):
         # MR-2922 (d): BUILDINFO says which run made it; only a push to main or
         # a release tag makes a reference a third party may compare with.
         self.assertIn("ci_ref=push refs/heads/main", lines)
+
+    # -- MR-2952 ----------------------------------------------------------
+
+    def test_a_line_feed_in_an_archive_entry_name_is_refused(self):
+        make_zip(self.p("app-release.aab"), {"base/a\n0  android/aab/forged": b"x"})
+        rc, err = self.sums("android", self.p("app-release.aab"))
+        self.assertEqual(rc, 1)
+        self.assertIn("holds a newline", err)
+
+    def test_every_buildinfo_field_is_one_line(self):
+        # Each break would start a line of its own; "forged=1" is what it would say.
+        for end in ("\n", "\r\n", "\r", "\x85", "\u2028"):
+            with self.subTest(repr(end)):
+                env = {name: f"a{end}forged=1" for name in (
+                    "ImageOS", "ImageVersion", "GITHUB_EVENT_NAME", "GITHUB_REF", "SOURCE_DATE_EPOCH")}
+                lines = self.buildinfo_in(self.d, {**env, "ANDROID_NDK_HOME": f"/ndk/a{end}forged=1"})
+                self.assertEqual([l for l in lines if l.startswith("forged")], [])
+                self.assertIn("source_date_epoch=a forged=1", lines)
+                self.assertIn("ci_ref=a forged=1 a forged=1", lines)
+                self.assertIn("runner_image=a forged=1 a forged=1", lines)
+
+    def test_a_label_that_ends_in_a_line_feed_is_refused(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ups.main(["x", "buildinfo", "android\n", self.p("bi.txt")]), 1)
+        self.assertFalse(os.path.exists(self.p("bi.txt")))
+
+    def test_the_keystore_is_removed_even_when_a_step_before_it_fails(self):
+        with open(os.path.join(ROOT, ".github", "workflows", "android.yml"), encoding="utf-8") as fh:
+            release = fh.read().split("\n  release:\n", 1)[1].split("\n  draft-release:\n", 1)[0]
+        found = [s for s in release.split("\n      - ")[1:] if s.startswith("name: Clean up keystore\n")]
+        self.assertEqual(len(found), 1)
+        step = [l.strip() for l in found[0].split("\n") if not l.strip().startswith("#")]
+        self.assertIn("if: ${{ always() }}", step)
+        # It may remove more than the keystore (MR-2951), never less.
+        runs = [l for l in step if l.startswith("run: ")]
+        self.assertEqual(len(runs), 1)
+        self.assertRegex(runs[0], r'^run: rm -f "\$RUNNER_TEMP/birdo-release\.jks"( |$)')
 
     def test_the_release_job_runs_both_after_the_keystore_is_gone(self):
         with open(os.path.join(ROOT, ".github", "workflows", "android.yml"), encoding="utf-8") as fh:

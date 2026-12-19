@@ -50,9 +50,16 @@ final class PricedTitleTests: XCTestCase {
         PrimaryButton("Subscribe", price: price, variant: .brand, height: 48) {}
     }
 
-    /// The button as it was: the price baked into its one title.
+    /// The button's label as it was: the price baked into its one title, with
+    /// room for two lines. Not PrimaryButton itself, whose titles have no line
+    /// limit at the accessibility sizes since MR-2486.
     private func oldSubscribe(_ price: StorePriceParts) -> some View {
-        PrimaryButton(PricedTitle.oneLine("Subscribe", price), variant: .brand, height: 48) {}
+        Text(PricedTitle.oneLine("Subscribe", price))
+            .birdoFont(14, weight: .semibold)
+            .lineLimit(2)
+            .minimumScaleFactor(0.85)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, minHeight: 48)
     }
 
     /// What the whole label needs at full size (PrimaryButton's 14 pt

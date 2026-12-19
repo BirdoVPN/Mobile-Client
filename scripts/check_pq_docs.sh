@@ -6,7 +6,7 @@
 # WHY A DOCS GATE IS A BUILD GATE
 #
 # The 1.4.25 SIGILL was attributed to an implementation because a human read
-# docs/SENTRY-SETUP.md. When the docs are wrong, the next incident is
+# docs/CRASH-RUNBOOK.md (then docs/SENTRY-SETUP.md). When the docs are wrong, the next incident is
 # mis-attributed, and the fix goes into the wrong place. Three of the claims
 # below were true of `pqcrypto-mlkem` and are false of `ml-kem`; one of them was
 # never true of anything.

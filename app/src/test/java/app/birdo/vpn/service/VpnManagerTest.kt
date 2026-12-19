@@ -1761,7 +1761,7 @@ class VpnManagerTest {
         }
     }
 
-    // ── MR-2492 round 2 (lead vpn-c6): what the user is told ──────────────
+    // ── MR-2492 round 2: what the user is told ────────────────────────────
 
     /**
      * Every Error the manager publishes, in order, as its one funnel trails it
@@ -2556,7 +2556,7 @@ class VpnManagerTest {
         assertNull(vpnManager.relayRetryNotice.value)
     }
 
-    // ── MR-2595 review of #675 (vpn-94), M1: the block and the retry ──────
+    // ── MR-2595 review of #675, M1: the block and the retry ───────────────
     //
     // Kill switch ON: the service arms the block before it publishes the
     // verdict, and the retry's fail-closed teardown keeps it to the next
@@ -3122,13 +3122,12 @@ class VpnManagerTest {
         }
     }
 
-    // ── MR-2595 review of #675, L3: the counts survive a release build ────
+    // ── MR-2595 review of #675, L3: the counts of the retry ───────────────
 
     @Test
-    fun `MR-2595 the retry's counts also reach the crash-report trail, never a server`() = runTest {
+    fun `MR-2595 the retry's counts also reach the trail, never a server`() = runTest {
         vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
-        // Release builds strip android.util.Log (proguard-rules.pro); the
-        // breadcrumb trail is what an opted-in report carries.
+        // The trail is a debug build's log line; release builds strip it.
         val trails = recordPublishedErrors()
         keepLastServer()
         coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
@@ -3429,7 +3428,7 @@ class VpnManagerTest {
         }
     }
 
-    // ── MR-2595 review of #675 (vpn-9d), N2: the retry never attests ──────
+    // ── MR-2595 review of #675, N2: the retry never attests ───────────────
 
     /** Every verdict AttestationPolicy gives a dial, in order (A1-033). */
     private fun recordAttestationVerdicts(): MutableList<Boolean> {

@@ -97,7 +97,7 @@ Compiled to:
   that resume rather than cancelling it. With "Block connections without VPN"
   on, Android keeps blocking through the gap.
 - **The app's own traffic** -- while connected, BirdoVPN's own requests (sign-in,
-  the server list, the once-a-minute heartbeat, opted-in crash reports) go
+  the server list, the once-a-minute heartbeat) go
   through the VPN tunnel like every other app's. They go around it, from your
   own IP address, only where they have to: before the first tunnel is up,
   behind the kill switch's block and while reconnecting; for the one heartbeat
@@ -105,7 +105,14 @@ Compiled to:
   whose answer would otherwise be lost with the tunnel the server ends.
   Exception: during a Stealth Mode session the app's own traffic stays outside
   the tunnel, as it did before, because Xray runs as a child process of the
-  app and cannot be routed into the tunnel it carries.
+  app and cannot be routed into the tunnel it carries. During Stealth the app's
+  own API lookups send no new query to the network's own DNS resolver: if
+  DNS-over-HTTPS fails, they reuse the address the app already has (one the
+  network's resolver gave before Stealth began is kept through server
+  switches and reconnects until you disconnect or sign out, at most a day),
+  or the lookup fails. The lookups made to connect and to reconnect happen
+  before Stealth is active, and on a network that blocks DNS-over-HTTPS they
+  still use the network's resolver.
 - **Biometric Lock** -- Fingerprint / Face ID app lock
 - **Quick Settings Tile** -- Toggle VPN from the notification shade (Android)
 - **Home Screen Widget** -- Glanceable status with one-tap connect (Android,
@@ -114,12 +121,6 @@ Compiled to:
 - **Multi-Hop** -- your traffic enters one server and leaves from another, so
   sites see the exit server's address. It is not onion routing: the entry
   server can see your IP address and the destinations you connect to.
-- **Crash reporting** -- Sentry, Android only, OFF unless the user turns it on
-  (first screen or Settings). When on it sends crash and error reports:
-  crashes, and errors when an app feature such as connecting or the kill
-  switch fails, with the app and OS version and device model. No sessions, no
-  account details, IP address or browsing data. The iOS/macOS app has no
-  crash-reporting SDK.
 
 ---
 
@@ -194,7 +195,7 @@ cosign verify-blob \
 | [Android CI](.github/workflows/android-ci.yml) | PRs (any base branch), push to `main` | Lint, unit tests, CodeQL, debug APK + R8, native gates, instrumented tests on an emulator |
 | [Android Release](.github/workflows/android.yml) | Push to `main` (dry run), `android-v*` tags, manual dispatch | Signed APK + AAB, Sigstore, draft release, Play upload |
 | [Apple CI](.github/workflows/apple-ci.yml) | Every PR and `main` push; the jobs are skipped unless `iosApp/`, `native/birdo-pq-ios/` or the build inputs changed | iOS simulator tests, unsigned macOS build |
-| [iOS Release](.github/workflows/ios.yml) | `android-v*` tags, manual dispatch | Unsigned .ipa on the release, TestFlight upload |
+| [iOS Release](.github/workflows/ios.yml) | `android-v*` tags, manual dispatch | Unsigned .ipa on the release; TestFlight upload if `TESTFLIGHT_ON_TAG` is `true` or the dispatch asks for it |
 | [macOS Release](.github/workflows/macos.yml) | `mac-v*` tags, manual dispatch | Unit tests, then the Mac App Store upload; UI screenshots |
 
 All workflows use pinned action SHAs, minimal permissions, and Sigstore cosign for artifact signing.
@@ -260,8 +261,7 @@ version.properties     Centralized version (single source of truth)
   nightly backups. Our daily encrypted copy of the database files (kept 4 days,
   used for point-in-time recovery) does not contain it either
   -- see [birdo.app/privacy](https://birdo.app/privacy)
-- No advertising or analytics SDKs; optional crash reporting (Android, off
-  unless you turn it on)
+- No advertising or analytics SDKs, and no crash reports: the apps send us none
 - Release artifacts signed with Sigstore for provenance verification
 - CI uses pinned action SHAs and minimal permissions
 - ProGuard/R8 obfuscation on release builds (Android)

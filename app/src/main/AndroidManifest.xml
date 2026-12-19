@@ -46,10 +46,10 @@
         tools:targetApi="35">
 
         <!--
-            Disable Sentry auto-init ContentProviders.
-            Sentry SDK v7 registers SentryInitProvider and SentryPerformanceProvider
-            which run BEFORE Application.onCreate(). They read DSN from meta-data and
-            crash if it's a placeholder/invalid value. We init Sentry manually in BirdoApp.
+            The app sends no crash reports and never starts Sentry. While the
+            library is still in the APK these three removals must stay: without
+            them the library's own ContentProviders would run before
+            Application.onCreate() and could start it (CrashReporterOffTest).
         -->
         <provider
             android:name="io.sentry.android.core.SentryInitProvider"
@@ -58,6 +58,12 @@
         <provider
             android:name="io.sentry.android.core.SentryPerformanceProvider"
             android:authorities="${applicationId}.SentryPerformanceProvider"
+            tools:node="remove" />
+        <!-- MissingClass: this class is in a part of the library that only the finished app gets (sentry-native-ndk), and lint does not look there. -->
+        <provider
+            android:name="io.sentry.ndk.SentryNdkPreloadProvider"
+            android:authorities="${applicationId}.SentryNdkPreloadProvider"
+            tools:ignore="MissingClass"
             tools:node="remove" />
 
         <!--

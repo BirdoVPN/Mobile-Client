@@ -203,9 +203,9 @@ pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativeVersion<
 /// every crate and target graph, `ml-kem` resolved to exactly the pinned
 /// version and feature set, and the soft-Keccak cfg present only in
 /// `.cargo/config.toml`) and `scripts/check_no_sha3_ext.sh` (the shipped .so
-/// carries no optional-extension opcode). Kotlin puts this on Sentry as
-/// `birdo.pq.impl` so a native crash report says which implementation was
-/// running.
+/// carries no optional-extension opcode). Kotlin logs this as
+/// `pq.impl` in a debug build, so a native crash on a device in hand says
+/// which implementation was running.
 #[no_mangle]
 pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativeImplName<'a>(
     env: JNIEnv<'a>,
@@ -551,10 +551,10 @@ mod tests {
         );
     }
 
-    /// `nativeImplName` is surfaced into Sentry as `birdo.pq.impl` and is the
-    /// only thing that tells a native crash report which ML-KEM implementation
+    /// `nativeImplName` is in the log of a debug build as `pq.impl` and is the
+    /// only thing that tells, next to a native crash, which ML-KEM implementation
     /// was running. When the 1.4.25 SIGILL was attributed, that attribution
-    /// rested on a human reading docs/SENTRY-SETUP.md -- there was no test.
+    /// rested on a human reading the runbook -- there was no test.
     ///
     /// This asserts the constant names the crate that is actually linked, by
     /// calling into it: `ml_kem::MlKem1024`'s parameter sizes are compiled in

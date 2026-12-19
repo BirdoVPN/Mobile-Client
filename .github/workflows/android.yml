@@ -237,23 +237,11 @@ jobs:
     permissions:
       contents: read
       id-token: write  # Required for both Sigstore (Fulcio OIDC) and Azure AD OIDC
-    # Declared at JOB level, not on the single build step, deliberately.
-    # Issue #357: `SENTRY_DSN` was read by app/build.gradle.kts and supplied by
-    # nothing, so every artifact this job has ever produced shipped an inert
-    # crash reporter — green build, no signal. A step-level env: would put us
-    # one added gradle step away from that state again; at job level every
-    # gradle invocation in this job inherits it.
-    #
     # This job is the ONLY place in the repo that builds a release Android
     # artifact (assembleRelease + bundleRelease, both below). fdroid.yml does
     # not build — it re-signs the app-release.apk this job published — and
-    # ios.yml / macos.yml build the :shared KMP framework, which has no
-    # BuildConfig and no Sentry dependency.
-    #
-    # The build FAILS if the secret is unset (:app:validateSentryDsn). That is
-    # intentional: see docs/SENTRY-SETUP.md.
+    # ios.yml / macos.yml build the :shared KMP framework.
     env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       # MR-2925: android-native-libs runs this job's first Gradle build with no
       # cache, and in 5 of 40 main pushes Maven Central refused the runner past
       # Gradle's own retries. With this set, gradlew-offline-first.sh runs that
@@ -326,7 +314,12 @@ jobs:
       # SEC: All secrets are masked with ::add-mask:: so they never appear in logs.
       # The keystore file is written to $RUNNER_TEMP (not the workspace) to prevent
       # accidental artifact upload.
+      # The four signing values are STEP OUTPUTS, never $GITHUB_ENV: what goes to
+      # $GITHUB_ENV is in the environment of every later step, third-party
+      # actions included (MR-2951). Only the step that signs names them, in its
+      # own env:. scripts/check_release_workflow_gates.py holds this.
       - name: Retrieve Android keystore from Azure Key Vault
+        id: keystore
         env:
           VAULT_NAME: ${{ vars.AZURE_KEY_VAULT_NAME }}
           SIGNING_CERT_FINGERPRINT_VAR: ${{ vars.BIRDO_SIGNING_CERT_FINGERPRINT }}
@@ -337,28 +330,28 @@ jobs:
             --name "android-keystore-base64" \
             --query value --output tsv)
           echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/birdo-release.jks"
-          echo "RELEASE_STORE_FILE=$RUNNER_TEMP/birdo-release.jks" >> "$GITHUB_ENV"
+          echo "store_file=$RUNNER_TEMP/birdo-release.jks" >> "$GITHUB_OUTPUT"
 
           STORE_PASS=$(az keyvault secret show \
             --vault-name "$VAULT_NAME" \
             --name "android-store-password" \
             --query value --output tsv)
           echo "::add-mask::$STORE_PASS"
-          echo "RELEASE_STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "store_password=$STORE_PASS" >> "$GITHUB_OUTPUT"
 
           KEY_ALIAS=$(az keyvault secret show \
             --vault-name "$VAULT_NAME" \
             --name "android-key-alias" \
             --query value --output tsv)
           echo "::add-mask::$KEY_ALIAS"
-          echo "RELEASE_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
 
           KEY_PASS=$(az keyvault secret show \
             --vault-name "$VAULT_NAME" \
             --name "android-key-password" \
             --query value --output tsv)
           echo "::add-mask::$KEY_PASS"
-          echo "RELEASE_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"
 
           # Optional override; absent is normal, so a failed lookup falls back.
           SIGNING_FP=$(az keyvault secret show \
@@ -382,11 +375,8 @@ jobs:
           echo "BIRDO_SIGNING_CERT_FINGERPRINT=$SIGNING_FP" >> "$GITHUB_ENV"
 
       - name: Build Release APK and AAB
-        # RELEASE_STORE_FILE, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD
-        # are set as GITHUB_ENV by the Azure Key Vault step above.
-        #
-        # SENTRY_DSN comes from the job-level env: above (repo secret). Both
-        # gradle invocations below refuse to run without it.
+        # The RELEASE_* signing values come from the Azure Key Vault step above and
+        # are set for this step only (MR-2951).
         #
         # Two distribution targets from one source tree:
         #   • APK  (assembleRelease, default IS_PLAY_BUILD=false) → GitHub release,
@@ -395,6 +385,11 @@ jobs:
         #   • AAB  (bundleRelease -PplayBuild=true, IS_PLAY_BUILD=true) → Play
         #     Console. Strips all external-purchase steering to comply with the
         #     Play Payments policy.
+        env:
+          RELEASE_STORE_FILE: ${{ steps.keystore.outputs.store_file }}
+          RELEASE_STORE_PASSWORD: ${{ steps.keystore.outputs.store_password }}
+          RELEASE_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          RELEASE_KEY_PASSWORD: ${{ steps.keystore.outputs.key_password }}
         run: |
           ./gradlew assembleRelease
           # -PplayBuild flips BuildConfig.IS_PLAY_BUILD, so the bundle is a
@@ -516,7 +511,9 @@ jobs:
 
       - name: Clean up keystore
         if: ${{ always() }}
-        run: rm -f "$RUNNER_TEMP/birdo-release.jks"
+        # The runner keeps each step's output file until the job ends; the Key Vault
+        # step's goes together with the keystore (MR-2951).
+        run: rm -f "$RUNNER_TEMP/birdo-release.jks" "$(dirname "$GITHUB_OUTPUT")"/set_output_*
 
       # MR-2359: SHA256SUMS.txt lists the SIGNED APK and AAB, which no rebuild
       # can hit. UNSIGNED-SHA256SUMS.txt lists what one can: the APK with its

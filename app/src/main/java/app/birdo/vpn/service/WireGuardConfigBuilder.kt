@@ -136,13 +136,10 @@ object WireGuardConfigBuilder {
                 allowedIpCount++
             } catch (e: Exception) {
                 // Each cidr is pre-validated by require(isValidCidr) above, so
-                // this only fires on a validator/parser divergence. The comment
-                // here used to say a Log.w made that divergence "observable".
-                // It does not: R8 strips android.util.Log from the release
-                // artifact. A PARTIAL skip is the dangerous one — check() below
+                // this only fires on a validator/parser divergence. A PARTIAL skip is the dangerous one — check() below
                 // catches a total one — because dropping ::/0 while keeping
                 // 0.0.0.0/0 leaves IPv6 routing outside the tunnel. The cidr
-                // itself is not sent.
+                // itself is not named.
                 FaultReporter.report(
                     FaultReporter.PATH_CONNECT,
                     "config_allowed_ip_skipped",
