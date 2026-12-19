@@ -1828,8 +1828,7 @@ final class VpnViewModel: ObservableObject {
         // here would silently drop the second hop while the user kept paying
         // for — and believing in — a separation that no longer existed.
         if activeMultiHop != nil {
-            error = "Switching servers would replace your Multi-Hop route with "
-                + "a single hop. Disconnect first if you meant to switch."
+            error = MultiHopSwitchRefusal.message
             return
         }
         if server.id == connectedServerId { return }
