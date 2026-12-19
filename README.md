@@ -266,7 +266,7 @@ version.properties     Centralized version (single source of truth)
 - CI uses pinned action SHAs and minimal permissions
 - ProGuard/R8 obfuscation on release builds (Android)
 
-For vulnerability reports, email **security@birdo.app**.
+For vulnerability reports, email **admin@birdo.app**.
 
 ---
 
