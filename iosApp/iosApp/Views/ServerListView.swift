@@ -63,6 +63,11 @@ struct ServerListView: View {
     /// is not (5.1.1(v)).
     private var isGuest: Bool { authVM.isGuest }
 
+    /// A tap on another server was refused because a Multi-Hop session is up.
+    private var switchRefused: Bool {
+        MultiHopSwitchRefusal.belongsInServerList(error: vpnVM.error, multiHopUp: vpnVM.activeMultiHop != nil)
+    }
+
     private var filteredLocations: [PublicLocation] {
         let query = trimmedQuery
         return vpnVM.publicLocations
@@ -145,6 +150,14 @@ struct ServerListView: View {
                             .padding(.top, BirdoTheme.Spacing.sm)
                     }
 
+                    if switchRefused {
+                        // MR-3155: said here, where the tap was, and above the
+                        // list, so it shows however far that is scrolled.
+                        ErrorBanner(MultiHopSwitchRefusal.message, icon: "exclamationmark.circle")
+                            .padding(.horizontal, BirdoTheme.Spacing.lg)
+                            .padding(.top, BirdoTheme.Spacing.sm)
+                    }
+
                     if vpnVM.isLoadingServers && !vpnVM.servers.isEmpty {
                         // Refresh-with-content: thin progress bar, list stays.
                         ThinRefreshBar()
@@ -163,6 +176,7 @@ struct ServerListView: View {
                 .frame(maxWidth: .infinity)
             }
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.serversError)
+            .animation(BirdoTheme.Motion.easeStandard(), value: switchRefused)
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.isLoadingServers)
         }
         // HideNavigationBar is a no-op on macOS, where the system back chevron

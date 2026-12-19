@@ -1,5 +1,7 @@
 package app.birdo.vpn
 
+import app.birdo.vpn.service.MultiHopPolicy
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,8 +56,14 @@ class IosParityRowsGuardTest {
     fun `a settings rebuild redials the confirmed pair and a server switch refuses`() {
         assertTrue(vpnVm.contains("target = .multiHop(entry: mh.entry, exit: mh.exit)"))
         assertTrue(
-            Regex("""if activeMultiHop != nil \{\s*error = "Switching servers would replace your Multi-Hop route""")
+            Regex("""if activeMultiHop != nil \{\s*error = MultiHopSwitchRefusal\.message\s*return\s*\}""")
                 .containsMatchIn(vpnVm),
+        )
+        // MR-3155: the sentence has its own place there, and is Android's.
+        val sentence = source("$ios/Services/MultiHopRoute.swift").substringAfter("static let message = ").substringBefore("\n\n")
+        assertEquals(
+            MultiHopPolicy.DOWNGRADE_REFUSAL,
+            Regex("\"([^\"]*)\"").findAll(sentence).joinToString("") { it.groupValues[1] },
         )
     }
 
