@@ -98,7 +98,12 @@ object DohResolver {
             // third_party/cert-pins.json (vendored from birdo-shared);
             // scripts/check-cert-pins.sh enforces the match in CI.
             //
-            // Re-measured 2026-08-22 against 1.1.1.1 with SNI cloudflare-dns.com:
+            // Re-measured 2026-12-19 against 1.1.1.1, 1.0.0.1, 104.16.248.249 and
+            // 104.16.249.249 with SNI cloudflare-dns.com (sent since 2026-12-18):
+            //     leaf -> SSL.com TLS Issuing ECC CA R2
+            //          -> SSL.com TLS ECC Root CA 2022 (sent as a cross-certificate
+            //             from SecureTrust CA; the self-signed root has the same key)
+            // Sent until 2026-12-17 (measured 2026-08-22 against 1.1.1.1):
             //     leaf -> SSL.com SSL Intermediate CA ECC R2
             //          -> SSL.com Root Certification Authority ECC
             //
@@ -123,12 +128,20 @@ object DohResolver {
             // network can impersonate.
             val pinner = CertificatePinner.Builder()
                 // --- live: in the cleaned chain CertificatePinner checks ---
-                // SSL.com SSL Intermediate CA ECC R2 (presented)
+                // SSL.com TLS Issuing ECC CA R2 (presented since 2026-12-18)
+                .add("cloudflare-dns.com", "sha256/NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=")
+                // SSL.com TLS ECC Root CA 2022: presented as a cross-certificate
+                // from SecureTrust CA, and the self-signed root has the same key,
+                // so it matches whichever of the two ends the cleaned chain. It is
+                // the same lineage as the intermediate above, not a second one.
+                .add("cloudflare-dns.com", "sha256/G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=")
+                // --- presented until 2026-12-17, kept: a pin is not removed
+                // while a server may still present its chain ---
+                // SSL.com SSL Intermediate CA ECC R2
                 .add("cloudflare-dns.com", "sha256/zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE=")
-                // SSL.com Root Certification Authority ECC: Cloudflare does not
-                // send it, but it is LIVE as the trust anchor that ends the
-                // cleaned chain, so it matches today. It is the same lineage as
-                // the intermediate above, not a second one.
+                // SSL.com Root Certification Authority ECC: not sent; it was the
+                // trust anchor that ended the cleaned chain of that hierarchy,
+                // the same lineage as the intermediate above.
                 .add("cloudflare-dns.com", "sha256/oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=")
                 // --- not in today's chain ---
                 // DigiCert High Assurance EV Root CA — Cloudflare's legacy
