@@ -52,7 +52,11 @@ reasoning): a pull request cannot loosen the check it is judged by, and one
 that tightens it is held to the tighter rule at once. A change to the allowed
 line therefore lands in a pull request of its own first.
 
+Only files that git tracks are read, and from a folder inside a checkout the
+whole checkout. Anywhere else the check stops with exit code 2 and opens no file.
+
 Usage: check_dependency_verification_on.py [--root DIR]   (DIR: the repository; default .)
+Exit code: 0 verification stays on, 1 a finding, 2 DIR is not in a git checkout
 Self-test: python3 scripts/tests/check_dependency_verification_on_test.py
 """
 from __future__ import annotations
@@ -120,17 +124,22 @@ HASH_COMMENTS = {".yml", ".yaml", ".sh", ".bash", ".py", ".toml", ".cfg", ".ini"
 SLASH_COMMENTS = {".kts", ".gradle", ".kt", ".java", ".groovy"}
 
 
+def _git(root: str, *args: str) -> bytes:
+    return subprocess.run(["git", "-C", root, *args], check=True, capture_output=True).stdout
+
+
+def checkout_of(folder: str) -> str | None:
+    """The top folder of the git checkout that holds `folder`; None if there is none (or no git to ask)."""
+    try:
+        top = _git(folder, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return os.fsdecode(top).rstrip("\r\n") or None
+
+
 def tracked_files(root: str) -> list[str]:
-    """Repository-relative paths: git's index in a checkout, a walk otherwise."""
-    if os.path.exists(os.path.join(root, ".git")):
-        out = subprocess.run(["git", "-C", root, "ls-files", "-z"], check=True, capture_output=True).stdout
-        return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
-    paths = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d != ".git"]
-        for name in filenames:
-            paths.append(os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/"))
-    return sorted(paths)
+    """Repository-relative paths of the checkout at `root`, from git's index."""
+    return [p for p in _git(root, "ls-files", "-z").decode("utf-8", "surrogateescape").split("\0") if p]
 
 
 def _properties_unescape(text: str) -> str:
@@ -433,7 +442,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=".", help="the repository to check (default: .)")
     args = parser.parse_args(argv)
-    errors, read = check(args.root)
+    root = checkout_of(args.root)
+    if root is None:
+        print(f"check_dependency_verification_on.py: '{args.root}' is not in a git checkout, so no file was read.",
+              file=sys.stderr)
+        return 2
+    errors, read = check(root)
     for line in errors:
         print(line)
     if errors:
