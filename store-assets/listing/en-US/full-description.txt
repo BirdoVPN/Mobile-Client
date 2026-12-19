@@ -33,6 +33,6 @@ OPEN ABOUT WHAT WE ARE
 
 BirdoVPN uses the Android VpnService API. The persistent notification while connected is required by Android for VPN apps.
 
-Questions? support@birdo.app • Privacy policy: https://birdo.app/privacy • Terms: https://birdo.app/terms
+Questions? admin@birdo.app • Privacy policy: https://birdo.app/privacy • Terms: https://birdo.app/terms
 
 "WireGuard" is a registered trademark of Jason A. Donenfeld.
