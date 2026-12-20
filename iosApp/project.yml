@@ -487,6 +487,10 @@ targets:
       # (inbound bytes), as on Android. Foundation-only by design, pinned by
       # TunnelProofTests; VpnViewModel and the views cannot be compiled here.
       - path: iosApp/Services/TunnelProof.swift
+      # MR-1041: what a web sign-in keeps while its browser is open, removed at
+      # the app's start. Foundation-only, pinned by PendingSignInTests;
+      # SSOService and BirdoVPNApp cannot be compiled into this bundle.
+      - path: iosApp/Services/PendingSignIn.swift
       # MR-1618: the Forgot-password destination (Foundation-only).
       - path: iosApp/Services/AuthLinks.swift
       # MR-1620/1621: the status label and VoiceOver announcement mapping
