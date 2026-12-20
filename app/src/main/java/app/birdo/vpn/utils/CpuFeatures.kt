@@ -2,11 +2,9 @@ package app.birdo.vpn.utils
 
 import android.os.Build
 import android.util.Log
-import io.sentry.Sentry
-import java.io.File
 
 /**
- * CPU-feature attribution for native crash reports.
+ * CPU-feature attribution for native crashes.
  *
  * ## Why this exists
  *
@@ -16,9 +14,10 @@ import java.io.File
  * reports said *where* (an `eor3` in `keccakx2_squeezeblocks`) but not *why*
  * the same binary ran fine on flagships, and it took three independent
  * investigations to tie the seven Play devices to "no `sha3` HWCAP". This
- * puts the answer on every report up front: which optional ISA extensions
- * the kernel says this CPU has, which ABI the process runs as, and which
- * ML-KEM implementation the native library was built with.
+ * writes the answer to the log of a debug build: which optional ISA
+ * extensions the kernel says this CPU has, which ABI the process runs as, and
+ * which ML-KEM implementation the native library was built with. Release
+ * builds strip every log, and nothing is sent anywhere.
  *
  * ## What it is not
  *
@@ -35,38 +34,22 @@ import java.io.File
  *   `/proc/self/auxv` is not app-readable. Decoded here with the bit layout of
  *   the Linux uapi header `arch/arm64/include/uapi/asm/hwcap.h` (v6.12) and
  *   named with the kernel's own `/proc/cpuinfo` strings
- *   (`arch/arm64/kernel/cpuinfo.c` `hwcap_str[]`), so `cpu.sha3` here and
- *   `sha3` in a cpuinfo dump mean the same bit.
- * - The `Features` line of `/proc/cpuinfo`, which IS app-readable and carries
- *   the same information as words, for the case where the native library
- *   never loaded.
+ *   (`arch/arm64/kernel/cpuinfo.c` `hwcap_str[]`), so `sha3` here and in a
+ *   cpuinfo dump mean the same bit.
  *
  * ## Privacy
  *
  * A CPU's feature set is a property of the SoC model, shared by every unit
- * ever sold; it identifies a chip family, not a user. Tag values pass through
- * BirdoApp's `beforeSend` scrubber like everything else.
+ * ever sold; it identifies a chip family, not a user.
  */
 object CpuFeatures {
 
     private const val TAG = "CpuFeatures"
 
-    /** Sentry limits a tag value to 200 characters; longer ones are dropped server-side. */
-    private const val SENTRY_TAG_MAX = 200
-
-    /** Tags every report carries; set once at Sentry init from Kotlin-only sources. */
-    const val TAG_ABI = "birdo.abi"
-    const val TAG_CPUINFO_FEATURES = "birdo.cpu.features"
-
-    /** Tags set once the native library has loaded. */
-    const val TAG_PQ_IMPL = "birdo.pq.impl"
-    const val TAG_HWCAP = "cpu.hwcap"
-    const val TAG_HWCAP2 = "cpu.hwcap2"
-
     /**
      * arm64 `AT_HWCAP` bits, verbatim from the v6.12 uapi header (bit index ->
      * kernel `/proc/cpuinfo` name). Only the bits a native crash is likely to
-     * hinge on are decoded; the raw words are tagged as well, so nothing is
+     * hinge on are decoded; the raw words are logged as well, so nothing is
      * lost by leaving a bit out of this table.
      */
     internal val ARM64_HWCAP_BITS: Map<Int, String> = mapOf(
@@ -111,8 +94,7 @@ object CpuFeatures {
 
     /**
      * The features whose absence has caused, or would cause, a `SIGILL` in a
-     * library we ship, in the order they appear in the one-line log. Each
-     * becomes a `cpu.<name>` Sentry tag with the value `true` / `false`.
+     * library we ship, in the order they appear in the one-line log.
      */
     internal val TAGGED_FEATURES: List<String> = listOf(
         "asimd", "aes", "pmull", "sha1", "sha2", "sha3", "sha512",
@@ -131,17 +113,6 @@ object CpuFeatures {
         val decodable: Boolean,
     ) {
         fun has(name: String): Boolean = name in present
-
-        /** `cpu.<name>=true|false` for every [TAGGED_FEATURES] entry plus the raw words. */
-        fun sentryTags(): Map<String, String> {
-            val tags = LinkedHashMap<String, String>()
-            tags[TAG_HWCAP] = "0x" + hwcap.toString(16)
-            tags[TAG_HWCAP2] = "0x" + hwcap2.toString(16)
-            if (decodable) {
-                for (f in TAGGED_FEATURES) tags["cpu.$f"] = has(f).toString()
-            }
-            return tags
-        }
 
         /** One logcat line: `abi=arm64-v8a hwcap=0x... hwcap2=0x... features=fp asimd ... missing=sha3 ...`. */
         fun summary(): String {
@@ -177,64 +148,22 @@ object CpuFeatures {
         return Decoded(abi, w1, w2, present, decodable = true)
     }
 
-    /**
-     * The `Features` line of `/proc/cpuinfo` (first occurrence -- the kernel
-     * prints the same system-wide HWCAP-derived line for every core), or null
-     * when unreadable. Cheap: one small read, no parsing beyond a prefix match.
-     */
-    fun procCpuinfoFeatures(path: String = "/proc/cpuinfo"): String? =
-        runCatching {
-            File(path).useLines { lines ->
-                lines.firstOrNull { it.startsWith("Features") }
-                    ?.substringAfter(':')
-                    ?.trim()
-            }
-        }.getOrNull()
-
     /** The ABI the platform prefers for this process, or "unknown" off-device (JVM tests). */
     fun preferredAbi(): String =
         runCatching { Build.SUPPORTED_ABIS?.firstOrNull() }.getOrNull() ?: "unknown"
 
     /**
-     * Baseline attribution from Kotlin-only sources: the ABI and the cpuinfo
-     * Features line. Called once from BirdoApp right after Sentry init so that
-     * a native crash in ANY library -- including one that happens before the
-     * PQ library is ever loaded -- carries them. No-op when Sentry is not
-     * initialised (debug builds); the values are still returned for logging.
-     */
-    fun tagSentryBaseline(): Map<String, String> {
-        val tags = LinkedHashMap<String, String>()
-        tags[TAG_ABI] = preferredAbi()
-        procCpuinfoFeatures()?.let { tags[TAG_CPUINFO_FEATURES] = it.take(SENTRY_TAG_MAX) }
-        applyTags(tags)
-        return tags
-    }
-
-    /**
      * Called by RosenpassNative once `librosenpass_jni.so` has loaded, with the
      * raw HWCAP words from `nativeCpuFeatures()` and the implementation name
-     * from `nativeImplName()`. Logs one line and tags the Sentry scope, so a
-     * later native crash (the next `SIGILL`) says which feature the device
-     * lacked and which ML-KEM code was running.
+     * from `nativeImplName()`. Logs one line, so the log of a debug build says
+     * which feature the device lacked and which ML-KEM code was running when a
+     * native crash (the next `SIGILL`) follows.
      */
     fun reportNativeLoad(hwcapWords: LongArray?, pqImpl: String?): Decoded? {
         val abi = preferredAbi()
         val decoded = hwcapWords?.takeIf { it.size >= 2 }?.let { decode(abi, it[0], it[1]) }
         val impl = pqImpl?.takeIf { it.isNotBlank() } ?: "unknown"
         Log.i(TAG, "${decoded?.summary() ?: "abi=$abi hwcap=unavailable"} pq.impl=$impl")
-        val tags = LinkedHashMap<String, String>()
-        tags[TAG_ABI] = abi
-        tags[TAG_PQ_IMPL] = impl
-        decoded?.sentryTags()?.let { tags.putAll(it) }
-        applyTags(tags)
         return decoded
-    }
-
-    private fun applyTags(tags: Map<String, String>) {
-        // Sentry.setTag on an uninitialised SDK (debug builds) is a no-op on
-        // the NoOp hub; nothing here may throw into a library-load path.
-        runCatching {
-            for ((k, v) in tags) Sentry.setTag(k, v.take(SENTRY_TAG_MAX))
-        }.onFailure { Log.w(TAG, "could not tag Sentry scope: ${it.javaClass.simpleName}") }
     }
 }

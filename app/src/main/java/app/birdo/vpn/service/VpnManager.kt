@@ -2000,11 +2000,9 @@ class VpnManager @Inject constructor(
     }
 
     /**
-     * MR-2595: a counts-only line of the retry. Release builds strip
-     * android.util.Log (proguard-rules.pro), so it also goes on the
-     * crash-report breadcrumb trail, which leaves the device only with a
-     * report the user opted in to (review of #675, L3). It never names a
-     * server ([RelayRetry.noAnswerLine]).
+     * MR-2595: a counts-only line of the retry, for the log of a debug build
+     * (release builds strip it, proguard-rules.pro). It never names a server
+     * ([RelayRetry.noAnswerLine]).
      */
     private fun logRelayRetry(line: String) {
         android.util.Log.i("VpnManager", line)

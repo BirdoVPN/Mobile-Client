@@ -48,7 +48,7 @@ object BypassSockets {
         if (!protected) {
             // A bypass call that is not protected follows the app's default
             // network, which while a tunnel is up IS the tunnel — dead, on the
-            // paths that use the bypass. Throttled in FaultReporter.
+            // paths that use the bypass.
             FaultReporter.report(
                 FaultReporter.PATH_CONNECT,
                 "api_bypass_protect_failed",

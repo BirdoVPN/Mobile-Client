@@ -26,6 +26,7 @@ import androidx.core.os.HandlerCompat
 import app.birdo.vpn.BuildConfig
 import app.birdo.vpn.data.model.ConnectResponse
 import app.birdo.vpn.data.network.BypassSockets
+import app.birdo.vpn.data.network.DohResolver
 import app.birdo.vpn.data.network.NetworkMonitor
 import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.utils.FaultReporter
@@ -35,11 +36,13 @@ import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -90,6 +93,13 @@ class BirdoVpnService : VpnService() {
         private const val TAG = "BirdoVPN"
         /** Max time (ms) to allow tunnel setup before forcing an error. */
         private const val CONNECT_TIMEOUT_MS = 30_000L
+
+        /**
+         * Max time for one local step of a setup ([setupStep]). Xray needs
+         * half a second, the key exchange milliseconds; a setup has at most
+         * both, which together stay below [CONNECT_TIMEOUT_MS].
+         */
+        private const val SETUP_STEP_LIMIT_MS = 10_000L
         /**
          * What Android does with this service when the process dies: nothing,
          * on purpose.
@@ -417,14 +427,12 @@ class BirdoVpnService : VpnService() {
             _stateFlow.value = newState
             // Drift guard. There are ~19 places that publish a VpnState.Error
             // and there will be more; requiring each new one to remember a
-            // report call is exactly the shape of bug that put us here. A
-            // breadcrumb is unconditional, costs a ring-buffer slot and never
-            // a network request, and rides along on whatever event
-            // FaultReporter.report does raise — so an error branch nobody
-            // wired up still leaves a trace in the report next to it.
-            // Deliberately NOT an event: "connection timed out" and "network
-            // is blocking the VPN" are routine, and burying the engine
-            // failures under them would undo the point of reporting at all.
+            // report call is exactly the shape of bug that put us here. This
+            // line is unconditional, so an error branch nobody wired up still
+            // leaves a trace in a debug build's log. Deliberately NOT a
+            // report: "connection timed out" and "network is blocking the VPN"
+            // are routine, and burying the engine failures under them would
+            // undo the point of naming those.
             if (newState is VpnState.Error) {
                 FaultReporter.trail(FaultReporter.PATH_CONNECT, "state=Error: ${newState.message}")
             }
@@ -627,6 +635,12 @@ class BirdoVpnService : VpnService() {
         Thread(r, "birdo-tunnel-setup").apply { isDaemon = true }
     }
 
+    /** Where [setupStep] runs what may hang, so that [tunnelExecutor] does not hang with it. */
+    private val setupSteps = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** [SETUP_STEP_LIMIT_MS]; a test does not wait that long. */
+    internal var setupStepLimitMs = SETUP_STEP_LIMIT_MS
+
     /**
      * Dedicated executor for the 1 s traffic-stats poll. [readTrafficStats] makes
      * a blocking JNI call into wg-go ([WgNative.getConfig]) which locks the
@@ -752,6 +766,36 @@ class BirdoVpnService : VpnService() {
         }
     }
 
+    /**
+     * One local step of a setup that may hang: waits for it at most
+     * [SETUP_STEP_LIMIT_MS], then gives null and the setup fails (MR-1003).
+     *
+     * It used to run on [tunnelExecutor] without a limit. A hung one held that
+     * thread, and with it everything that could have ended the setup: the
+     * connect timeout, a Disconnect and the next connect all wait for it.
+     *
+     * A step that runs out of time is left alone, not interrupted: neither
+     * starting a process nor the native key exchange can be stopped half way.
+     * If it still ends, [undo] takes back what it brought up, on
+     * [tunnelExecutor] like any other transition, and has to leave the state
+     * of a newer session alone.
+     */
+    private fun <T : Any> setupStep(name: String, undo: () -> Unit, step: suspend () -> T): T? {
+        val running = setupSteps.async { step() }
+        val result = runBlocking { withTimeoutOrNull(setupStepLimitMs) { running.await() } }
+        if (result != null) return result
+        FaultReporter.report(FaultReporter.PATH_CONNECT, "setup_step_timed_out", "A setup step did not end in time: $name")
+        // Once onDestroy has run, the executor takes nothing any more.
+        running.invokeOnCompletion { if (destroyed) undo() else serial(undo) }
+        return null
+    }
+
+    /** [setupStep] for the key exchange of [uploadedPk]; a late one must not leave its PSK or mode behind. */
+    private fun quantumKeyExchange(config: ConnectResponse, uploadedPk: String?): PqExchange? =
+        setupStep("quantum key exchange", undo = { if (!quantumActive) BirdoPqManager.stop() }) {
+            BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk)
+        }
+
     /** True while [gen] is still the newest transition and the service is alive. */
     private fun isCurrent(gen: Long): Boolean = !destroyed && transitionGen.get() == gen
 
@@ -786,7 +830,10 @@ class BirdoVpnService : VpnService() {
         }
     }
 
-    private val connectTimeoutRunnable = Runnable {
+    private val connectTimeoutRunnable = Runnable { onConnectTimeout() }
+
+    /** The connect watchdog fired: no verified tunnel within [CONNECT_TIMEOUT_MS]. */
+    private fun onConnectTimeout() {
         val gen = transitionGen.get()
         serial {
             if (!isCurrent(gen) || !currentState.isConnectingPhase) return@serial
@@ -1159,9 +1206,9 @@ class BirdoVpnService : VpnService() {
         isKillSwitchEnabled = true
         if (notArmed(activateKillSwitch())) {
             // Silent failure of a security control is worse than a loud one:
-            // the user believes they are fail-closed and they are not.
-            // "Loud" has to mean loud to the OPERATOR too — Log.e is
-            // stripped from release builds, so this reports.
+            // the user believes they are fail-closed and they are not. The
+            // user is told below (publishKillSwitchFailure); the report names
+            // the failure in a debug build's log.
             FaultReporter.report(
                 FaultReporter.PATH_KILL_SWITCH,
                 "kill_switch_rearm_failed_restart",
@@ -2023,11 +2070,11 @@ class BirdoVpnService : VpnService() {
                     return
                 }
 
-                val xrayStarted = runBlocking(Dispatchers.IO) {
+                val xrayStarted = setupStep("stealth start", undo = { if (!stealthActive) XrayManager.stop() }) {
                     XrayManager.start(applicationContext, config, appPrefs.wireGuardPort) {
                         onXrayExited(gen)
                     }
-                }
+                } ?: false
                 // Checkpoint: the Xray start is the one slow step left in a
                 // setup, so it is where a Disconnect most often lands.
                 if (supersededAt(gen, "stealth start")) return
@@ -2035,7 +2082,7 @@ class BirdoVpnService : VpnService() {
                 if (xrayStarted) {
                     val xrayPort = XrayManager.getLocalPort()
                     stealthEndpointOverride = "127.0.0.1:$xrayPort"
-                    _stealthActiveFlow.value = true
+                    setStealthActive(true)
                     Log.i(TAG, "Xray Reality active — WireGuard will connect via 127.0.0.1:$xrayPort")
                 } else {
                     // XrayManager reports WHY it failed; this counts the users
@@ -2045,12 +2092,12 @@ class BirdoVpnService : VpnService() {
                         "connect_refused_stealth_start_failed",
                         "Refused to connect: the Xray stealth tunnel failed to start and a direct fallback would downgrade protection",
                     )
-                    _stealthActiveFlow.value = false
+                    setStealthActive(false)
                     failSetup(gen, SessionCopy.STEALTH_FAILED, FailureKind.STEALTH_FAILED)
                     return
                 }
             } else {
-                _stealthActiveFlow.value = false
+                setStealthActive(false)
             }
 
             // ── Phase 2: Quantum Protection (BirdoPQ v1) ──────
@@ -2076,12 +2123,10 @@ class BirdoVpnService : VpnService() {
                 Log.i(TAG, "Quantum protection enabled — deriving the BirdoPQ PSK")
                 mainHandler.post { updateNotification("Quantum key exchange…") }
 
-                val exchange = runBlocking(Dispatchers.IO) {
-                    BirdoPqManager.performKeyExchange(applicationContext, config, sessionPqKey)
-                }
+                val exchange = quantumKeyExchange(config, sessionPqKey)
                 if (supersededAt(gen, "quantum key exchange")) return
 
-                quantumPsk = exchange.pskB64
+                quantumPsk = exchange?.pskB64
                 if (quantumPsk != null) {
                     _quantumActiveFlow.value = true
                     Log.i(TAG, "PQ-PSK derived — quantum protection active")
@@ -2788,38 +2833,42 @@ class BirdoVpnService : VpnService() {
         onStealthTransport: Boolean,
         liveRebuildId: Long?,
     ) {
+        val probe = TransportProbe(
+            handle = handle,
+            // True while THIS tunnel is the live one and nothing has
+            // torn it down. Deliberately not `is Connected`: during the
+            // verify window the state is Connecting by design, and
+            // gating on Connected would abort the probe instantly and
+            // strand the connect. A kill-switch arm clears tunnelHandle,
+            // so it is covered by the handle check.
+            isAlive = {
+                tunnelHandle == handle &&
+                    currentState !is VpnState.Disconnected &&
+                    currentState !is VpnState.Disconnecting &&
+                    currentState !is VpnState.Error
+            },
+            windowMs = if (liveRebuildId != null) LiveRebuildPolicy.PROBE_WINDOW_MS else TransportProbe.WINDOW_MS,
+        )
         val verdict = try {
-            TransportProbe(
-                handle = handle,
-                // True while THIS tunnel is the live one and nothing has
-                // torn it down. Deliberately not `is Connected`: during the
-                // verify window the state is Connecting by design, and
-                // gating on Connected would abort the probe instantly and
-                // strand the connect. A kill-switch arm clears tunnelHandle,
-                // so it is covered by the handle check.
-                isAlive = {
-                    tunnelHandle == handle &&
-                        currentState !is VpnState.Disconnected &&
-                        currentState !is VpnState.Disconnecting &&
-                        currentState !is VpnState.Error
-                },
-                windowMs = if (liveRebuildId != null) LiveRebuildPolicy.PROBE_WINDOW_MS else TransportProbe.WINDOW_MS,
-            ).await()
-        } catch (t: Throwable) {
-            // Never strand the connect on an unexpected probe failure: with
-            // no evidence either way, fall back to the pre-gate behaviour
-            // and let TunnelMonitor's stall detection own the tunnel.
-            // Reported, not only logged: this is the one branch that tells
-            // the user "Connected" with no evidence, and because it
-            // publishes Connected rather than Error the updateState
-            // breadcrumb never fires for it.
-            FaultReporter.report(
-                FaultReporter.PATH_CONNECT,
-                "transport_probe_threw",
-                "Transport probe threw — publishing Connected unverified",
-                t,
-            )
-            TransportProbe.Result.HANDSHAKE_OK
+            probe.await()
+        } catch (first: Throwable) {
+            // Once more, with a full window of its own: one hiccup must not
+            // cost a working tunnel. Twice the window still ends before the
+            // connect watchdog.
+            FaultReporter.trail(FaultReporter.PATH_CONNECT, "transport probe threw ${first.javaClass.simpleName} — trying once more")
+            try {
+                probe.await()
+            } catch (t: Throwable) {
+                // No evidence either way, so no Connected (MR-980). The Error
+                // that follows says only that the setup failed; why is here.
+                FaultReporter.report(
+                    FaultReporter.PATH_CONNECT,
+                    "transport_probe_threw",
+                    "Transport probe threw twice — the tunnel could not be checked, so the connect fails",
+                    t,
+                )
+                TransportProbe.Result.UNVERIFIED
+            }
         }
         // The verdict is a transition like any other: serialised, and
         // dropped if a newer one (a Disconnect, a switch) owns the tunnel.
@@ -2871,6 +2920,12 @@ class BirdoVpnService : VpnService() {
             // The tunnel went away while probing (disconnect, switch, kill
             // switch). Whoever tore it down owns the state.
             TransportProbe.Result.ABORTED -> Unit
+
+            // MR-980: ends like any other failed setup. No stealth fallback
+            // and no no-answer mark: a probe that could not look says nothing
+            // about the network or the server.
+            TransportProbe.Result.UNVERIFIED ->
+                failSetup(gen, SessionCopy.ENGINE_FAILED, FailureKind.NEVER_ESTABLISHED)
         }
     }
 
@@ -3006,8 +3061,7 @@ class BirdoVpnService : VpnService() {
             if (config.rosenpassPublicKey == null || config.rosenpassEndpoint == null) return null
             // BirdoPqManager reports the specific cause. A key mismatch
             // (MR-2597) keeps the live session like any other refusal here.
-            psk = runBlocking(Dispatchers.IO) { BirdoPqManager.performKeyExchange(applicationContext, config, uploadedPk) }
-                .pskB64 ?: return null
+            psk = quantumKeyExchange(config, uploadedPk)?.pskB64 ?: return null
         }
         if (!app.birdo.vpn.utils.NativeLibraryVerifier.verifyLibrary(this, "wg-go") || !WgNative.init()) return null
         val effective = if (psk != null) config.copy(presharedKey = psk) else config
@@ -3045,6 +3099,9 @@ class BirdoVpnService : VpnService() {
                 failLiveRebuildClosed(gen, id, noAnswer)
             }
             TransportProbe.Result.ABORTED -> completeLiveRebuild(id, LiveRebuildPolicy.Event.SUPERSEDED)
+
+            // MR-980: like the swap's own failures, not the new server's.
+            TransportProbe.Result.UNVERIFIED -> failLiveRebuildClosed(gen, id)
         }
     }
 
@@ -3067,10 +3124,21 @@ class BirdoVpnService : VpnService() {
     }
 
     /**
+     * The one writer of [stealthActive] (MR-953 F5, review of #622).
+     *
+     * The end of Stealth leaves the system-resolver answer DohResolver kept from
+     * before Stealth began: a switch or a re-dial is the same session the user
+     * started, and its /connect usually reuses a pooled connection with no
+     * lookup of its own. A stop the user asked for forgets it ([stopTunnel]).
+     */
+    private fun setStealthActive(active: Boolean) {
+        _stealthActiveFlow.value = active
+    }
+
+    /**
      * Publish the verified-connected state. Called only after a WireGuard
-     * handshake has been observed on [handle] (or on a build that cannot be
-     * probed at all), so every "Protected" surface it lights up is backed by a
-     * tunnel that has demonstrably passed a packet.
+     * handshake has been observed on [handle], so every "Protected" surface it
+     * lights up is backed by a tunnel that has demonstrably passed a packet.
      */
     private fun publishConnected(handle: Int) {
         // A switch/reconnect may have superseded this tunnel while we probed.
@@ -3144,7 +3212,11 @@ class BirdoVpnService : VpnService() {
         _connectedServerFlow.value = null
         _connectedSinceFlow.value = 0L
         _rxBytesFlow.value = 0L; _txBytesFlow.value = 0L; _publicIpFlow.value = null
-        _stealthActiveFlow.value = false; _quantumActiveFlow.value = false
+        setStealthActive(false); _quantumActiveFlow.value = false
+        // MR-953 F5 (review of #622, item 2): the system-resolver answer kept
+        // for Stealth ends with the session the user ends. A switch, a
+        // re-dial or an error stop keeps it for the session that follows.
+        if (userInitiated) DohResolver.forgetSystemAnswers()
         updateWidgetState(false, null)
         if (reason == null && shouldPostDisconnectedNotice(userInitiated, appPrefs.notificationsEnabled)) {
             notifManager.postDisconnectedNotification()
@@ -3240,7 +3312,7 @@ class BirdoVpnService : VpnService() {
         _connectedServerFlow.value = null
         _connectedSinceFlow.value = 0L
         _rxBytesFlow.value = 0L; _txBytesFlow.value = 0L; _publicIpFlow.value = null
-        _stealthActiveFlow.value = false; _quantumActiveFlow.value = false
+        setStealthActive(false); _quantumActiveFlow.value = false
         // Report Disconnected so VpnManager's bounded wait proceeds to the /connect
         // + ACTION_START rebuild. The blocking interface (killSwitchActive) stays up.
         updateState(VpnState.Disconnected)
@@ -3327,9 +3399,24 @@ class BirdoVpnService : VpnService() {
         } catch (_: Exception) { /* already unregistered */ }
     }
 
-    /** Stop Xray Reality and BirdoPQ, zeroing all PQ key material. */
+    /**
+     * Stop Xray Reality and BirdoPQ, zeroing all PQ key material, and end
+     * Stealth.
+     *
+     * MR-953 F5 (review of #622): Xray is stopped here. The only other stop is
+     * the undo of a start that hung (startTunnel), while Stealth is off. Every
+     * teardown and every failed or abandoned setup comes through it
+     * (stopTunnel, switchTeardown, failSetup, supersededAt, the connect
+     * timeout, onXrayExited, the transport probe's failure, an interrupted
+     * setup, handleReleaseBlock, onDestroy). The flag used to be reset only
+     * by the first two, so a Stealth connect that timed out left it true with
+     * no Xray running, and DohResolver failed closed for the life of the
+     * process: sign-in and a plain connect included, on a network that
+     * blocks DoH.
+     */
     private fun cleanupStealthAndQuantum() {
         try { XrayManager.stop() } catch (e: Exception) { Log.w(TAG, "Error stopping Xray", e) }
+        setStealthActive(false)
         // Names THIS session's pair only: a stale generation's teardown must not
         // wipe the pair a newer dial uploaded (MR-703).
         try { BirdoPqManager.stop(sessionPqKey) } catch (e: Exception) { Log.w(TAG, "Error stopping BirdoPQ", e) }
