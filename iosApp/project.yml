@@ -405,6 +405,10 @@ targets:
       # amount ever broken). SwiftUI + BirdoTheme + StoreCatalog only, laid out
       # by UnbrokenAmountTests.
       - path: iosApp/Views/Components/PlanCardHeader.swift
+      # MR-3213: the top bars' clearance of the iPad's window buttons. SwiftUI
+      # only, laid out by WindowControlsClearanceLayoutTests, where no window
+      # buttons are near: there it must change nothing.
+      - path: iosApp/Views/Components/WindowControlsClearance.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift
