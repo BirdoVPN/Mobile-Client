@@ -42,7 +42,7 @@ reported. Nothing changed here.
 | Validate the server's list | `VPNConnectionConfig.validate` (`ConnectWire.swift:243-251`) | An unparseable CIDR or more than 32 entries refuses the connect before any profile is written. | `TunnelRoutesTests.testValidationRefusesAnInvalidAllowedIP` |
 | Build AllowedIPs | `TunnelRoutes.allowedIPs` (new in this PR), called from `VPNManager.buildRedactedWireGuardConfig` (`VPNManager.swift:1005`) | No entries become the full tunnel; `::/0` and `0.0.0.0/0` are always present, as on Android; every entry is written as its network address. | `TunnelRoutesTests` |
 | AllowedIPs to `includedRoutes` | WireGuardKit `PacketTunnelSettingsGenerator.includedRoutes` (`PacketTunnelSettingsGenerator.swift:148-170`, vendored) | The interface addresses are masked (`maskedAddress()`, `:154`, `:158`), but each peer AllowedIP becomes a route exactly as written (`:164-170`). Until this PR, `10.0.0.1/8` reached `NEIPv4Route` with its host bits. Now `TunnelRoutes` clears them first. WireGuard masks AllowedIPs itself, so the tunnel carries the same prefix. | `TunnelRoutesTests.testHostBitsAreCleared`, `testEveryRouteIsANetworkAddress` |
-| Apply the settings | `WireGuardAdapter.setNetworkSettings` (vendored, local patch 5), on start, update and resume | An error from `setTunnelNetworkSettings` throws `.setNetworkSettings`. `adapter.start` then completes with that error and `PacketTunnelProvider` fails `startTunnel` with `TunnelError.adapterFailed`, so the system reports the start failed, not Connected. No answer at all is asked once more, then fails the same way (MR-953 F4, `TunnelSettingsApply`). A resume after a path change that cannot apply them is retried, then treated as a dead tunnel (`TunnelResumeWatchdog`). | `TunnelSettingsApplyTests`, `TunnelResumeWatchdogTests`, `TunnelSettingsApplyWiringTests`; guard: `MobileMiscRowsGuardTest` pins the provider's error completion |
+| Apply the settings | `WireGuardAdapter.setNetworkSettings` (vendored, local patch 5), on start, update and resume | An error from `setTunnelNetworkSettings` throws `.setNetworkSettings`. `adapter.start` then completes with that error and `PacketTunnelProvider` fails `startTunnel` with `TunnelError.adapterFailed`, so the system reports the start failed, not Connected. No answer at all is asked once more, then fails the same way (MR-953 F4, `TunnelSettingsApply`); a start that fails so is charged to the circuit breaker like a dead tunnel (MR-2829, `TunnelStartCharge`). A resume after a path change that cannot apply them is retried, then treated as a dead tunnel (`TunnelResumeWatchdog`). | `TunnelSettingsApplyTests`, `TunnelResumeWatchdogTests`, `TunnelStartChargeTests`, `TunnelSettingsApplyWiringTests`; guard: `MobileMiscRowsGuardTest` pins the provider's error completion |
 | "Protected" | MR-974: only after a handshake is proven on the session (`TunnelProof`) | — | `TunnelProofTests` |
 | Kill switch | `includeAllNetworks` + `enforceRoutes` (`KillSwitchProfile.swift`) | With the kill switch on, the system routes everything into the tunnel whatever `includedRoutes` says, and drops what cannot go through it. | `KillSwitchProfileTests` |
 
@@ -65,7 +65,16 @@ could turn an early answer into a timeout; that is fixed with it. A success
 from any request is final, an error only from the latest one. One dead tunnel
 is charged to the breaker once per session (`TunnelChargeLatch`), whichever
 detector reports it first, so a held tunnel whose resume later fails does not
-spend a second re-dial.
+spend a second re-dial. A start whose settings were never applied is charged
+the same way (MR-2829): before, on-demand re-dialled it every 10 s or so and
+the breaker never counted it. There is no tunnel to hold at a start, so a start
+that trips the breaker fails with the breaker's error, and the app's fail-open
+turns on-demand off the next time the app runs. Nothing gates a start on the
+trip, so while the app stays suspended on-demand keeps re-dialling, each attempt
+still waiting out the settings. A re-dial that comes up and proves a handshake
+spends the trip: the extension clears it, so the app does not stop that working
+tunnel (`TunnelCircuitBreaker.handshakeSpendsTrip`). A trip whose cooldown has
+lapsed is spent too, and the next failure starts a fresh streak.
 
 ### Excluded routes
 

@@ -80,6 +80,8 @@ packages:
     #      the start/update/resume fails (TunnelSettingsApply.swift). A failed
     #      resume is retried on a timer and then reported to the provider
     #      through onResumeExhausted (TunnelResumeWatchdog.swift).
+    #      TunnelSettingsApplyTimedOut is public (MR-2829), so the provider can
+    #      tell a start the system never answered from one it refused.
     path: Vendor/wireguard-apple
 
 targets:
