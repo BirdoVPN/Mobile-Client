@@ -86,6 +86,9 @@ struct PrimaryButton: View {
                 }
             }
             .foregroundStyle(active ? contentColor : BirdoTheme.white40)
+            // MR-3102: where the text decides the height, at the large sizes,
+            // it stood 2 pt from the edge. At the default size `height` decides.
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: height)
             .background(
                 RoundedRectangle(cornerRadius: BirdoTheme.Radius.sub, style: .continuous)

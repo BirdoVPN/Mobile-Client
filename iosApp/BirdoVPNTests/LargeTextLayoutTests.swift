@@ -216,6 +216,27 @@ final class LargeTextLayoutTests: XCTestCase {
         XCTAssertLessThan(before, needed - 1, "two lines hold the whole title: this case no longer shows the bug")
     }
 
+    /// MR-3102: at the large sizes the title decides the button's height, and it
+    /// stood 2 pt from the edge. 8 pt stay free above and below it. At the default
+    /// size the button is as high as it is asked to be, as before.
+    func testAButtonKeepsRoomAboveAndBelowItsTitle() {
+        let title = "Create a new anonymous account"
+        let font = BirdoFontToken(size: 14, weight: .semibold)
+        for size in largeSizes {
+            for screen in screens {
+                let width = screen - 2 * 32
+                let text = laidOut(Text(title).font(font), width: width, size: size).height
+                XCTAssertGreaterThan(text, 52, "\(width) pt at \(size): the minimum height decides here")
+                let button = laidOut(PrimaryButton(title, variant: .brand) {}, width: width, size: size).height
+                XCTAssertGreaterThanOrEqual(button, text + 2 * 8 - 0.5, "\(width) pt at \(size)")
+            }
+        }
+        for height: CGFloat in [44, 48, 52] {
+            let button = PrimaryButton("Restore Purchases", variant: .secondary, icon: "arrow.clockwise", height: height) {}
+            XCTAssertEqual(laidOut(button, width: 343, size: .large).height, height, accuracy: 0.5)
+        }
+    }
+
     // MARK: - Text fields
 
     /// The sign-in sheet on an iPhone 17 Pro at the largest size showed
@@ -244,6 +265,31 @@ final class LargeTextLayoutTests: XCTestCase {
         }
     }
 
+    // MARK: - The licence text
+
+    /// MR-3102: every plain word of the bundled text fits on a line at the
+    /// largest size the screen lets it grow to. Web addresses, paths and the
+    /// rulers are longer than a line at any size. Without that limit words broke.
+    func testNoPlainWordOfTheLicenceTextBreaks() throws {
+        let screen = try source("iosApp/Views/AcknowledgementsView.swift")
+        let found = try XCTUnwrap(screen.firstMatch(of: #/static let largestText: CGFloat = (\d+)/#))
+        let largest = try XCTUnwrap(Double(found.output.1))
+        XCTAssertTrue(screen.contains(".birdoFont(12, design: .monospaced, max: Self.largestText)"))
+        XCTAssertGreaterThanOrEqual(largest, 24, "less than twice the size at the default setting")
+
+        let text = try String(contentsOf: iosRoot.appendingPathComponent("iosApp/Acknowledgements.txt"), encoding: .utf8)
+        let words = Set(text.split(whereSeparator: \.isWhitespace).map(String.init))
+            .filter { $0.wholeMatch(of: #/["'(]*[A-Za-z]+["').,;:]*/#) != nil }
+        let longest = try XCTUnwrap(words.max { $0.count < $1.count })
+        XCTAssertGreaterThanOrEqual(longest.count, 16, "the text was not read: \(words.count) words")
+
+        let width: CGFloat = 320 - 2 * 16
+        let held = BirdoFontToken(size: 12, design: .monospaced, maxSize: CGFloat(largest))
+        XCTAssertLessThanOrEqual(oneLine(longest, held, .accessibility5).width, width, longest)
+        XCTAssertGreaterThan(oneLine(longest, BirdoFontToken(size: 12, design: .monospaced), .accessibility5).width, width,
+                             "\(longest) fits without the limit: is it still needed?")
+    }
+
     // MARK: - The screens use them (they cannot be compiled into this bundle)
 
     func testEachScreenUsesThePieces() throws {
@@ -263,11 +309,17 @@ final class LargeTextLayoutTests: XCTestCase {
         let sso = try slice("iosApp/Views/LoginView.swift", from: "private func ssoButton(", to: ".frame(maxWidth: .infinity, minHeight: 48)")
         XCTAssertTrue(sso.contains(".fixedSize(horizontal: false, vertical: true)"), sso)
         XCTAssertFalse(sso.contains(".lineLimit("), sso)
+        XCTAssertTrue(sso.contains(".padding(.horizontal, 12)"), sso)
+        // "Sign up" goes under the question (MR-3102).
+        let signUp = try slice("iosApp/Views/LoginView.swift", from: "private var signUpRow:", to: "Text(\"Sign up\")")
+        XCTAssertTrue(signUp.contains("dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout("), signUp)
         XCTAssertTrue(try source("iosApp/Views/LoginView.swift").contains(
             "header content } .fixedSize(horizontal: false, vertical: true) .frame(maxWidth: 480)"))
 
         let home = try source("iosApp/Views/HomeView.swift")
         XCTAssertTrue(home.contains("if twoLines { HStack(spacing: 10) { brandLockup"))
+        // Nothing scrolls over the clock (MR-3102).
+        XCTAssertTrue(home.contains(".scrollBounceBehavior(.basedOnSize) .topEdgeScrim()"))
         let names = [
             try slice("iosApp/Views/HomeView.swift", from: "private var brandLockup:", to: "private var topBar:"),
             try slice("iosApp/Views/HomeView.swift", from: "private var serverSelector:", to: ".accessibilityHint(\"Select server\")"),
@@ -279,7 +331,20 @@ final class LargeTextLayoutTests: XCTestCase {
         }
     }
 
+    /// MR-3102: the plan cards and the footer said "Apple Account", and the line
+    /// under Restore Purchases "Apple ID". Apple calls it Apple Account.
+    func testThePlansPageSaysAppleAccount() throws {
+        for path in ["Views/SubscriptionView.swift", "Services/StoreCatalog.swift", "Services/StoreKitService.swift"] {
+            let text = try source("iosApp/" + path)
+            XCTAssertTrue(text.contains("Apple Account"), path)
+            XCTAssertFalse(text.contains("Apple ID"), path)
+        }
+    }
+
     // MARK: - Helpers
+
+    /// .../iosApp/BirdoVPNTests/ThisFile.swift -> .../iosApp
+    private let iosRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 
     /// Every `title: "..."` of a screen.
     private func rowTitles(_ path: String) throws -> [String] {
@@ -298,9 +363,7 @@ final class LargeTextLayoutTests: XCTestCase {
 
     /// The file's code lines, whitespace runs as one space.
     private func source(_ path: String) throws -> String {
-        // .../iosApp/BirdoVPNTests/ThisFile.swift -> .../iosApp
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        try String(contentsOf: iosRoot.appendingPathComponent(path), encoding: .utf8)
             .components(separatedBy: .newlines)
             .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
             .joined(separator: " ")

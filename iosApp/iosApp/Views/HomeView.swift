@@ -183,6 +183,8 @@ struct HomeView: View {
                         .frame(minHeight: proxy.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                // MR-3102: scrolled, the app's name ran over the clock.
+                .topEdgeScrim()
             }
         } else {
             stackedContent
