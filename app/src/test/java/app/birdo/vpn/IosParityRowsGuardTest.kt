@@ -1,5 +1,7 @@
 package app.birdo.vpn
 
+import app.birdo.vpn.service.MultiHopPolicy
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -54,15 +56,21 @@ class IosParityRowsGuardTest {
     fun `a settings rebuild redials the confirmed pair and a server switch refuses`() {
         assertTrue(vpnVm.contains("target = .multiHop(entry: mh.entry, exit: mh.exit)"))
         assertTrue(
-            Regex("""if activeMultiHop != nil \{\s*error = "Switching servers would replace your Multi-Hop route""")
+            Regex("""if activeMultiHop != nil \{\s*error = MultiHopSwitchRefusal\.message\s*return\s*\}""")
                 .containsMatchIn(vpnVm),
+        )
+        // MR-3155: the sentence has its own place there, and is Android's.
+        val sentence = source("$ios/Services/MultiHopRoute.swift").substringAfter("static let message = ").substringBefore("\n\n")
+        assertEquals(
+            MultiHopPolicy.DOWNGRADE_REFUSAL,
+            Regex("\"([^\"]*)\"").findAll(sentence).joinToString("") { it.groupValues[1] },
         )
     }
 
     @Test
     fun `Home says Multi-Hop and names entry and exit`() {
         assertTrue(home.contains("""vpnVM.activeMultiHop != nil ? "Protected · Multi-Hop" : "Protected""""))
-        assertTrue(home.contains("""Text("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)")"""))
+        assertTrue(home.contains("""WholeWordText("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)", lines: 1)"""))
     }
 
     @Test
@@ -242,7 +250,7 @@ class IosParityRowsGuardTest {
 
     @Test
     fun `the kill-switch chip reads the system's configuration fresh, isEnabled included`() {
-        // vpn-d3 review: the VPN switched off in iOS Settings, or another VPN
+        // From a review: the VPN switched off in iOS Settings, or another VPN
         // chosen there, never reached the in-memory manager.
         assertTrue(
             source("$ios/Services/KillSwitchChip.swift")
@@ -260,7 +268,7 @@ class IosParityRowsGuardTest {
         assertFalse(refresh.contains("manager ="))
     }
 
-    // ── vpn-d3 review M1: an unfinished fresh-install clean-up ───────────────
+    // ── Review finding M1: an unfinished fresh-install clean-up ──────────────
 
     @Test
     fun `an unfinished fresh-install clean-up is never mistaken for an upgrade`() {

@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -46,10 +45,11 @@ import app.birdo.vpn.service.BirdoVpnService
 import app.birdo.vpn.service.VpnState
 import app.birdo.vpn.service.isConnectingPhase
 import app.birdo.vpn.ui.AppCoverPolicy
+import app.birdo.vpn.ui.LaunchLinks
 import app.birdo.vpn.ui.components.AppCoverHost
 import app.birdo.vpn.ui.components.BirdoAlertDialog
+import app.birdo.vpn.ui.components.SettingsResetDialog
 import app.birdo.vpn.ui.navigation.BirdoNavGraph
-import app.birdo.vpn.ui.navigation.Screen
 import app.birdo.vpn.ui.shouldExplainNotifications
 import app.birdo.vpn.ui.theme.BirdoTheme
 import app.birdo.vpn.ui.viewmodel.VpnViewModel
@@ -84,11 +84,7 @@ class MainActivity : FragmentActivity() {
      *  re-arm the lock mid-authentication and cause a prompt loop. */
     private var isAuthenticating = false
 
-    /** Deep link route to navigate to on startup */
-    private val deepLinkRoute = mutableStateOf<String?>(null)
-
-    /** Native-SSO redirect payload (code, state) from birdo://auth. */
-    private val oauthCallback = mutableStateOf<Pair<String, String>?>(null)
+    private val links = LaunchLinks()
 
     private var vpnPermissionCallback: (() -> Unit)? = null
     private var vpnPermissionDeniedCallback: (() -> Unit)? = null
@@ -99,6 +95,9 @@ class MainActivity : FragmentActivity() {
      * dialog over whatever was on screen, the consent screen included.
      */
     private val rootWarningPending = mutableStateOf(false)
+
+    /** The integrity check reset the protected settings and the user has not been told yet. */
+    private val settingsResetPending = mutableStateOf(false)
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -136,8 +135,7 @@ class MainActivity : FragmentActivity() {
         checkRootStatus()
         verifySettingsIntegrity()
         startPlayRailOnceConsented()
-        deepLinkRoute.value = parseDeepLink(intent)
-        oauthCallback.value = parseOAuthCallback(intent)
+        links.onCreate(intent, savedInstanceState)
 
         // Covered on a cold start when Hide App Contents is on; a recreation
         // (fold, rotation, theme change) keeps whatever it was (A2-046).
@@ -195,15 +193,16 @@ class MainActivity : FragmentActivity() {
                             },
                             appPreferences = appPreferences,
                             networkMonitor = networkMonitor,
-                            deepLinkRoute = deepLinkRoute.value,
-                            onDeepLinkConsumed = { deepLinkRoute.value = null },
-                            oauthCallback = oauthCallback.value,
-                            onOauthConsumed = { oauthCallback.value = null },
+                            deepLinkRoute = links.route,
+                            onDeepLinkConsumed = links::onRouteOpened,
+                            oauthCallback = links.signIn,
+                            onOauthConsumed = links::onSignInTaken,
                         )
 
                         if (!covered) {
                             NotificationPermissionExplainer(vpnViewModel)
                             RootWarning()
+                            SettingsResetWarning()
                         }
                     }
                 }
@@ -214,6 +213,7 @@ class MainActivity : FragmentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_COVERED, isLocked.value)
+        links.save(outState)
     }
 
     /**
@@ -286,6 +286,20 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    /** Tells the user about a settings reset wherever the app opens, after consent (MR-1007). */
+    @Composable
+    private fun SettingsResetWarning() {
+        val consented by appPreferences.hasAcceptedCurrentConsentFlow
+            .collectAsState(initial = appPreferences.hasAcceptedCurrentConsent)
+        if (!settingsResetPending.value || !consented) return
+        SettingsResetDialog(
+            onAcknowledge = {
+                appPreferences.settingsResetNoticePending = false
+                settingsResetPending.value = false
+            },
+        )
+    }
+
     private fun notificationsGranted(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
@@ -307,18 +321,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Replace the activity's stored intent: without setIntent(), an
-        // activity recreation (process restore, config change) re-reads the
-        // ORIGINAL launch intent via getIntent() and replays an already-consumed
-        // deep link / OAuth callback — retrying the code exchange with a dead
-        // code and surfacing a spurious sign-in failure.
+        // The sign-in link that LaunchLinks may have to read again when the
+        // activity is made anew is this one, not the one it was started with.
         setIntent(intent)
-        parseDeepLink(intent)?.let { route ->
-            deepLinkRoute.value = route
-        }
-        parseOAuthCallback(intent)?.let { cb ->
-            oauthCallback.value = cb
-        }
+        links.onNewIntent(intent)
     }
 
     override fun onResume() {
@@ -344,6 +350,9 @@ class MainActivity : FragmentActivity() {
         super.onStop()
         // POWER: UI is no longer visible — let the service throttle stats reads.
         BirdoVpnService.uiForeground = false
+        // A setting whose signature failed is signed now, before the process
+        // can end and the next start takes the change for tampering (MR-1007).
+        appPreferences.signSettingsAgainIfNeeded()
         // Raise the cover when the app leaves the foreground, so returning to
         // it asks again. See AppCoverPolicy for the two exceptions.
         if (AppCoverPolicy.coverOnStop(
@@ -443,46 +452,6 @@ class MainActivity : FragmentActivity() {
     }
 
     /**
-     * Parse incoming deep links (navigation only — none auto-connect the VPN):
-     * - birdo://connect  → Home screen
-     * - birdo://servers  → Server list
-     * - birdo://settings → Settings
-     * - https://birdo.app/connect   → Home screen
-     * - https://birdo.app/dashboard → Home screen
-     */
-    private fun parseDeepLink(intent: Intent?): String? {
-        val data: Uri = intent?.data ?: return null
-        return when {
-            data.scheme == "birdo" -> when (data.host) {
-                "connect" -> Screen.Home.route
-                "servers" -> Screen.ServerList.route
-                "settings" -> Screen.Settings.route
-                else -> null
-            }
-            data.host == "birdo.app" -> when {
-                data.path?.startsWith("/connect") == true -> Screen.Home.route
-                data.path?.startsWith("/dashboard") == true -> Screen.Home.route
-                else -> null
-            }
-            else -> null
-        }
-    }
-
-    /**
-     * Native-SSO redirect: `birdo://auth?code=<handoff>&state=<state>`. Returns
-     * the (code, state) pair for the ViewModel to exchange, or null for any other
-     * intent. Kept separate from [parseDeepLink] (which returns a nav route) — the
-     * SSO callback carries data, not a destination.
-     */
-    private fun parseOAuthCallback(intent: Intent?): Pair<String, String>? {
-        val data: Uri = intent?.data ?: return null
-        if (data.scheme != "birdo" || data.host != "auth") return null
-        val code = data.getQueryParameter("code") ?: return null
-        val state = data.getQueryParameter("state") ?: return null
-        return code to state
-    }
-
-    /**
      * Verify HMAC of critical settings on startup.
      * If settings were tampered (e.g. kill switch disabled outside the app),
      * reset them to safe defaults and re-sign.
@@ -502,12 +471,20 @@ class MainActivity : FragmentActivity() {
                 // Reset EVERY protected key, not just the four booleans: a tampered
                 // custom_dns_* (DNS hijack) or split_tunnel_apps (VPN bypass) would
                 // otherwise survive and be re-signed with a valid HMAC.
-                appPreferences.resetProtectedSettingsToSafeDefaults()
-                // And say so, once, on Settings (A2-047): a reset caused by a
-                // Keystore hiccup is indistinguishable from tampering, and done
-                // silently it reads as the app forgetting the user's settings.
+                if (!appPreferences.resetProtectedSettingsToSafeDefaults()) {
+                    // The refused values are still in force (reported there as
+                    // settings_reset_failed). So no message may say that they
+                    // are gone, and nothing below may sign them: the next
+                    // start has to refuse them again.
+                    return
+                }
+                // And say so, once, wherever the app opens (A2-047, MR-1007): a
+                // reset caused by a Keystore hiccup is indistinguishable from
+                // tampering, and done silently it reads as the app forgetting
+                // the user's settings.
                 appPreferences.settingsResetNoticePending = true
             }
+            settingsResetPending.value = appPreferences.settingsResetNoticePending
             // LIVE-PORT53: a saved "53" or custom WireGuard port can never
             // connect. Retired here, with the protected settings verified (or
             // reset): the rewrite re-signs them, and before the check it would

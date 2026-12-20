@@ -1,3 +1,5 @@
-Signing in now includes a short device check when needed.
-
-Security and stability updates.
+• Secure DNS keeps working: updated certificate checks for our DNS provider.
+• If a server doesn't answer, the app automatically tries another one.
+• Stronger post-quantum connection checks.
+• Sign-out and account deletion fixes, including a screen stuck on "Disconnecting…".
+• Security and stability updates.

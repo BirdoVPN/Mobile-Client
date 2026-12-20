@@ -63,6 +63,11 @@ struct ServerListView: View {
     /// is not (5.1.1(v)).
     private var isGuest: Bool { authVM.isGuest }
 
+    /// A tap on another server was refused because a Multi-Hop session is up.
+    private var switchRefused: Bool {
+        MultiHopSwitchRefusal.belongsInServerList(error: vpnVM.error, multiHopUp: vpnVM.activeMultiHop != nil)
+    }
+
     private var filteredLocations: [PublicLocation] {
         let query = trimmedQuery
         return vpnVM.publicLocations
@@ -145,6 +150,14 @@ struct ServerListView: View {
                             .padding(.top, BirdoTheme.Spacing.sm)
                     }
 
+                    if switchRefused {
+                        // MR-3155: said here, where the tap was, and above the
+                        // list, so it shows however far that is scrolled.
+                        ErrorBanner(MultiHopSwitchRefusal.message, icon: "exclamationmark.circle")
+                            .padding(.horizontal, BirdoTheme.Spacing.lg)
+                            .padding(.top, BirdoTheme.Spacing.sm)
+                    }
+
                     if vpnVM.isLoadingServers && !vpnVM.servers.isEmpty {
                         // Refresh-with-content: thin progress bar, list stays.
                         ThinRefreshBar()
@@ -163,6 +176,7 @@ struct ServerListView: View {
                 .frame(maxWidth: .infinity)
             }
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.serversError)
+            .animation(BirdoTheme.Motion.easeStandard(), value: switchRefused)
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.isLoadingServers)
         }
         // HideNavigationBar is a no-op on macOS, where the system back chevron
@@ -585,23 +599,21 @@ private struct PublicLocationRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 12) {
+            IconRow(spacing: 12) {
                 Text(location.flag)
                     .birdoFont(24)
                     .accessibilityHidden(true)
-
+            } words: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(location.city.isEmpty ? location.countryName : location.city)
+                    WholeWordText(location.city.isEmpty ? location.countryName : location.city, lines: 1)
                         .birdoFont(15, weight: .semibold)
                         .foregroundStyle(BirdoTheme.onSurface)
-                        .lineLimit(1)
-                    Text(subtitle)
+                    WholeWordText(subtitle, lines: 1)
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.white60)
-                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-
+            } control: {
                 Text("Set up")
                     .birdoFont(12, weight: .semibold)
                     .foregroundStyle(BirdoTheme.accent)
@@ -662,8 +674,16 @@ private struct ServerRow: View {
     private var isLocked: Bool { !server.accessible }
     private var isSelectable: Bool { server.isOnline && !isLocked }
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
-        HStack(spacing: 0) {
+        // MR-2486: at the accessibility text sizes the name and what follows
+        // it ("Switching…", the plan) are one under the other.
+        let large = dynamicTypeSize.isAccessibilitySize
+        let nameLine = large
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 6))
+        IconRow(spacing: 0) {
             // Flag badge
             Text(server.flag)
                 .birdoFont(20, max: 26)
@@ -673,16 +693,13 @@ private struct ServerRow: View {
                         .fill(BirdoTheme.surfaceRaised)
                 )
                 .accessibilityHidden(true)
-
-            Spacer().frame(width: 12)
-
+        } words: {
             // Name + location
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(server.name)
+                nameLine {
+                    WholeWordText(server.name, lines: 1)
                         .birdoFont(14, weight: .semibold)
                         .foregroundStyle(isSelectable ? Color.white : BirdoTheme.onSurfaceFaint)
-                        .lineLimit(1)
 
                     if isSwitching {
                         Text("Switching…")
@@ -700,15 +717,14 @@ private struct ServerRow: View {
                         // The badge names the required plan and carries the
                         // "Locked — requires the X plan" a11y label itself.
                         PlanBadge(server.minPlan, locked: true)
-                            .fixedSize()
+                            .fixedSize(horizontal: !large, vertical: true)
                     }
                 }
 
                 HStack(spacing: 6) {
-                    Text(locationText)
+                    WholeWordText(locationText, lines: 1)
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.onSurfaceMuted)
-                        .lineLimit(1)
 
                     if server.isHighSpeed {
                         Image(systemName: "bolt.fill")
@@ -725,35 +741,38 @@ private struct ServerRow: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, large ? 0 : 12)
+        } control: {
+            HStack(spacing: 0) {
+                Spacer().frame(width: 8)
 
-            Spacer().frame(width: 8)
+                // Status column. Server load is never surfaced to users — it is
+                // still what `filteredServers` sorts on, so a downed node is the
+                // only thing this column has left to say.
+                if !server.isOnline {
+                    Text("Offline")
+                        .birdoFont(12, weight: .medium)
+                        .foregroundStyle(BirdoTheme.white40)
+                }
 
-            // Status column. Server load is never surfaced to users — it is
-            // still what `filteredServers` sorts on, so a downed node is the
-            // only thing this column has left to say.
-            if !server.isOnline {
-                Text("Offline")
-                    .birdoFont(12, weight: .medium)
-                    .foregroundStyle(BirdoTheme.white40)
+                Spacer().frame(width: 6)
+
+                // Favorite star (48pt hit target, 36pt visual)
+                Button {
+                    Haptics.selectionChanged()
+                    onToggleFavorite()
+                } label: {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .birdoFont(18, max: 26)
+                        .foregroundStyle(isFavorite ? BirdoTheme.yellowLight : BirdoTheme.onSurfaceFaint)
+                        .symbolEffect(.bounce, value: isFavorite)
+                        .frame(width: 36, height: 36)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
             }
-
-            Spacer().frame(width: 6)
-
-            // Favorite star (48pt hit target, 36pt visual)
-            Button {
-                Haptics.selectionChanged()
-                onToggleFavorite()
-            } label: {
-                Image(systemName: isFavorite ? "star.fill" : "star")
-                    .birdoFont(18, max: 26)
-                    .foregroundStyle(isFavorite ? BirdoTheme.yellowLight : BirdoTheme.onSurfaceFaint)
-                    .symbolEffect(.bounce, value: isFavorite)
-                    .frame(width: 36, height: 36)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

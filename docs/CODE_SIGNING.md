@@ -37,12 +37,13 @@ that it was signed with our key.
 ### iOS / macOS
 
 Apple Developer Program enrolment is complete and both Apple trains are
-signed: on every `android-v*` tag `ios.yml`'s `release-ios` job codesigns the
-`.ipa` and uploads it to App Store Connect / TestFlight (live since
-2026-07-31), and `macos.yml`'s `release-macos` job does the same for the Mac
-App Store `.pkg` on `mac-v*` tags. The *unsigned* `.ipa` is still attached to
-the GitHub release alongside, for sideload verification. Which identities and
-profiles each job uses is in `docs/RELEASE-SECRETS.md`.
+signed: on an `android-v*` tag, if the repository variable `TESTFLIGHT_ON_TAG`
+is `true`, `ios.yml`'s `release-ios` job codesigns the `.ipa` and uploads it to
+App Store Connect / TestFlight (live since 2026-07-31), and `macos.yml`'s
+`release-macos` job does the same for the Mac App Store `.pkg` on `mac-v*`
+tags. The *unsigned* `.ipa` is still attached to the GitHub release alongside,
+for sideload verification. Which identities and profiles each job uses is in
+`docs/RELEASE-SECRETS.md`.
 
 ## Two Layers of Signing (Android)
 

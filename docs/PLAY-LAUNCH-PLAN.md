@@ -80,7 +80,7 @@ The app was already hardened across previous work; verified this pass:
 | **Data at rest** |  Auth tokens sealed with an Android Keystore AES-256-GCM key (`KeystoreSecureStore`, with corruption recovery). |
 | **Transport** |  Cleartext blocked (`networkSecurityConfig`), SPKI cert-pinning (OkHttp + manifest pin-set, ISRG backup pin, expiry 2027-06-01). |
 | **Native integrity** |  SHA-256 hash-gate on wg-go/xray/rosenpass-jni; signing-cert fingerprint runtime tamper check. |
-| **Crash reporting** |  Sentry with every `dataCollection` category off + `beforeSend` scrubber; no analytics or ad SDKs. |
+| **Crash reporting** |  None: after 1.4.41 the app sends no crash or error reports; no analytics or ad SDKs. Play Console still shows the crashes that Android itself reports to Google. |
 | **Self-update** |  None — the app does **not** download/sideload APKs (that would be a Device-and-Network-Abuse violation). Updates come through Play. |
 | **Account deletion** |  In-app account deletion exists (Play requirement for apps with accounts) + web URL `birdo.app/delete-account`. |
 | **Release engineering** |  AGP 9.4.0 (R8 full mode + optimised resource shrinking on by default; `scripts/check_r8_keeps.py` asserts both on the AAB), `debugSymbolLevel=FULL`, ABI filter arm64-v8a + armeabi-v7a + x86_64 + x86 (all four live Android ABIs, each with the complete native engine set), signed AAB in CI, Sigstore provenance, versionCode from `version.properties`. |
@@ -118,8 +118,8 @@ The app was already hardened across previous work; verified this pass:
    when the app's process next starts. Android does not restart the crashed
    service (`START_NOT_STICKY`); Always-on with "Block connections without
    VPN" is what keeps a device blocked through that.
-7. **Sentry scrubber** now also redacts exception/stack-trace messages (the
-   real crash-path vector), not just the top-level event message.
+7. **Crash reports are gone.** This item was a change to the scrubber of the
+   Sentry reporter. The reporter itself left after 1.4.41.
 
 ---
 
@@ -187,16 +187,18 @@ bits that trip people up:
 
 ### 4b. Data safety form — declare exactly this (matches the code)
 
-The app has **no ads/analytics SDKs**. Sentry crash reporting is OPT-IN (off
-by default, no sessions, PII off + a scrubber) since the 2026-09-29 audit;
-the current Data safety answers are in AUDIT-2026-09-29/remediation/R3-mobile.md.
-Declare:
+The app has **no ads/analytics SDKs**. Up to 1.4.41 it could send crash and
+error reports to Sentry, only for users who switched them on. Later versions
+send none. The form describes every version that Play still serves, so the row
+"Crash logs / diagnostics" below stays as it is while 1.4.41 is live on any
+track, and becomes "No" after that (the owner changes the form). The current
+answers are in AUDIT-2026-09-29/remediation/R3-mobile.md. Declare:
 
 | Data type | Collected? | Shared? | Purpose | Notes |
 |---|---|---|---|---|
 | **Email address** | Yes | No | Account management | Only for account login/identity |
 | **Device/other IDs** (device id + name) | Yes | No | App functionality | Device-management / multi-device limits |
-| **Crash logs / diagnostics** | Yes (optional) | No | App functionality (analytics: no) | Sentry, off unless the user turns it on; PII-scrubbed. Crash and error reports: crashes, plus an error event when a feature such as connecting or the kill switch fails (FaultReporter) |
+| **Crash logs / diagnostics** | Yes (optional) | No | App functionality (analytics: no) | Only versions up to 1.4.41: Sentry, off unless the user turns it on; PII-scrubbed. Crash and error reports: crashes, plus an error event when a feature such as connecting or the kill switch fails. Later versions: not collected |
 | **Purchase history** | Yes | No | App functionality | Google Play purchase token, linked to the account to grant the plan |
 | **App activity / browsing** | **No** | No | — | No activity logs — the VPN servers record no browsing, DNS or traffic |
 | **Location** | **No** | No | — | Not collected |

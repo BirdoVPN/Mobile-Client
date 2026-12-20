@@ -618,12 +618,10 @@ object BirdoPqManager {
                     // MR-2674 (prep): counted, never refused. The floor that
                     // would refuse a post-quantum reply with no tag is HELD
                     // until a live /connect is seen returning the tag and a
-                    // 14-day soak shows no pq_key_mismatch; this count is that
-                    // soak's data, under the code iOS counts it under too.
-                    // Reported (it leaves the device only with the user's
-                    // opt-in crash reports) because a log line is stripped
-                    // from release builds. A fixed sentence: nothing from the
-                    // reply, so what the reports add up to is a number.
+                    // 14-day soak shows no pq_key_mismatch. The app sends no
+                    // reports, so that soak has no count from Android: the
+                    // code is the one iOS uses, and only a debug build logs it.
+                    // A fixed sentence: nothing from the reply.
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
                         "pq_key_confirm_missing",
@@ -634,7 +632,7 @@ object BirdoPqManager {
                 }
                 is BirdoPqWire.ConfirmTag.Present -> field.bytes
                 is BirdoPqWire.ConfirmTag.NotATag -> {
-                    // Its own code: fault codes are unique (one throttle bucket each).
+                    // Its own code: fault codes are unique.
                     FaultReporter.report(
                         FaultReporter.PATH_QUANTUM,
                         "pq_key_confirm_not_a_tag",

@@ -183,14 +183,64 @@ class OverhaulSourceGuardTest {
         assertTrue(activity.contains("hasAcceptedCurrentConsentFlow"))
     }
 
-    // ── A2-047 ───────────────────────────────────────────────────────────
+    // ── A2-047, MR-1007 ──────────────────────────────────────────────────
+
+    /** The body of a member function of MainActivity, without comments. */
+    private fun mainActivityBody(signature: String): String {
+        val file = KotlinSource(source("$main/MainActivity.kt").replace("\r\n", "\n"))
+        val start = file.code.indexOf(signature)
+        assertTrue("MainActivity has no `$signature`", start > 0)
+        val open = file.code.indexOf('{', start)
+        return file.code.substring(open, file.closing(open))
+    }
 
     @Test
-    fun `a settings-integrity reset leaves a notice for Settings`() {
-        val activity = source("$main/MainActivity.kt")
-        val reset = activity.indexOf("appPreferences.resetProtectedSettingsToSafeDefaults()")
+    fun `a settings-integrity reset is told wherever the app opens, until the user has read it`() {
+        val check = mainActivityBody("private fun verifySettingsIntegrity()")
+        val reset = check.indexOf("appPreferences.resetProtectedSettingsToSafeDefaults()")
         assertTrue(reset > 0)
-        assertTrue(activity.indexOf("appPreferences.settingsResetNoticePending = true", reset) > reset)
+        val kept = check.indexOf("appPreferences.settingsResetNoticePending = true", reset)
+        assertTrue("the notice is not stored: ending the app would lose it", kept > reset)
+        assertTrue(check.indexOf("settingsResetPending.value = appPreferences.settingsResetNoticePending", kept) > kept)
+
+        assertTrue("the notice is not over the whole app", mainActivityBody("override fun onCreate(").contains("SettingsResetWarning()"))
+        val warning = mainActivityBody("private fun SettingsResetWarning()")
+        assertTrue(warning.contains("SettingsResetDialog("))
+        assertTrue(warning.contains("appPreferences.settingsResetNoticePending = false"))
+    }
+
+    /** MR-1007: the message says what the reset did, and the port step signs. Neither is right after a failed reset. */
+    @Test
+    fun `a settings-integrity reset that failed ends the check, with no message and no signature`() {
+        val check = mainActivityBody("private fun verifySettingsIntegrity()")
+        val failed = Regex("""if \(!appPreferences\.resetProtectedSettingsToSafeDefaults\(\)\) \{\s*return\s*\}""").find(check)
+        assertTrue("the answer of the reset is not used", failed != null)
+        val after = failed!!.range.last
+        assertTrue(check.indexOf("settingsResetNoticePending = true") > after)
+        assertTrue(check.indexOf("settingsResetPending.value =") > after)
+        assertTrue(check.indexOf("appPreferences.retireWireGuardPortChoice()") > after)
+    }
+
+    /** The second try for a failed signature has to come before the process can end. */
+    @Test
+    fun `a failed settings signature is tried again when the app leaves the screen`() {
+        assertTrue(mainActivityBody("override fun onStop()").contains("appPreferences.signSettingsAgainIfNeeded()"))
+    }
+
+    // ── MR-1014 ──────────────────────────────────────────────────────────
+
+    /** The rules are in LaunchLinksTest; this pins that MainActivity asks them, and nothing else, about links. */
+    @Test
+    fun `MainActivity reads links through LaunchLinks only, and saves what is still open`() {
+        assertTrue(mainActivityBody("override fun onCreate(").contains("links.onCreate(intent, savedInstanceState)"))
+        assertTrue(mainActivityBody("override fun onSaveInstanceState(").contains("links.save(outState)"))
+        val newIntent = mainActivityBody("override fun onNewIntent(")
+        assertTrue(newIntent.contains("setIntent(intent)"))
+        assertTrue(newIntent.contains("links.onNewIntent(intent)"))
+        val code = KotlinSource(source("$main/MainActivity.kt")).code
+        assertTrue(code.contains("onDeepLinkConsumed = links::onRouteOpened"))
+        assertTrue(code.contains("onOauthConsumed = links::onSignInTaken"))
+        assertFalse("MainActivity reads the intent's link itself again", Regex("""intent\??\.data\b""").containsMatchIn(code))
     }
 
     // ── P1-dk-dead-lastserver-verifyintegrity ────────────────────────────

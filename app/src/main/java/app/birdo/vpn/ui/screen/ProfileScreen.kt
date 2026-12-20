@@ -84,12 +84,14 @@ import android.widget.Toast
 import app.birdo.vpn.BuildConfig
 import app.birdo.vpn.R
 import app.birdo.vpn.billing.PlaySubscriptionLinks
+import app.birdo.vpn.billing.StorePurchaseGate
 import app.birdo.vpn.data.model.DeletionPreflightResponse
 import app.birdo.vpn.data.model.SubscriptionStatus
 import app.birdo.vpn.data.model.UserProfile
 import app.birdo.vpn.data.repository.PendingDeletion
 import app.birdo.vpn.ui.components.BirdoAlertDialog
 import app.birdo.vpn.ui.components.BirdoCard
+import app.birdo.vpn.ui.components.FairUseNote
 import app.birdo.vpn.ui.theme.BirdoBrand
 import app.birdo.vpn.ui.theme.BirdoColors
 import app.birdo.vpn.ui.theme.BirdoGreen
@@ -261,7 +263,7 @@ fun ProfileScreen(
             onSignInAgain = onSignInAgain,
         )
 
-        SubscriptionCard(subscription = subscription, onManage = onSubscription)
+        SubscriptionCard(subscription = subscription, user = user, onManage = onSubscription, onOpenUrl = onOpenUrl)
 
         Spacer(Modifier.height(4.dp))
 
@@ -643,15 +645,15 @@ private fun ProfileIdentityCard(
 @Composable
 private fun SubscriptionCard(
     subscription: SubscriptionStatus?,
+    user: UserProfile?,
     onManage: () -> Unit,
+    onOpenUrl: (String) -> Unit,
 ) {
     val palette = BirdoColors.current
     val plan = subscription?.plan ?: "RECON"
     val status = subscription?.status ?: "INACTIVE"
     val isActive = status.equals("ACTIVE", ignoreCase = true)
-    val endsAtRaw = subscription?.subscriptionEndsAt
-    // MR-2260: the free plan has no renewal, and a past date is never "Renews".
-    val endsAtFormatted = remember(plan, endsAtRaw) { renewalDateToShow(plan, endsAtRaw) }
+    val line = remember(subscription, user) { planLine(subscription, user) }
 
     BirdoCard(
         modifier = Modifier.fillMaxWidth(),
@@ -684,13 +686,22 @@ private fun SubscriptionCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = when {
-                            endsAtFormatted != null && isActive -> stringResource(R.string.profile_renews, endsAtFormatted)
-                            // Canceled / expiring: the date is when access ENDS,
-                            // calling that "Renews" would be a lie.
-                            endsAtFormatted != null -> stringResource(R.string.profile_access_until, endsAtFormatted)
-                            isActive && !plan.equals("RECON", ignoreCase = true) -> stringResource(R.string.subscription_active)
-                            else -> stringResource(R.string.profile_free_plan_upsell)
+                        text = when (line) {
+                            is PlanLine.Renews ->
+                                if (line.creditDays > 0) {
+                                    pluralStringResource(
+                                        R.plurals.profile_renews_then_credit,
+                                        line.creditDays,
+                                        line.date,
+                                        line.creditDays,
+                                    )
+                                } else {
+                                    stringResource(R.string.profile_renews, line.date)
+                                }
+                            is PlanLine.AccessUntil -> stringResource(R.string.profile_access_until, line.date)
+                            is PlanLine.Expires -> stringResource(R.string.profile_expires, line.date)
+                            PlanLine.Active -> stringResource(R.string.subscription_active)
+                            PlanLine.Free -> stringResource(R.string.profile_free_plan_upsell)
                         },
                         color = palette.onSurfaceMuted,
                         fontSize = 12.sp,
@@ -724,6 +735,9 @@ private fun SubscriptionCard(
                     if (subscription.hasPremiumServers) {
                         BenefitChip(label = stringResource(R.string.profile_premium_servers))
                     }
+                }
+                if (subscription.bandwidthLimitGb <= 0) {
+                    FairUseNote(devices = subscription.maxConnections, onOpenUrl = onOpenUrl)
                 }
             }
 
@@ -908,6 +922,59 @@ private fun ProfileActionRow(
  * null/blank/unparseable.
  */
 private val RENEWAL_DATE_FORMAT = DateTimeFormatter.ofPattern("MMM d, yyyy")
+
+/** The line under the plan's name on the Profile tab, without its words. */
+internal sealed interface PlanLine {
+    /** [date] is the next charge; [creditDays] run after the paid period. */
+    data class Renews(val date: String, val creditDays: Int = 0) : PlanLine
+    data class AccessUntil(val date: String) : PlanLine
+    data class Expires(val date: String) : PlanLine
+    data object Active : PlanLine
+    data object Free : PlanLine
+}
+
+/**
+ * MR-3030 (owner 2026-12-13: the apps show the dates as the website does). A
+ * subscription paid on the website can carry credit from vouchers, referral
+ * rewards or grants, which runs after the paid period: access ends later than
+ * the next charge. `/vpn/stats` has the end of access alone, and the card
+ * called that "Renews"; `/auth/me` has both.
+ *
+ * Those dates count only for a plan the server says was sold on the website:
+ * an account can have an old website subscription beside its store plan. Twin
+ * of iOS `PlanDateLine`.
+ */
+internal fun planLine(
+    subscription: SubscriptionStatus?,
+    user: UserProfile?,
+    today: LocalDate = LocalDate.now(),
+): PlanLine {
+    val plan = subscription?.plan ?: "RECON"
+    if (plan.equals("RECON", ignoreCase = true)) return PlanLine.Free
+    val status = subscription?.status.orEmpty().uppercase(Locale.ROOT)
+    if (user != null && subscription?.source == StorePurchaseGate.SOURCE_WEB) {
+        val date = renewalDateToShow(plan, user.nextBillingDate, today)
+        if (date != null) {
+            return when {
+                user.cancelAtPeriodEnd == true -> PlanLine.AccessUntil(date)
+                status == "ACTIVE" || status == "TRIALING" -> PlanLine.Renews(date, user.creditDays ?: 0)
+                // PAST_DUE and anything else that does not renew, as on the website.
+                else -> PlanLine.Expires(date)
+            }
+        }
+        // The charge date has gone, and the credit still gives access.
+        renewalDateToShow(plan, user.accessUntil, today)?.let { return PlanLine.AccessUntil(it) }
+    }
+    val date = renewalDateToShow(plan, subscription?.subscriptionEndsAt, today)
+    return when {
+        date != null && status == "ACTIVE" -> PlanLine.Renews(date)
+        // Canceled / expiring: the date is when access ENDS, calling that
+        // "Renews" would be a lie.
+        date != null -> PlanLine.AccessUntil(date)
+        status == "ACTIVE" -> PlanLine.Active
+        else -> PlanLine.Free
+    }
+}
 
 /**
  * The date the plan line may show, or null for none. MR-2260: the free (RECON)

@@ -45,25 +45,20 @@ Google Play"; the release workflow uploads DIRECTLY to production — see
 
 ### GitHub secrets (Settings -> Secrets and variables -> Actions)
 
-| Secret        | Required | Source                                                                 |
-| ------------- | -------- | ---------------------------------------------------------------------- |
-| `SENTRY_DSN`  | **Yes**  | Sentry -> Settings -> Projects -> *project* -> Client Keys (DSN).      |
-
-> **The release job FAILS without `SENTRY_DSN`.** `:app:validateSentryDsn`
-> refuses to build a release artifact whose crash reporter would be inert
-> (issue #357) — previously this produced a green build and a silent app.
-> Consumed by the `release` job's job-level `env:` in `android.yml`; both
-> `assembleRelease` and `bundleRelease` inherit it. Debug builds do not need it.
-> Full click path: [`docs/SENTRY-SETUP.md`](./SENTRY-SETUP.md).
+The `secrets.` lines of each workflow name what it reads. `SENTRY_DSN` is not one of
+them any more: it was the address of the Android crash reporter, which a release needed
+up to 1.4.41. The app sends no crash reports now.
 
 ---
 
 ## iOS — TestFlight upload
 
 The `release-ios` job in `ios.yml` codesigns the `.ipa` and pushes it to App
-Store Connect / TestFlight. It fires on every **`android-v*`** tag (the mobile
-release train is one tag for both platforms) and on `workflow_dispatch` —
-there is no `ios-v*` trigger. The Mac App Store train is separate:
+Store Connect / TestFlight. It fires on an **`android-v*`** tag (the mobile
+release train is one tag for both platforms) if the repository variable
+`TESTFLIGHT_ON_TAG` is `true`, and on a `workflow_dispatch` with
+`upload_testflight` ticked — there is no `ios-v*` trigger. Set or delete the
+variable before you push the tag. The Mac App Store train is separate:
 `macos.yml` on `mac-v*` tags, with its own "3rd Party Mac Developer
 Application" identity and "Birdo VPN Mac AppStore" provisioning profile.
 
@@ -84,8 +79,9 @@ failed Mac App Store submission.
 Both are stored as repository secrets for `macos.yml` in the same shape as
 the iOS pair (base64 `.p12` + password, base64 `.mobileprovision`). Renew
 them on the same day as the iOS certificate — one calendar entry, two trains
-— and re-run a `mac-v*` `workflow_dispatch` afterwards to prove the new
-material signs before a real submission depends on it.
+— and run a `workflow_dispatch` of `macos.yml` with `upload_appstore` ticked
+afterwards to prove the new material signs before a real submission depends on
+it.
 
 ### One-time setup
 
@@ -128,10 +124,11 @@ base64 -i AuthKey_ABC123XYZ.p8 -o api.b64
 
 ### GitHub variables
 
-| Variable           | Value                              |
-| ------------------ | ---------------------------------- |
-| `APPLE_TEAM_ID`    | 10-character team ID (Membership)  |
-| `APPLE_BUNDLE_ID`  | `app.birdo.vpn`                    |
+| Variable            | Value                              |
+| ------------------- | ---------------------------------- |
+| `APPLE_TEAM_ID`     | 10-character team ID (Membership)  |
+| `APPLE_BUNDLE_ID`   | `app.birdo.vpn`                    |
+| `TESTFLIGHT_ON_TAG` | Optional. `true`: an `android-v*` tag also uploads the iPhone build. Unset: it does not. |
 
 ### Renewal calendar
 

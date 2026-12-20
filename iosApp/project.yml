@@ -294,6 +294,24 @@ targets:
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.
       - path: iosApp/Services/HeartbeatRecords.swift
+      # MR-953 F1 (MR-2339): the heartbeat's HTTP/1.1 bytes, which the extension
+      # sends THROUGH the tunnel (TunnelHeartbeatTransport). Foundation-only,
+      # pinned by HeartbeatHTTPTests; the transport itself needs NetworkExtension.
+      - path: PacketTunnel/HeartbeatHTTP.swift
+      # ...the exchange around those bytes: its deadline (the request's own
+      # timeout, capped), its exactly-once completion and its errors.
+      # Foundation-only, run by HeartbeatExchangeTests.
+      - path: PacketTunnel/HeartbeatExchange.swift
+      # ...and the trust decision of that connection (standard validation, then
+      # an SPKI pin) with the iOS 17 path's write gate. Foundation + Security +
+      # CommonCrypto, all system frameworks, so HeartbeatTrustTests runs the
+      # real decision against certificate fixtures. The pin SET stays in
+      # PacketTunnelProvider.swift, which this bundle cannot compile.
+      - path: PacketTunnel/HeartbeatTrust.swift
+      # ...and the beat around that exchange: launched by the liveness loop
+      # and never awaited, one at a time (MR-2831). Foundation-only, run by
+      # HeartbeatBeatTests.
+      - path: PacketTunnel/HeartbeatBeat.swift
       # D18 BirdoShield, response side. Foundation-only by design: the
       # predicates that decide which resolver the wg-quick config carries —
       # and in particular that the node's own 10.13.13.1 filtering resolver
@@ -365,6 +383,14 @@ targets:
       # buttons). SwiftUI + BirdoTheme only, pinned by DialogLayoutTests at
       # the accessibility sizes on an iPhone SE-sized space.
       - path: iosApp/Views/Components/BirdoDialogCard.swift
+      # MR-2486: the texts, rows and links that are neither cut nor broken
+      # inside a word at the accessibility sizes. SwiftUI only, pinned by
+      # LargeTextLayoutTests, which also lays out PrimaryButton.
+      - path: iosApp/Views/Components/LargeTextLayout.swift
+      # The text field, whose label and help line are never cut. It needs the
+      # Mac's stand-ins for the keyboard types. Both use system frameworks only.
+      - path: iosApp/Views/Components/BirdoTextField.swift
+      - path: iosApp/Platform/PlatformCompat.swift
       # MR-2383: the segmented control's row and label (every segment as tall
       # as the tallest). SwiftUI + BirdoTheme only, pinned by SegmentRowTests
       # at XXL/XXXL; SegmentedTabs itself (haptics) stays out of this bundle.
@@ -443,6 +469,10 @@ targets:
       # (fallback 50 GB only when there is none). Foundation-only by design,
       # pinned by FreePlanCapTests; SubscriptionView cannot be compiled here.
       - path: iosApp/Services/FreePlanCap.swift
+      # MR-3029: the fair-use note that goes with every "unlimited data", and
+      # the view that draws it. Pinned and laid out by FairUseTests.
+      - path: iosApp/Services/FairUse.swift
+      - path: iosApp/Views/Components/FairUseNote.swift
       # MR-975: the Home kill-switch chip from the configuration the system
       # holds (on-demand Connect rule + includeAllNetworks), not the toggle.
       # Foundation-only by design, pinned by KillSwitchChipTests; VPNManager
@@ -471,6 +501,11 @@ targets:
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled
       # into this bundle.
       - path: iosApp/Services/KillSwitchProfile.swift
+      # MR-2568: the one-time rewrite of a profile an older build saved
+      # (never creates one; marker only after a successful save).
+      # Foundation-only by design, driven by ProfileFlagsMigrationTests with a
+      # fake store; the live store (NetworkExtension) is in VPNManager.swift.
+      - path: iosApp/Services/ProfileFlagsMigration.swift
       # MR-953: the route contract — the AllowedIPs floors (full tunnel when
       # empty, ::/0 and 0.0.0.0/0 always) and host bits cleared before
       # WireGuardKit turns them into includedRoutes. Foundation-only, pinned by

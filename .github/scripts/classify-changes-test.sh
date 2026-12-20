@@ -5,6 +5,10 @@
 # checks, and a skipped required check counts as passing.
 set -euo pipefail
 
+# MR-3060: with one of these set, git writes into the caller's repository
+# instead of the throwaway ones made here.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 C="$HERE/classify-changes.sh"
 fail=0
@@ -56,6 +60,8 @@ list "the suite assertion"                     $'scripts/check_xctest_suites_ran
 t="$(mktemp -d)"
 trap 'rm -rf "$t"' EXIT
 git -C "$t" init -q
+[ "$(git -C "$t" rev-parse --absolute-git-dir)" -ef "$t/.git" ] \
+  || { echo "::error::git does not work in $t: stopped before the first write"; exit 1; }
 git -C "$t" config user.email "ci@example.invalid"
 git -C "$t" config user.name "classify-changes test"
 git -C "$t" config diff.renames true
