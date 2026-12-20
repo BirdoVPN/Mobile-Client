@@ -48,7 +48,7 @@ struct SettingsView: View {
     @State private var diagnosticsNotice: String?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        ClientIdentity.displayVersion(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
     }
 
     var body: some View {
@@ -414,17 +414,18 @@ struct SettingsView: View {
 
     private var aboutCard: some View {
         BirdoCard(cornerRadius: 16, horizontalPadding: 14, verticalPadding: 14) {
-            HStack(spacing: 12) {
+            IconRow(minGap: 0) {
                 BirdoLogo(.boxed(size: 44, cornerRadius: 12))
+            } words: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("BirdoVPN")
+                    WholeWordText("BirdoVPN")
                         .birdoFont(15, weight: .semibold)
                         .foregroundStyle(BirdoTheme.onSurface)
                     Text("Version \(appVersion)")
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.onSurfaceMuted)
                 }
-                Spacer(minLength: 0)
+            } control: {
                 Image(systemName: "checkmark.seal.fill")
                     .birdoFont(20)
                     .foregroundStyle(BirdoTheme.accent)
@@ -455,10 +456,11 @@ private struct SettingsToggleRow: View {
             }
         } label: {
             BirdoCard(cornerRadius: 16, horizontalPadding: 14, verticalPadding: 14) {
-                HStack(spacing: 12) {
+                IconRow(minGap: 8) {
                     SettingsIconChip(icon: icon, color: iconColor)
+                } words: {
                     SettingsRowText(title: title)
-                    Spacer(minLength: 8)
+                } control: {
                     Toggle("", isOn: $isOn)
                         .labelsHidden()
                         // macOS's default is a checkbox, which disappears
@@ -484,10 +486,11 @@ private struct SettingsLinkRow: View {
 
     var body: some View {
         BirdoCard(cornerRadius: 16, horizontalPadding: 14, verticalPadding: 14) {
-            HStack(spacing: 12) {
+            IconRow(minGap: 8) {
                 SettingsIconChip(icon: icon, color: iconColor)
+            } words: {
                 SettingsRowText(title: title)
-                Spacer(minLength: 8)
+            } control: {
                 Image(systemName: "chevron.right")
                     .birdoFont(15, weight: .medium)
                     .foregroundStyle(BirdoTheme.onSurfaceFaint)
@@ -512,10 +515,11 @@ private struct SettingsLinkButton: View {
     var body: some View {
         Button(action: action) {
             BirdoCard(cornerRadius: 16, horizontalPadding: 14, verticalPadding: 14) {
-                HStack(spacing: 12) {
+                IconRow(minGap: 8) {
                     SettingsIconChip(icon: icon, color: iconColor)
+                } words: {
                     SettingsRowText(title: title, detail: destination)
-                    Spacer(minLength: 8)
+                } control: {
                     Image(systemName: trailing)
                         .birdoFont(15, weight: .medium)
                         .foregroundStyle(BirdoTheme.onSurfaceFaint)
@@ -541,10 +545,11 @@ private struct SettingsLockedRow: View {
     var body: some View {
         Button(action: action) {
             BirdoCard(cornerRadius: 16, horizontalPadding: 14, verticalPadding: 14) {
-                HStack(spacing: 12) {
+                IconRow(minGap: 8) {
                     SettingsIconChip(icon: icon, color: BirdoTheme.onSurfaceFaint)
+                } words: {
                     SettingsRowText(title: title)
-                    Spacer(minLength: 8)
+                } control: {
                     Image(systemName: "lock.fill")
                         .birdoFont(16)
                         .foregroundStyle(BirdoTheme.onSurfaceFaint)
@@ -588,7 +593,7 @@ private struct SettingsRowText: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
+            WholeWordText(title)
                 .font(BirdoTheme.Fonts.labelLarge)
                 .foregroundStyle(BirdoTheme.onBackground)
             if let detail {

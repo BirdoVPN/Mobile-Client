@@ -95,8 +95,7 @@ bash scripts/provision_xray_engines.sh                        # libxray.so (need
 bash scripts/check_pq_features.sh && bash scripts/check_pq_docs.sh \
   && bash scripts/check_pq_rng_panics.sh && bash scripts/check_pq_ios_wiring.sh
 
-# 3. The two artefacts. SENTRY_DSN is required by the build (see below).
-export BIRDO_ALLOW_MISSING_SENTRY_DSN=1
+# 3. The two artefacts.
 ./gradlew assembleRelease                      # APK  -> GitHub release, F-Droid repo
 ./gradlew bundleRelease -PplayBuild=true       # AAB  -> Google Play
 ```
@@ -118,10 +117,9 @@ App Signing key.
 
 ### Build inputs you cannot match
 
-- `SENTRY_DSN`: our CI reads it from a secret and compiles it into `BuildConfig`. The
-  build refuses to run without it; set `BIRDO_ALLOW_MISSING_SENTRY_DSN=1` (the
-  documented source-build opt-out in `app/build.gradle.kts`) and expect that string to
-  differ.
+- In releases up to `android-v1.4.41`: the address of the crash reporter, which our CI
+  read from a secret. For such a tag set `BIRDO_ALLOW_MISSING_SENTRY_DSN=1` and expect
+  that string to differ. Later versions send no crash reports and need no such value.
 - The release signing key (Azure Key Vault in CI, `docs/CODE_SIGNING.md`). Never needed
   to rebuild.
 
@@ -144,8 +142,9 @@ App Signing key.
    diff <(grep '  android/apk/' UNSIGNED-SHA256SUMS.txt) <(grep '  android/apk/' mine.txt)
    ```
 
-   Expect `classes*.dex` to differ, because R8 folds the `SENTRY_DSN` string into
-   them. Anything derived from the dex differs too: the binary baseline profile under
+   Expect `classes*.dex` to differ in releases up to `android-v1.4.41`, because R8 folded
+   the crash reporter's address into them. For later releases nobody has compared them
+   yet. Anything derived from the dex differs with it: the binary baseline profile under
    `assets/dexopt/` carries the dex checksums. Compare the `lib/*/*.so`, the other
    `assets/` and `resources.arsc` entries.
 2. APKs are zip files plus a v2/v3 signature block. Compare content, not the
@@ -314,7 +313,7 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 | `BirdoPQNative` (iOS, macOS) | Expected; see the Mac measurement below | Embedded paths (the Apple build does not remap them), linker versions |
 | `libxray.so` arm64-v8a, x86_64 | Yes at the input level: the upstream zip hash is pinned | Upstream's own build |
 | `libxray.so` armeabi-v7a, x86 | Built from the pinned commit with the pinned NDK clang and Go 1.25.14, `-trimpath -buildid=`. Their lines are published, but no rebuild has matched them yet | The cgo objects from the NDK clang (not measured) |
-| Android APK, AAB | Content after removing the signature, modulo the sources of non-determinism below | R8, resource ordering, `SENTRY_DSN`, signature |
+| Android APK, AAB | Content after removing the signature, modulo the sources of non-determinism below | R8, resource ordering, signature |
 | Play-served APKs | No | Play App Signing |
 | iOS / macOS App Store binary | No | Apple signs and re-processes it |
 | Unsigned iOS `.ipa` on GitHub releases | Closest. Needs the same Xcode and runner image | Embedded paths, Xcode and SDK build number |
@@ -323,7 +322,6 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 
 - **Signatures.** Play App Signing, Apple signing and our release key all change
   the bytes. Compare unsigned payloads.
-- **`SENTRY_DSN`** compiled into `BuildConfig` (a secret in CI).
 - **Embedded paths and timestamps.** Rust and Go embed build paths unless told not to.
   The Android Rust build remaps them (`native/build.sh`), and the Go engines build
   with `-trimpath`. The Apple Rust and Go builds do neither. We have not checked zip
@@ -349,8 +347,8 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   | Line | What | A rebuild is expected to match it |
   |---|---|---|
   | `android/app-release.apk` | the APK with its APK Signing Block cut out and the central-directory offset put back | **Not yet**: never compared with an unsigned build of the same commit |
-  | `android/apk/<entry>` | every APK entry, uncompressed | **Not yet** (`SENTRY_DSN`, R8) |
-  | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) | **Not yet** (`SENTRY_DSN`, R8) |
+  | `android/apk/<entry>` | every APK entry, uncompressed | **Not yet** (R8) |
+  | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) | **Not yet** (R8) |
   | `android/jniLibs/<abi>/librosenpass_jni.so` | the Rust engine as `native/build.sh` wrote it, before AGP strips it | Yes, bit for bit |
   | `android/jniLibs/{arm64-v8a,x86_64}/libxray.so` | the upstream release binary, pinned by its zip hash | Yes (upstream's bytes) |
   | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | **Not yet**: no rebuild has matched them |
@@ -401,7 +399,7 @@ output were **not** rebuilt for this page.
 
 - The first third-party rebuild of `librosenpass_jni.so` against the published lines
   is still to be recorded here (MR-2359). The APK and AAB lines are published, but a
-  rebuild is not expected to match them yet (`SENTRY_DSN`, R8, and the unsigned APK
+  rebuild is not expected to match them yet (R8, and the unsigned APK
   was never measured); `BUILDINFO.txt` names them in `not_expected_to_match_yet`.
 - Runner images and the SDK platform package revision are never pinned, only
   recorded in `BUILDINFO.txt`.

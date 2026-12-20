@@ -12,6 +12,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.DatagramSocket
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages the Xray Reality stealth tunnel lifecycle on Android.
@@ -71,6 +73,12 @@ object XrayManager {
     /** Set by [stop] before it kills the process, so that exit is not unexpected. */
     @Volatile
     private var stopping = false
+
+    /** A [start] is running. The service stops waiting for a hung one, which then still holds the state above. */
+    private val starting = AtomicBoolean(false)
+
+    /** How long [stop] waits for a killed process to be gone. It runs on the service's one tunnel thread. */
+    private const val STOP_WAIT_MS = 2_000L
 
     /**
      * Seams for a unit test of [start] (REVIEW-AND2-014): which local port it
@@ -137,7 +145,9 @@ object XrayManager {
     }
 
     /**
-     * Start the Xray Reality stealth tunnel.
+     * Start the Xray Reality stealth tunnel. One start at a time: a second one
+     * beside a hung one would overwrite its process handle, and one of the two
+     * processes would never be stopped (MR-1003).
      *
      * @param context  Application context for accessing files
      * @param config   VPN connect response containing Xray parameters (with
@@ -147,6 +157,27 @@ object XrayManager {
      * @return true if Xray started successfully
      */
     suspend fun start(
+        context: Context,
+        config: ConnectResponse,
+        wireGuardPortOverride: String,
+        onExit: () -> Unit,
+    ): Boolean {
+        if (!starting.compareAndSet(false, true)) {
+            FaultReporter.report(
+                FaultReporter.PATH_STEALTH,
+                "stealth_start_still_running",
+                "Refused to start Xray: an earlier start has not ended yet",
+            )
+            return false
+        }
+        return try {
+            startAlone(context, config, wireGuardPortOverride, onExit)
+        } finally {
+            starting.set(false)
+        }
+    }
+
+    private suspend fun startAlone(
         context: Context,
         config: ConnectResponse,
         wireGuardPortOverride: String,
@@ -300,7 +331,13 @@ object XrayManager {
             // Kill process if running
             xrayProcess?.let {
                 it.destroyForcibly()
-                it.waitFor()
+                if (!it.waitFor(STOP_WAIT_MS, TimeUnit.MILLISECONDS)) {
+                    FaultReporter.report(
+                        FaultReporter.PATH_STEALTH,
+                        "stealth_stop_timed_out",
+                        "Xray was killed and is still there — not waiting for it any longer",
+                    )
+                }
             }
             xrayProcess = null
         } catch (e: Exception) {

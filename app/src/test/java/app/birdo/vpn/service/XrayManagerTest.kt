@@ -3,6 +3,15 @@ package app.birdo.vpn.service
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Unit tests for [XrayManager] — exercises companion object state
@@ -137,6 +146,16 @@ class XrayManagerTest {
 
     // ── REVIEW-AND2-014: the call site, not only the helpers ──────────────
 
+    private fun stealthReply() = app.birdo.vpn.data.model.ConnectResponse(
+        success = true,
+        endpoint = "203.0.113.7:51820",
+        xrayEndpoint = "203.0.113.7:443",
+        xrayUuid = "123e4567-e89b-12d3-a456-426614174000",
+        xrayPublicKey = "A".repeat(43),
+        xrayShortId = "abcd",
+        xraySni = "www.example.com",
+    )
+
     /**
      * wireGuardTarget and buildXrayConfig are pinned above; this pins what
      * start() hands them, by reading the config start() actually launches.
@@ -151,17 +170,7 @@ class XrayManagerTest {
         XrayManager.pickLocalPort = { 51821 }
         XrayManager.launch = { _, configJson -> launched = configJson; true }
         try {
-            val server = app.birdo.vpn.data.model.ConnectResponse(
-                success = true,
-                endpoint = "203.0.113.7:51820",
-                xrayEndpoint = "203.0.113.7:443",
-                xrayUuid = "123e4567-e89b-12d3-a456-426614174000",
-                xrayPublicKey = "A".repeat(43),
-                xrayShortId = "abcd",
-                xraySni = "www.example.com",
-            )
-
-            assertTrue(XrayManager.start(io.mockk.mockk(relaxed = true), server, "auto") {})
+            assertTrue(XrayManager.start(io.mockk.mockk(relaxed = true), stealthReply(), "auto") {})
 
             val config = org.json.JSONObject(launched!!)
             val forward = config.getJSONArray("inbounds").getJSONObject(0).getJSONObject("settings")
@@ -191,5 +200,78 @@ class XrayManagerTest {
         assertTrue("the Stealth start no longer passes the server's own reply", start > 0)
         assertTrue("`config` is no longer the server's reply where Xray starts", activeConfig in 1 until start)
         assertTrue("the local relay is substituted before Xray is started", relay > start)
+    }
+
+    // ── MR-1003: a start or a stop that hangs ────────────────────────────
+
+    private fun start(): Boolean = kotlinx.coroutines.runBlocking {
+        XrayManager.start(io.mockk.mockk(relaxed = true), stealthReply(), "auto") {}
+    }
+
+    @Test
+    fun `a second start is refused while one is still running, and works once that one has ended`() {
+        val pickPort = XrayManager.pickLocalPort
+        val launch = XrayManager.launch
+        val launches = AtomicInteger(0)
+        val launching = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        XrayManager.pickLocalPort = { 51821 }
+        XrayManager.launch = { _, _ ->
+            launches.incrementAndGet()
+            launching.countDown()
+            gate.await(5, TimeUnit.SECONDS)
+            true
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val first = executor.submit(Callable { start() })
+            assertTrue(launching.await(3, TimeUnit.SECONDS))
+
+            // Let through, it would take over the process handle of the first.
+            assertFalse(start())
+            assertEquals(1, launches.get())
+
+            gate.countDown()
+            assertTrue(first.get(3, TimeUnit.SECONDS))
+            assertTrue(start())
+            assertEquals(2, launches.get())
+        } finally {
+            gate.countDown()
+            executor.shutdown()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+            XrayManager.pickLocalPort = pickPort
+            XrayManager.launch = launch
+            XrayManager.stop()
+        }
+    }
+
+    /** Killed, and still there: a process in an uninterruptible wait. */
+    private class UnkillableProcess : Process() {
+        var killed = false
+        override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+        override fun getInputStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+        override fun waitFor(): Int = throw AssertionError("waited for the process without a limit")
+        override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = false
+        override fun exitValue(): Int = throw IllegalThreadStateException("still running")
+        override fun destroy() { killed = true }
+        override fun destroyForcibly(): Process = apply { killed = true }
+    }
+
+    @Test
+    fun `stop does not wait without a limit for a process that does not go away`() {
+        val process = UnkillableProcess()
+        val handle = XrayManager::class.java.getDeclaredField("xrayProcess")
+        handle.isAccessible = true
+        handle.set(null, process)
+        try {
+            XrayManager.stop()
+
+            assertTrue(process.killed)
+            assertNull(handle.get(null))
+            assertFalse(XrayManager.isActive())
+        } finally {
+            handle.set(null, null)
+        }
     }
 }

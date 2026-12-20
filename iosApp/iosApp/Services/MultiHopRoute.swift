@@ -70,3 +70,19 @@ enum MultiHopRouteCheck {
         return route
     }
 }
+
+/// A tap on another server while a Multi-Hop session is up. One server cannot
+/// express the pair, so the switch is refused, in Android's words
+/// (`MultiHopPolicy.DOWNGRADE_REFUSAL`).
+enum MultiHopSwitchRefusal {
+    static let message = "Switching servers would replace your Multi-Hop route with "
+        + "a single hop. Disconnect first if you meant to switch."
+
+    /// Whether the server list says it too (MR-3155). The app has one error
+    /// line and shows it on Home, but this refusal answers a tap in the list.
+    /// Any other error stays Home's, and so does a leftover of this one once
+    /// the pair is down.
+    static func belongsInServerList(error: String?, multiHopUp: Bool) -> Bool {
+        multiHopUp && error == message
+    }
+}

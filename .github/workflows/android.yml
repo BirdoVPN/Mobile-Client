@@ -237,23 +237,11 @@ jobs:
     permissions:
       contents: read
       id-token: write  # Required for both Sigstore (Fulcio OIDC) and Azure AD OIDC
-    # Declared at JOB level, not on the single build step, deliberately.
-    # Issue #357: `SENTRY_DSN` was read by app/build.gradle.kts and supplied by
-    # nothing, so every artifact this job has ever produced shipped an inert
-    # crash reporter — green build, no signal. A step-level env: would put us
-    # one added gradle step away from that state again; at job level every
-    # gradle invocation in this job inherits it.
-    #
     # This job is the ONLY place in the repo that builds a release Android
     # artifact (assembleRelease + bundleRelease, both below). fdroid.yml does
     # not build — it re-signs the app-release.apk this job published — and
-    # ios.yml / macos.yml build the :shared KMP framework, which has no
-    # BuildConfig and no Sentry dependency.
-    #
-    # The build FAILS if the secret is unset (:app:validateSentryDsn). That is
-    # intentional: see docs/SENTRY-SETUP.md.
+    # ios.yml / macos.yml build the :shared KMP framework.
     env:
-      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       # MR-2925: android-native-libs runs this job's first Gradle build with no
       # cache, and in 5 of 40 main pushes Maven Central refused the runner past
       # Gradle's own retries. With this set, gradlew-offline-first.sh runs that
@@ -389,9 +377,6 @@ jobs:
       - name: Build Release APK and AAB
         # The RELEASE_* signing values come from the Azure Key Vault step above and
         # are set for this step only (MR-2951).
-        #
-        # SENTRY_DSN comes from the job-level env: above (repo secret). Both
-        # gradle invocations below refuse to run without it.
         #
         # Two distribution targets from one source tree:
         #   • APK  (assembleRelease, default IS_PLAY_BUILD=false) → GitHub release,

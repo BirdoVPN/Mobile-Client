@@ -396,7 +396,9 @@ jobs:
       # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
-      # Play listing's one language, published only by hand (MR-3008).
+      # Play listing's one language, published only by hand (MR-3008), and that a
+      # self-test which makes a repository never writes into the caller's one
+      # (MR-3060).
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -408,6 +410,7 @@ jobs:
           python3 scripts/tests/check_release_workflow_gates_test.py
           bash .github/scripts/gradle-cache-prefix-test.sh
           bash .github/scripts/gradle-cache-write-test.sh
+          bash scripts/tests/self_tests_keep_to_their_own_repo_test.sh
           bash .github/scripts/gradlew-offline-first-test.sh
           bash .github/scripts/gradlew-retry-transient-test.sh
           python3 scripts/tests/play_listing_test.py
@@ -434,8 +437,8 @@ jobs:
       # build is CLEAN-only (PQ-DOCS-OK: named, not claimed), that the
       # C/asm path is "removed entirely", or that the crash class is
       # "structurally impossible" (PQ-DOCS-OK: named, not claimed). The 1.4.25
-      # SIGILL was attributed by a human reading docs/SENTRY-SETUP.md; wrong
-      # docs mis-attribute the next incident.
+      # SIGILL was attributed by a human reading what is now docs/CRASH-RUNBOOK.md;
+      # wrong docs mis-attribute the next incident.
       - name: Assert no falsified PQ claims survive in the tree
         run: bash scripts/check_pq_docs.sh
 
@@ -1245,9 +1248,9 @@ jobs:
   # We run the R8 TASK, not assembleRelease: packageRelease needs the Azure
   # keystore, which a fork or dependabot PR does not have, whereas
   # minifyReleaseWithR8 produces the shrunk DEX plus
-  # mapping/seeds/usage/configuration with no signing material at all. The two
-  # -P flags exist only to get past validateReleaseSecurityConfig and
-  # validateSentryDsn; nothing is packaged, so neither value ships.
+  # mapping/seeds/usage/configuration with no signing material at all. The -P
+  # flag exists only to get past validateReleaseSecurityConfig; nothing is
+  # packaged, so its value does not ship.
   r8:
     name: R8 (minified release)
     needs: changes
@@ -1311,8 +1314,7 @@ jobs:
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
-            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
-            -PallowMissingSentryDsn=true
+            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
 
       # Asserts against the shrunk DEX that R8 did not silently delete the
       # WireGuard/Rosenpass JNI bindings or a kotlinx.serialization serializer.
@@ -1337,7 +1339,7 @@ jobs:
         run: python3 scripts/check_native_hashes.py
 
       # MR-2359: the REFERENCE lines a third-party rebuild is compared with.
-      # Nothing here is secret (no signing material, no Sentry DSN reaches the
+      # Nothing here is secret (no signing material reaches the
       # native code), so these .so files are what a rebuild of native/build.sh
       # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
       # produce from the same commit (label reference-android). android.yml

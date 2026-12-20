@@ -32,10 +32,10 @@ final class FreePlanCapTests: XCTestCase {
     }
 
     func testTheCardLine() {
-        XCTAssertEqual(FreePlanCap.featureLine(gb: 50), "50 GB monthly bandwidth")
-        XCTAssertEqual(FreePlanCap.featureLine(gb: 12.5), "12.5 GB monthly bandwidth")
+        XCTAssertEqual(FreePlanCap.featureLine(gb: 50), "50 GB of data a month")
+        XCTAssertEqual(FreePlanCap.featureLine(gb: 12.5), "12.5 GB of data a month")
         XCTAssertEqual(FreePlanCap.featureLine(gb: FreePlanCap.gb(plan: nil, bandwidthLimitGb: nil)),
-                       "50 GB monthly bandwidth")
+                       "50 GB of data a month")
     }
 
     // MARK: - The server-wide value: /api/client-config `plans` (birdo-web#708)
@@ -63,7 +63,7 @@ final class FreePlanCapTests: XCTestCase {
         XCTAssertEqual(FreePlanCap.gb(configGb: cfg.freePlanCapGb, plan: "RECON", bandwidthLimitGb: 50), 75)
         XCTAssertEqual(FreePlanCap.featureLine(gb: FreePlanCap.gb(configGb: cfg.freePlanCapGb,
                                                                   plan: nil, bandwidthLimitGb: nil)),
-                       "75 GB monthly bandwidth")
+                       "75 GB of data a month")
         // The key's case is the server's business.
         XCTAssertEqual(try config(#"{"plans":{"recon":{"bandwidthLimitGb":60}}}"#).freePlanCapGb, 60)
     }
@@ -119,7 +119,7 @@ final class FreePlanCapTests: XCTestCase {
             // From /vpn/stats: falls through to the fallback.
             XCTAssertEqual(FreePlanCap.gb(plan: "RECON", bandwidthLimitGb: bad), FreePlanCap.fallbackGb, "\(bad)")
             XCTAssertEqual(FreePlanCap.featureLine(gb: FreePlanCap.gb(configGb: bad, plan: "RECON", bandwidthLimitGb: bad)),
-                           "50 GB monthly bandwidth", "\(bad)")
+                           "50 GB of data a month", "\(bad)")
         }
         XCTAssertEqual(FreePlanCap.usable(1), 1)
         XCTAssertEqual(FreePlanCap.usable(100_000), 100_000)
