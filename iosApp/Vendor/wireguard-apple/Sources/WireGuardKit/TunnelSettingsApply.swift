@@ -116,11 +116,14 @@ enum TunnelSettingsApply {
 
 /// No `setTunnelNetworkSettings` request was answered in time. Carried by
 /// `WireGuardAdapterError.setNetworkSettings`.
-struct TunnelSettingsApplyTimedOut: Error, Equatable, CustomStringConvertible {
+///
+/// Public (MR-2829) so the provider can tell it from the system's refusal: a
+/// start that failed this way is charged to the provider's circuit breaker.
+public struct TunnelSettingsApplyTimedOut: Error, Equatable, CustomStringConvertible {
     let attempts: Int
     let timeout: TimeInterval
 
-    var description: String {
+    public var description: String {
         "setTunnelNetworkSettings was not answered in \(Int(timeout)) seconds, \(attempts) times"
     }
 }
