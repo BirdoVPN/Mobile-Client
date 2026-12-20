@@ -14,9 +14,12 @@ import Security
 ///   blocked when the tunnel is down, even on cellular. With it, APNs and
 ///   device-communication traffic are kept in the tunnel too (MR-1728,
 ///   `KillSwitchProfileFlags`); carrier services stay exempt on purpose.
+/// - `enforceRoutes = true` always (MR-953 F2): the tunnel's routes beat any
+///   local or DHCP-pushed route (TunnelVision), kill switch on or off.
 /// - `excludeLocalNetworks` tracks the user's Local Network Sharing setting
 ///   (default OFF, matching Android): ON keeps AirPlay / printers reachable by
 ///   routing LAN traffic around the tunnel; OFF carries the LAN in the tunnel.
+///   iOS honours it only next to `enforceRoutes` or `includeAllNetworks`.
 /// - `disconnectOnSleep = false` keeps the tunnel up across screen-off so
 ///   background fetches stay protected.
 final class VPNManager: @unchecked Sendable {
@@ -116,7 +119,7 @@ final class VPNManager: @unchecked Sendable {
     var onKillSwitchStateChange: ((KillSwitchSystemState?) -> Void)?
 
     /// Read the kill-switch state from a FRESH copy of the system's
-    /// configuration and report it (vpn-d3 review). The in-memory `manager`
+    /// configuration and report it (from a review). The in-memory `manager`
     /// only knows this app's own edits: turning the VPN off in iOS Settings
     /// (which also turns On Demand off) or choosing another VPN there never
     /// reaches it, and a failed save leaves it edited while the system kept the
@@ -270,9 +273,13 @@ final class VPNManager: @unchecked Sendable {
         let localNetworkSharing = UserDefaults.standard.bool(forKey: "local_network_sharing")
         // MR-1728: includeAllNetworks / enforceRoutes AND the exemptions Apple
         // otherwise leaves outside the tunnel (APNs, device communication),
-        // decided in one place.
-        Self.applyKillSwitchFlags(.forKillSwitch(killSwitch), to: proto)
-        proto.excludeLocalNetworks = localNetworkSharing
+        // decided in one place. MR-953 F2: enforceRoutes is on whatever the
+        // kill switch says, and excludeLocalNetworks (which iOS honours only
+        // with enforceRoutes or includeAllNetworks) follows Local Network
+        // Sharing — see KillSwitchProfileFlags.
+        Self.applyKillSwitchFlags(.forProfile(killSwitch: killSwitch,
+                                              localNetworkSharing: localNetworkSharing),
+                                  to: proto)
         proto.disconnectOnSleep = false
 
         mgr.protocolConfiguration = proto
@@ -687,7 +694,12 @@ final class VPNManager: @unchecked Sendable {
     func applyKillSwitchFlag(_ enabled: Bool) {
         guard let mgr = manager else { return }
         if let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol {
-            Self.applyKillSwitchFlags(.forKillSwitch(enabled), to: proto)
+            // Local Network Sharing is carried over from the profile, never
+            // re-read: a pending change to it needs a restart, and
+            // `liveProfileNeedsRestart` detects that by the difference.
+            Self.applyKillSwitchFlags(.forProfile(killSwitch: enabled,
+                                                  localNetworkSharing: proto.excludeLocalNetworks),
+                                      to: proto)
             mgr.protocolConfiguration = proto
         }
         let status = mgr.connection.status
@@ -723,11 +735,13 @@ final class VPNManager: @unchecked Sendable {
     /// `applyKillSwitchFlag`, `failOpenAndStop`) all come through here, so an
     /// exemption can no longer be set on one path and left at Apple's default
     /// on another. Like `includeAllNetworks`, iOS applies them from the next
-    /// tunnel start.
+    /// tunnel start. `excludeLocalNetworks` comes through here too (MR-953 F2),
+    /// because it only works next to `enforceRoutes`.
     private static func applyKillSwitchFlags(_ flags: KillSwitchProfileFlags,
                                              to proto: NETunnelProviderProtocol) {
         proto.includeAllNetworks = flags.includeAllNetworks
         proto.enforceRoutes = flags.enforceRoutes
+        proto.excludeLocalNetworks = flags.excludeLocalNetworks
         proto.excludeAPNs = flags.excludeAPNs
         proto.excludeCellularServices = flags.excludeCellularServices
         if #available(iOS 17.4, macOS 14.4, *) {
@@ -741,7 +755,9 @@ final class VPNManager: @unchecked Sendable {
     /// has left a tripped breaker record. Puts the device back on the open
     /// network, in the order that ordering actually requires:
     ///
-    ///   1. clear `includeAllNetworks`/`enforceRoutes` on the persisted profile,
+    ///   1. clear `includeAllNetworks` on the persisted profile (`enforceRoutes`
+    ///      stays on since MR-953 F2: it only routes while a tunnel is up and
+    ///      blocks nothing when it is down),
     ///   2. disarm the on-demand rule **and persist it**,
     ///   3. only then stop the tunnel.
     ///
@@ -766,7 +782,9 @@ final class VPNManager: @unchecked Sendable {
         }
         debugLog("[VPNManager] circuit breaker tripped — failing OPEN (disarming on-demand, clearing kill-switch flags, stopping)")
         if let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol {
-            Self.applyKillSwitchFlags(.forKillSwitch(false), to: proto)
+            Self.applyKillSwitchFlags(.forProfile(killSwitch: false,
+                                                  localNetworkSharing: proto.excludeLocalNetworks),
+                                      to: proto)
             mgr.protocolConfiguration = proto
         }
         mgr.isOnDemandEnabled = false
@@ -891,6 +909,10 @@ final class VPNManager: @unchecked Sendable {
                 let status = existing.connection.status
                 DispatchQueue.main.async { self.onStatusChange?(status) }
             }
+            // MR-2568: bring a profile an older build saved up to the current
+            // flags, once. On the SAME manager object just stored in `manager`,
+            // so a later save through it can never write the old flags back.
+            self.migrateSavedProfileFlags(managers?.first)
         }
     }
 
@@ -1060,6 +1082,107 @@ final class VPNManager: @unchecked Sendable {
         return "\(host):\(port)"
     }
 }
+
+// MARK: - Saved-profile flags (MR-2568)
+
+extension VPNManager {
+    /// MR-2568: on the first launch after an update, rewrite the flags of the
+    /// profile an older build saved (`ProfileFlagsMigration`), once. Called
+    /// from `loadManager()`, which runs once per process when
+    /// `VPNManager.shared` is first used (`VpnViewModel`, an app-level
+    /// `@StateObject`), so it is the launch hook on iOS and macOS alike.
+    ///
+    /// It never creates a profile and never starts, stops or reconnects the
+    /// tunnel. A CONNECTED profile is saved like any other. Apple documents no
+    /// effect of a save on a running session (`NEVPNManager.saveToPreferences`,
+    /// `NEVPNProtocol.enforceRoutes` / `includeAllNetworks`, "Routing your VPN
+    /// network traffic"); its DTS guidance for changed settings is "save, then
+    /// reconnect the tunnel" (developer.apple.com/forums/thread/692546). This
+    /// file already relies on the same thing: `applyKillSwitchFlag` saves new
+    /// protocol flags mid-session, and the live swap saves while connected
+    /// without restarting it. So the session keeps running on its old flags,
+    /// and the new ones apply from the next tunnel start: from the Settings
+    /// app or Control Center, or an in-app connect (which writes the current
+    /// flags itself). Kill-switch-OFF profiles, the ones that gain
+    /// `enforceRoutes`, never have On Demand armed. Owner device check 3 (a
+    /// connected kill-switch-OFF profile saved by a pre-MR-2340 build)
+    /// confirms that the save does not drop the session.
+    ///
+    /// Logs carry counts only.
+    private func migrateSavedProfileFlags(_ mgr: NETunnelProviderManager?) {
+        ProfileFlagsMigration.run(store: LoadedProfileStore(mgr),
+                                  marker: DefaultsProfileFlagsMarker()) { outcome in
+            debugLog("[VPNManager] saved-profile flags (MR-2568): rewritten=%ld current=%ld failed=%ld",
+                     outcome == .rewritten ? 1 : 0,
+                     outcome == .alreadyCurrent ? 1 : 0,
+                     outcome == .saveFailed ? 1 : 0)
+        }
+    }
+
+    /// The profile `loadManager()` loaded, and a save of THAT object. There is
+    /// no path here that makes a `NETunnelProviderManager`.
+    private final class LoadedProfileStore: SavedProfileStore {
+        private let manager: NETunnelProviderManager?
+        let profile: SavedProfileFlags?
+
+        init(_ manager: NETunnelProviderManager?) {
+            self.manager = manager
+            profile = manager.flatMap { LoadedProfile($0) }
+        }
+
+        func saveProfile(_ done: @escaping @Sendable (Bool) -> Void) {
+            guard let manager else { return done(false) }
+            manager.saveToPreferences { error in
+                if let error {
+                    debugLog("[VPNManager] saved-profile flags (MR-2568): save failed (code %ld), retried at the next launch",
+                             (error as NSError).code)
+                }
+                done(error == nil)
+            }
+        }
+    }
+
+    /// The loaded profile's flags. Written through `applyKillSwitchFlags`, the
+    /// one writer `connect`, `applyKillSwitchFlag` and `failOpenAndStop` use,
+    /// onto the protocol object the profile already has, so nothing else on
+    /// it changes.
+    private final class LoadedProfile: SavedProfileFlags {
+        private let manager: NETunnelProviderManager
+        private let proto: NETunnelProviderProtocol
+
+        init?(_ manager: NETunnelProviderManager) {
+            guard let proto = manager.protocolConfiguration as? NETunnelProviderProtocol else { return nil }
+            self.manager = manager
+            self.proto = proto
+        }
+
+        var flags: KillSwitchProfileFlags {
+            get {
+                // `excludeDeviceCommunication` exists from iOS 17.4 / macOS
+                // 14.4 and `applyKillSwitchFlags` writes it only there. Below
+                // that, read the value the decision expects, so a flag the OS
+                // cannot hold never makes a profile look out of date.
+                let deviceCommunication: Bool
+                if #available(iOS 17.4, macOS 14.4, *) {
+                    deviceCommunication = proto.excludeDeviceCommunication
+                } else {
+                    deviceCommunication = !proto.includeAllNetworks
+                }
+                return KillSwitchProfileFlags(includeAllNetworks: proto.includeAllNetworks,
+                                              enforceRoutes: proto.enforceRoutes,
+                                              excludeLocalNetworks: proto.excludeLocalNetworks,
+                                              excludeAPNs: proto.excludeAPNs,
+                                              excludeDeviceCommunication: deviceCommunication,
+                                              excludeCellularServices: proto.excludeCellularServices)
+            }
+            set {
+                VPNManager.applyKillSwitchFlags(newValue, to: proto)
+                manager.protocolConfiguration = proto
+            }
+        }
+    }
+}
+// END saved-profile flags (MR-2568)
 
 enum VPNManagerError: Error, LocalizedError {
     case keychainUnavailable

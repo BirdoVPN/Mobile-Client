@@ -3,6 +3,10 @@
 # Run: bash .github/scripts/require-tag-on-main-test.sh   (exit 0 = all passed)
 set -euo pipefail
 
+# MR-3060: with one of these set, git writes into the caller's repository
+# instead of the throwaway ones made here.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 script="$here/require-tag-on-main.sh"
 work="$(mktemp -d)"
@@ -14,6 +18,8 @@ fail=0
 git init -q --bare -b main "$work/origin.git"
 git clone -q "$work/origin.git" "$work/clone" 2>/dev/null
 cd "$work/clone"
+[ "$(git rev-parse --absolute-git-dir)" -ef "$work/clone/.git" ] \
+  || { echo "::error::git does not work in $work/clone: stopped before the first write"; exit 1; }
 git checkout -q -b main
 git -c commit.gpgsign=false commit -q --allow-empty -m "main 1"
 git -c commit.gpgsign=false commit -q --allow-empty -m "main 2"

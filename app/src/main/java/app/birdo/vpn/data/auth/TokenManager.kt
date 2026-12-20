@@ -12,7 +12,6 @@ import app.birdo.vpn.security.LegacyEncryptedPrefsLeftover
 import app.birdo.vpn.security.LegacyLeftover
 import app.birdo.vpn.security.SecureStore
 import dagger.hilt.android.qualifiers.ApplicationContext
-import io.sentry.Sentry
 import org.json.JSONObject
 import java.io.File
 import javax.inject.Inject
@@ -118,7 +117,6 @@ class TokenManager @VisibleForTesting internal constructor(
                 backend.open()
             } catch (e2: Exception) {
                 Log.e(TAG, "Recovery failed — using empty in-memory store (user must re-login)", e2)
-                Sentry.captureException(e2)
                 usingInsecureFallback = true
                 // F-15: never fall back to plaintext SharedPreferences. A
                 // WireGuard private key in plaintext XML is unacceptable; an
@@ -266,6 +264,11 @@ class TokenManager @VisibleForTesting internal constructor(
     // ── Clear All ────────────────────────────────────────────────
 
     fun clearAll() {
+        // MR-953 F5: NOT DohResolver's remembered answers. A dead session
+        // also ends here, and on a 401 a Stealth tunnel stays up: wiping them
+        // then left the sign-in that follows with no address on a network
+        // that blocks DoH (review of #622). An address is not account data;
+        // BirdoRepository forgets them on an explicit logout and an erasure.
         store.clear()
     }
 

@@ -38,8 +38,8 @@ updates:
         versions: [">=10.0.0"]
       # Kotlin moves as ONE coordinated set (KGP, Compose compiler plugin,
       # serialization plugin, KSP, Hilt — 2.4.10 / 2.3.12 / 2.60.1 since
-      # OPEN-WORK G4, 2026-09-13) and the iOS Kotlin/Native side only builds in
-      # ios.yml, never in PR CI. Hold minor+ so a single-line bump cannot land.
+      # OPEN-WORK G4, 2026-09-13). Hold minor+ so a single-line bump cannot
+      # land.
       - dependency-name: "org.jetbrains.kotlin:*"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       # GRADLE PLUGIN IDS are a SEPARATE namespace from Maven coordinates.
@@ -133,7 +133,10 @@ updates:
   # GitHub Actions
   - package-ecosystem: "github-actions"
     # "/" covers .github/workflows; the composite actions under .github/actions
-    # pin their own actions (setup-go, ...) and must be bumped too.
+    # pin their own actions (setup-go, ...) and must be bumped too. Dependabot
+    # raises their bumps as pull requests of their own, one per directory (#714
+    # for android-native-libs came three days after #690 for "/"), so a batch
+    # folds both. Lint Check fails an action pinned two ways (MR-2857).
     directories:
       - "/"
       - "/.github/actions/*"

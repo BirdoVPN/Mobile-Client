@@ -22,8 +22,9 @@ ALLOWED_UNTIL_PRS_LAND is not empty: renormalising files that open pull requests
 would conflict with every one of them.
 
 Git's index is read, not the working tree, so a local core.autocrlf=true
-checkout gives the same answer as CI. Outside a git checkout (the self-test's
-fixtures) the files are read directly. An allow-listed file that is already LF
+checkout gives the same answer as CI, and only tracked files are read. From a
+folder inside a checkout the whole checkout is read. Anywhere else the check
+stops with exit code 2 and opens no file. An allow-listed file that is already LF
 is reported as a warning, not a failure: Android CI's Lint Check (a required
 check) also runs this file as the pull request's BASE commit has it, and that
 copy's allow-list may still name a file the pull request has just normalised.
@@ -31,6 +32,7 @@ A pull request cannot widen the allow-list either, because the base copy would
 still fail it.
 
 Usage: check_no_new_crlf.py [--root DIR]   (DIR: the repository; default .)
+Exit code: 0 no new carriage return, 1 one was found, 2 DIR is not in a git checkout
 Self-test: python3 scripts/tests/check_no_new_crlf_test.py
 """
 from __future__ import annotations
@@ -65,35 +67,35 @@ def _git(root: str, *args: str, data: bytes | None = None) -> bytes:
     return subprocess.run(["git", "-C", root, *args], input=data, check=True, capture_output=True).stdout
 
 
+def checkout_of(folder: str) -> str | None:
+    """The top folder of the git checkout that holds `folder`; None if there is none (or no git to ask)."""
+    try:
+        top = _git(folder, "rev-parse", "--show-toplevel")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return os.fsdecode(top).rstrip("\r\n") or None
+
+
 def checked_files(root: str):
-    """(repository-relative path, bytes) for every Swift/Kotlin file: git's index in a checkout, a walk otherwise."""
-    if os.path.exists(os.path.join(root, ".git")):
-        entries = []
-        for record in _git(root, "ls-files", "-s", "-z").split(b"\0"):
-            if not record:
-                continue
-            meta, path = record.split(b"\t", 1)
-            mode, oid, _stage = meta.split(b" ")
-            name = path.decode("utf-8", "surrogateescape")
-            if name.endswith(EXTENSIONS) and mode != b"160000":
-                entries.append((name, oid))
-        if not entries:
-            return
-        out = _git(root, "cat-file", "--batch", data=b"".join(oid + b"\n" for _, oid in entries))
-        pos = 0
-        for name, _oid in entries:
-            header_end = out.index(b"\n", pos)
-            size = int(out[pos:header_end].split(b" ")[2])
-            yield name, out[header_end + 1:header_end + 1 + size]
-            pos = header_end + 1 + size + 1
+    """(repository-relative path, bytes) for every Swift/Kotlin file in the git index of the checkout at `root`."""
+    entries = []
+    for record in _git(root, "ls-files", "-s", "-z").split(b"\0"):
+        if not record:
+            continue
+        meta, path = record.split(b"\t", 1)
+        mode, oid, _stage = meta.split(b" ")
+        name = path.decode("utf-8", "surrogateescape")
+        if name.endswith(EXTENSIONS) and mode != b"160000":
+            entries.append((name, oid))
+    if not entries:
         return
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
-        for filename in sorted(filenames):
-            if filename.endswith(EXTENSIONS):
-                full = os.path.join(dirpath, filename)
-                with open(full, "rb") as f:
-                    yield os.path.relpath(full, root).replace(os.sep, "/"), f.read()
+    out = _git(root, "cat-file", "--batch", data=b"".join(oid + b"\n" for _, oid in entries))
+    pos = 0
+    for name, _oid in entries:
+        header_end = out.index(b"\n", pos)
+        size = int(out[pos:header_end].split(b" ")[2])
+        yield name, out[header_end + 1:header_end + 1 + size]
+        pos = header_end + 1 + size + 1
 
 
 def _first_line_with_cr(data: bytes) -> int:
@@ -134,7 +136,11 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=".", help="the repository to check (default: .)")
     args = parser.parse_args(argv)
-    errors, warnings, read = check(args.root)
+    root = checkout_of(args.root)
+    if root is None:
+        print(f"check_no_new_crlf.py: '{args.root}' is not in a git checkout, so no file was read.", file=sys.stderr)
+        return 2
+    errors, warnings, read = check(root)
     for line in warnings + errors:
         print(line)
     if errors:

@@ -18,8 +18,8 @@
 # WHY A THRESHOLD AND NOT AN EXACT MATCH. Two back-to-back recordings on the same
 # emulator are not identical: measured on this app, run 2 against run 1 was 28
 # rules added, 9 removed, 22,687 unchanged -- 0.163% churn, all of it in
-# timing-dependent background work (Sentry queue draining, a Compose paint
-# helper). An exact-match gate would therefore fail every month, and a check that
+# timing-dependent background work (the former crash reporter's queue, a
+# Compose paint helper). An exact-match gate would therefore fail every month, and a check that
 # always fails is a check nobody reads. Only the same-machine figure is measured;
 # host-to-host churn is NOT, so the threshold below is deliberately an order of
 # magnitude looser. Its job is to catch a startup path that MOVED -- a new

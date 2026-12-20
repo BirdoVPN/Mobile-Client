@@ -62,7 +62,7 @@ class PerformanceGuardTest {
     @Test
     fun `the Play rail and the token store are built off the main thread`() {
         val app = source("$main/BirdoApp.kt")
-        val onCreate = app.substringAfter("override fun onCreate()").substringBefore("fun applyCrashReportingConsent()")
+        val onCreate = app.substringAfter("override fun onCreate()").substringBefore("private fun resumeSessionAfterProcessDeath()")
         val worker = onCreate.substringAfter("Thread({", missingDelimiterValue = "")
         assertTrue("no startup worker in onCreate", worker.isNotEmpty())
         assertTrue(worker.contains("playBilling.get().start()"))

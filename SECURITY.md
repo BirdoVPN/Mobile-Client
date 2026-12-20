@@ -14,7 +14,7 @@ Use GitHub's private vulnerability reporting:
 
 ### Alternate channel
 
-Email: **security@birdo.app** (PGP key available on request).
+Email: **admin@birdo.app**.
 
 Please include:
 
