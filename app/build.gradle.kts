@@ -1052,7 +1052,7 @@ dependencies {
     // No androidx.security:security-crypto (MR-958, owner decision 2026-10-28):
     // secrets are sealed by security/AesGcmSealer; what a pre-1.4.28 install
     // left in the library's formats is deleted unread (security/LegacyLeftovers.kt).
-    implementation("androidx.biometric:biometric:1.1.0")
+    implementation("androidx.biometric:biometric:1.4.0")
     // Custom Tabs for the SSO broker (SsoLauncher): sign-in stays in this task
     // and the redirect closes the tab, instead of leaving a stray browser tab.
     implementation("androidx.browser:browser:1.10.0")
