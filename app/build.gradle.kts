@@ -1060,7 +1060,7 @@ dependencies {
     // knows an address for it (CrashReporterOffTest): the app sends no crash
     // reports. The library goes in the next pull request, with its manifest
     // entries, shrinker rule, checksums and notices.
-    implementation("io.sentry:sentry-android:8.66.0")
+    implementation("io.sentry:sentry-android:8.68.0")
 
     // ── Glance (Home Screen Widget) ──────────────────────────────
     implementation("androidx.glance:glance-appwidget:1.1.1")
