@@ -1078,7 +1078,7 @@ dependencies {
     testImplementation("app.cash.turbine:turbine:1.2.1")
     // The android.jar test stub returns null/0 from org.json; the real
     // implementation lets TokenManagerTest build JWTs and exercise isLoggedIn.
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
     // K5 connect contract: validates the SERIALIZED ConnectRequest /
     // MultiHopConnectRequest bytes against contract/vpn-protocol.schema.json
     // (Draft 2020-12, vendored byte-for-byte from birdo-web). Test-only; the
