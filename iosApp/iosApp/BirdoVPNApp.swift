@@ -23,6 +23,9 @@ struct BirdoVPNApp: App {
         // styles the bar with the default traits; `.onAppear` below restyles
         // it for the text size the application reports (MR-1796).
         Self.styleTabBar()
+        // MR-1041: a web sign-in that was cut off when the app was killed left
+        // its one-time secret in the settings. No sign-in can be open yet.
+        PendingSignIn.clear()
     }
 
     var body: some Scene {

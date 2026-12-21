@@ -156,6 +156,11 @@ enum TunnelCircuitBreaker {
     ///     servers resets the breaker);
     ///   * a failure more than `failureWindow` after the previous one starts a
     ///     fresh streak at 1;
+    ///   * a failure after the record's trip has lapsed (`tripCooldown`) starts
+    ///     a fresh streak at 1: the lapsed trip is spent history. Failures can
+    ///     keep coming after a trip (a start that times out is not held, and
+    ///     on-demand re-dials it, MR-2829), and carrying the old trip forward
+    ///     past its cooldown would leave a record that never trips again;
     ///   * otherwise the streak increments and the record adopts the NEW kind,
     ///     so a mixed sequence is judged by the budget of the most recent
     ///     failure. A run that degrades into `.revoked` therefore trips at once
@@ -174,6 +179,7 @@ enum TunnelCircuitBreaker {
         let continues: Bool = {
             guard let previous else { return false }
             guard previous.nodeId == nodeId else { return false }
+            if let trippedAt = previous.trippedAt, nowSeconds - trippedAt >= tripCooldown { return false }
             return nowSeconds - previous.lastFailureAt <= failureWindow
         }()
 
@@ -235,10 +241,35 @@ enum TunnelCircuitBreaker {
                 + "Traffic is no longer being blocked. Try a different location, or a "
                 + "different network."
         case .diedAfterHandshake:
+            // Neutral (MR-2829): a start the system never applied the settings
+            // for is charged as this kind too, and that is not the server's fault.
             return "Birdo stopped reconnecting after \(attempts) \(plural): the connection "
-                + "to this server keeps dropping. Traffic is no longer being blocked. "
+                + "kept dropping or could not be set up. Traffic is no longer being blocked. "
                 + "Tap Connect to retry, or pick another location."
         }
+    }
+
+    /// MR-2829 review: whether a session that has PROVEN A HANDSHAKE on its own
+    /// runtime spends the stored record's trip. The caller has seen the
+    /// handshake; this decides what it means for the record.
+    ///
+    /// A start that trips the breaker is not held (there is no tunnel), so
+    /// on-demand keeps re-dialling, and a later re-dial can come up and work.
+    /// The host fails open on ANY record that carries a trip, current or lapsed
+    /// (`VpnViewModel.checkCircuitBreaker`), whatever the session is doing: it
+    /// would stop that working tunnel and turn the kill switch off the next time
+    /// the app runs. A handshake on a session that started after the record's
+    /// last failure proves the node works now, so the trip is spent and the
+    /// record is cleared, as the host's own reset on inbound bytes clears it.
+    ///
+    /// Not spent:
+    ///   * a streak still under budget: a tunnel that handshakes and then dies
+    ///     must keep counting toward its budget while the app is suspended;
+    ///   * a record whose last failure is this session's own (at or after its
+    ///     start): that is this session's verdict, not an earlier one.
+    static func handshakeSpendsTrip(_ record: TunnelBreakerRecord?, sessionStartedAt: Date) -> Bool {
+        guard let record, record.trippedAt != nil else { return false }
+        return record.lastFailureAt < sessionStartedAt.timeIntervalSince1970
     }
 }
 
@@ -254,6 +285,8 @@ enum TunnelCircuitBreaker {
 /// held with its heartbeat stopped. A later charge in the same session is the
 /// same dead tunnel reported again (a held tunnel whose resume then fails, say)
 /// and would spend a re-dial that never happened, tripping the breaker early.
+/// A start whose network settings the system never applied claims it too
+/// (MR-2829, `TunnelStartCharge`).
 ///
 /// `claim()` is the one test-and-set; `reset()` opens a new session (the start
 /// and a reconfigure to a new peer). Locked, because the detectors run on
@@ -278,4 +311,43 @@ final class TunnelChargeLatch: @unchecked Sendable {
         defer { lock.unlock() }
         charged = false
     }
+}
+
+// MARK: - A start the system never applied (MR-2829)
+
+/// MR-2829: a START whose network settings the system never applied is a dead
+/// tunnel, charged to the breaker as one.
+///
+/// Local WireGuardKit patch 5 fails such a start after two unanswered
+/// `setTunnelNetworkSettings` requests of 5 s each
+/// (`.setNetworkSettings(TunnelSettingsApplyTimedOut)`). Nothing charged it,
+/// so with on-demand armed iOS re-dialled it at its own cadence, one attempt
+/// per 10 s or more, for as long as the system did not answer, and the breaker
+/// that bounds every other dead tunnel never tripped.
+///
+/// It is charged as `.diedAfterHandshake`, the kind the provider gives a
+/// resume that cannot apply the settings (`handleResumeExhausted`): the same
+/// failure, the system's rather than the node's, which a later fresh start can
+/// genuinely fix, so it gets the largest budget. `.neverEstablished` is for a
+/// node the tunnel cannot reach, and its message sends the user to another
+/// location. One kind also keeps a resume that ran out and the on-demand
+/// starts that follow it on one streak and one budget.
+///
+/// A start has no tunnel to hold, so a start that trips the breaker ends with
+/// `TunnelError.circuitBreakerTripped` whether or not on-demand is armed.
+/// Completing the start without its settings instead would report the tunnel
+/// up without its routes, which is what patch 5 exists to prevent. Nothing
+/// gates a start on the trip either: failing a start at once would only make
+/// iOS re-dial faster. So while the app stays suspended on-demand keeps
+/// re-dialling, each attempt still waiting out the settings (10 s); each one is
+/// charged, and once the trip lapses (`tripCooldown`) the next failure starts a
+/// fresh streak that trips again. What stops the re-dials is the host's
+/// fail-open (`VpnViewModel.checkCircuitBreaker()`), which disarms on-demand
+/// the next time the app runs. If a re-dial comes up and proves a handshake
+/// first, the trip is spent and cleared (`handshakeSpendsTrip`), so the host
+/// leaves that working tunnel alone. Other start failures (the system's
+/// refusal, an endpoint that does not resolve) are not charged.
+enum TunnelStartCharge {
+    /// The kind a start that timed out applying its settings is charged as.
+    static let settingsTimedOut: TunnelFailureKind = .diedAfterHandshake
 }

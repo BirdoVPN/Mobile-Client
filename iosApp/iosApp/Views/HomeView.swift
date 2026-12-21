@@ -38,6 +38,9 @@ struct HomeView: View {
     // bumped counter plays exactly one tap's worth of feedback.
     @State private var connectHapticTick = 0
     @State private var disconnectHapticTick = 0
+    /// MR-3213: how far the iPad's window buttons reach into Home's top
+    /// corners, read outside the ScrollView of the accessibility sizes.
+    @State private var windowCorner = WindowCorner()
 
     /// No account on this device. Home stays fully rendered — globe, status,
     /// location browser, every setting one tab away — and only the actions
@@ -186,6 +189,9 @@ struct HomeView: View {
                 // MR-3102: scrolled, the app's name ran over the clock.
                 .topEdgeScrim()
             }
+            // MR-3213: inside the ScrollView the top bar's rows have no corner
+            // insets, so the window buttons' corner is read here, outside it.
+            .readsWindowCorner(into: $windowCorner)
         } else {
             stackedContent
         }
@@ -237,6 +243,11 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
+                // MR-3213: keeps the chip and the name clear of the iPad's
+                // window buttons. This row only exists at the accessibility
+                // sizes, where it scrolls, so it is padded by the corner read
+                // outside the ScrollView (homeContent).
+                .windowControlsClearance(windowCorner)
             }
 
             HStack(spacing: 10) {
@@ -305,6 +316,10 @@ struct HomeView: View {
             // minHeight, not height: a hard 48pt clipped the row once Dynamic
             // Type went above the default sizes.
             .frame(minHeight: 48)
+            // MR-3213: keeps the Multi-Hop chip clear of the iPad's window buttons.
+            // At the accessibility sizes the chip is on the name's row and this
+            // row starts below the buttons; it has no corner insets there.
+            .windowControlsClearance()
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)

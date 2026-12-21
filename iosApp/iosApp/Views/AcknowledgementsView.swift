@@ -100,6 +100,10 @@ struct AcknowledgementsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: Back clear of the iPad's window buttons, and the row in
+            // the text's column, as VPN Settings does.
+            .windowControlsClearance()
+            .adaptiveColumn()
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)
