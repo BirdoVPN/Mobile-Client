@@ -979,7 +979,7 @@ dependencies {
     // :app:processDebugMainManifest. PlayBillingDependencyTest pins the part
     // that can regress from a source edit: that nothing ever CALLS the location
     // APIs, plus the version floor and the lockfile agreeing with this line.
-    implementation("com.android.billingclient:billing:9.1.0")
+    implementation("com.android.billingclient:billing:9.2.1")
 
     // ── Play Integrity (official-client attestation) ─────────────
     // Requests a device/app integrity verdict the backend verifies so only the
