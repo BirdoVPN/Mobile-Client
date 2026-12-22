@@ -58,9 +58,21 @@ description = "BirdoPQ known-answer fixtures, and the PQ Keychain account name"
 # forward-slash-only regex silently stops matching when someone reproduces a
 # scan on Windows -- and a reviewer then "confirms" a finding that CI does not
 # have.
+#
+# MR-1432 adds a third file, scoped the same way, by its own name:
+#
+#   acvp-ml-kem-1024.json             public NIST data: the ML-KEM-1024 tests of
+#                                     usnistgov/ACVP-Server v1.1.0.44 (commit
+#                                     c719d09b), cut by Desktop-Client's
+#                                     scripts/extract-acvp-ml-kem-1024.py and
+#                                     byte-identical to Desktop-Client's
+#                                     fixtures/acvp-ml-kem-1024.json. Its seeds,
+#                                     keys and shared secrets are published test
+#                                     vectors, never a device's or a server's.
 paths = [
   '''^native[/\\]testdata[/\\]birdo-pq-ml-kem-1024\.kat\.json$''',
   '''^native[/\\]testdata[/\\]birdo-pq-pqclean-stored-key\.json$''',
+  '''^native[/\\]testdata[/\\]acvp-ml-kem-1024\.json$''',
 ]
 
 # ── The PQ Keychain account name ─────────────────────────────────────────

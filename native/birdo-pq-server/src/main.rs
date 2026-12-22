@@ -155,6 +155,73 @@ fn encap(client_pk_b64: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
+mod acvp {
+    // MR-1432: NIST's ACVP ML-KEM-1024 vectors, and this binary's own
+    // encapsulation (`encap`, what it prints for a client's key) against NIST's
+    // key pairs. The vectors and the tests are shared with the Android and the iOS
+    // crate: native/testdata/birdo_pq_acvp.rs. The client half
+    // (birdo_pq_acvp_client.rs) is not here: this binary only encapsulates.
+    use super::*;
+    use ml_kem::kem::{Decapsulate, KeyExport};
+    use ml_kem::ml_kem_1024::DecapsulationKey;
+    #[allow(deprecated)]
+    use ml_kem::ExpandedKeyEncoding;
+    use ml_kem::{ExpandedDecapsulationKey, MlKem1024};
+
+    const ACVP_JSON: &str = include_str!("../../testdata/acvp-ml-kem-1024.json");
+
+    type StoredDk = ExpandedDecapsulationKey<MlKem1024>;
+
+    fn acvp_keygen(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let dk = DecapsulationKey::from_seed(Array::try_from(seed).expect("a 64-byte d || z"));
+        #[allow(deprecated)]
+        let expanded = dk.to_expanded_bytes();
+        let ek = dk.encapsulation_key().to_bytes().to_vec();
+        (ek, expanded.to_vec())
+    }
+
+    // Encaps_internal(ek, m), through the library: `encap` draws its own m.
+    fn acvp_encaps(ek: &[u8], m: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let ek = EncapsulationKey::new(&Array::try_from(ek).ok()?).ok()?;
+        let (ct, key) = ek.encapsulate_deterministic(&Array::try_from(m).expect("a 32-byte m"));
+        Some((ct.to_vec(), key.to_vec()))
+    }
+
+    // This binary never loads a decapsulation key, so the library's loader
+    // (with its FIPS 203 7.3 check) stands in for a client.
+    fn acvp_decaps(dk: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
+        let enc = StoredDk::try_from(dk).ok()?;
+        #[allow(deprecated)]
+        let dk = DecapsulationKey::from_expanded_bytes(&enc).ok()?;
+        let ct = Array::try_from(ct).expect("a 1568-byte c");
+        Some(dk.decapsulate(&ct).to_vec())
+    }
+
+    fn acvp_dk_accepted(dk: &[u8]) -> bool {
+        acvp_decaps(dk, &[0u8; ACVP_CT_LEN]).is_some()
+    }
+
+    // `encap` itself, on the base64 key a caller passes, read back from the
+    // JSON line it prints.
+    fn acvp_server_encaps(ek: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let json = encap(&B64.encode(ek)).ok()?;
+        let field = |key: &str| -> Vec<u8> {
+            let needle = format!("\"{key}\":\"");
+            let rest = &json[json.find(&needle).expect("field present") + needle.len()..];
+            let end = rest.find('"').expect("field closes");
+            B64.decode(&rest[..end]).expect("base64")
+        };
+        Some((
+            field("ciphertext_b64"),
+            field("nonce_b64"),
+            field("psk_b64"),
+        ))
+    }
+
+    include!("../../testdata/birdo_pq_acvp.rs");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ml_kem::kem::{Decapsulate, Generate, KeyExport};
