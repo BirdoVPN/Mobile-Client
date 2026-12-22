@@ -398,7 +398,7 @@ jobs:
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
       # Play listing's one language, published only by hand (MR-3008), and that a
       # self-test which makes a repository never writes into the caller's one
-      # (MR-3060).
+      # (MR-3060), and the list of files that the pin and PQ text checks read.
       - name: CI gate self-tests
         run: |
           bash scripts/tests/check_pin_expiry_test.sh
@@ -414,6 +414,7 @@ jobs:
           bash .github/scripts/gradlew-offline-first-test.sh
           bash .github/scripts/gradlew-retry-transient-test.sh
           python3 scripts/tests/play_listing_test.py
+          python3 scripts/tests/repo_files_test.py
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
