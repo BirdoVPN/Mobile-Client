@@ -1,5 +1,6 @@
-• Secure DNS keeps working: updated certificate checks for our DNS provider.
-• If a server doesn't answer, the app automatically tries another one.
-• Stronger post-quantum connection checks.
-• Sign-out and account deletion fixes, including a screen stuck on "Disconnecting…".
-• Security and stability updates.
+• The app no longer sends crash or error reports.
+• Encrypted DNS works again with our DNS provider's new certificates.
+• The plan card shows your next payment, any credit after it, and when your access ends.
+• Wherever the app says "unlimited data", it now says what that means: fair use, device limit, some blocked ports.
+• If a connection gets stuck while it starts, the app now stops it after a short time.
+• If your settings ever have to be reset, the app tells you right away and names them.
