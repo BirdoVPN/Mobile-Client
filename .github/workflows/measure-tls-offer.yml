@@ -1,0 +1,40 @@
+# TEMPORARY, only on the branch measure/tls-offer, never merged: reads which TLS key-exchange groups the Apple app offers, on every iOS version these images have.
+# scripts/measure-tls-offer/run.sh says how. Nothing is sent to our servers: the API's name leads to the runner itself.
+name: Measure the TLS offer
+
+on:
+  push:
+    branches: [measure/tls-offer]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  offer:
+    name: TLS offer (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      max-parallel: 1  # leaves the other macOS runners to the release
+      matrix:
+        include:
+          - runner: macos-15
+            xcode: '26.3'
+            also-ios: '17.5'
+          - runner: macos-26
+            xcode: '26.6'
+          - runner: xcode-27
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/measure-tls-offer/run.sh
+        env:
+          XCODE: ${{ matrix.xcode }}
+          ALSO_IOS: ${{ matrix.also-ios }}
