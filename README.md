@@ -105,14 +105,7 @@ Compiled to:
   whose answer would otherwise be lost with the tunnel the server ends.
   Exception: during a Stealth Mode session the app's own traffic stays outside
   the tunnel, as it did before, because Xray runs as a child process of the
-  app and cannot be routed into the tunnel it carries. During Stealth the app's
-  own API lookups send no new query to the network's own DNS resolver: if
-  DNS-over-HTTPS fails, they reuse the address the app already has (one the
-  network's resolver gave before Stealth began is kept through server
-  switches and reconnects until you disconnect or sign out, at most a day),
-  or the lookup fails. The lookups made to connect and to reconnect happen
-  before Stealth is active, and on a network that blocks DNS-over-HTTPS they
-  still use the network's resolver.
+  app and cannot be routed into the tunnel it carries.
 - **Biometric Lock** -- Fingerprint / Face ID app lock
 - **Quick Settings Tile** -- Toggle VPN from the notification shade (Android)
 - **Home Screen Widget** -- Glanceable status with one-tap connect (Android,
