@@ -86,7 +86,11 @@ class BaselineProfileGenerator {
             // Only the FIRST iteration signs in; the session persists, so every
             // later one is the real signed-in cold start straight into Connect.
             signInIfNeeded(accountNumber!!)
-            device.wait(Until.hasObject(By.res(TAG_CONNECT_BUTTON)), SIGN_IN_TIMEOUT_MS)
+            // Failed here, not recorded: with an account that no longer works this
+            // would record the sign-in screen as the start of a signed-in user.
+            check(device.wait(Until.hasObject(By.res(TAG_CONNECT_BUTTON)), SIGN_IN_TIMEOUT_MS)) {
+                "The Connect screen did not open: does the test account still work?"
+            }
             // Let the globe draw for a while so its render path is observed,
             // not just its first frame.
             device.wait(Until.hasObject(By.res(TAG_NEVER_PRESENT)), GLOBE_OBSERVE_MS)

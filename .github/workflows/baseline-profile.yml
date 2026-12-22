@@ -63,9 +63,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    # An emulator boot plus 12 recording iterations plus a nonMinifiedRelease
-    # build. The default 360 minutes would let a hung emulator burn an entire
-    # billing afternoon.
+    # An emulator boot plus 12 recording iterations (8 more with the test
+    # account) plus a nonMinifiedRelease build. The default 360 minutes would
+    # let a hung emulator burn an entire billing afternoon.
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,11 +171,33 @@ jobs:
       # both in ErrorHandlingModuleComponentRepository (checked against 9.9.0)
       # and retries only 408, 429, 5xx, timeouts and dropped connections --
       # never a 404, a 401 or a 403.
+      #
+      # The secret is the number of a throwaway anonymous TEST account (MR-2336).
+      # With it, signedInStartup also records the start of a signed-in user;
+      # without it that test skips itself and only the fresh install is
+      # recorded. The number is a sign-in: it is never printed, and GitHub masks
+      # it. A pull request from a fork never gets the secret. A branch of this
+      # repository can, by a run started by hand or by a change to a workflow:
+      # read such a branch first. This step does not stop at an unknown checksum
+      # (lenient, above), so the account must stay worthless.
       - name: Record the profile
+        env:
+          ACCOUNT_NUMBER: ${{ secrets.BIRDO_PROFILE_ACCOUNT_NUMBER }}
         run: |
+          account=()
+          if [ -z "$ACCOUNT_NUMBER" ]; then
+            echo "::notice::BIRDO_PROFILE_ACCOUNT_NUMBER is not set: only the start of a fresh install is recorded."
+          elif [[ "$ACCOUNT_NUMBER" =~ ^[0-9]{24}$ ]]; then
+            echo "The start of a signed-in user is recorded too."
+            account=("-Pandroid.testInstrumentationRunnerArguments.birdoAccountNumber=$ACCOUNT_NUMBER")
+          else
+            echo "::error::BIRDO_PROFILE_ACCOUNT_NUMBER is not an account number: it must be 24 digits and nothing else."
+            exit 1
+          fi
           ./gradlew :app:generateReleaseBaselineProfile --no-daemon --dependency-verification lenient \
             -Dorg.gradle.internal.repository.max.tentatives=8 \
-            -Dorg.gradle.internal.repository.initial.backoff=2000
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            "${account[@]}"
 
       # THE ACTUAL ASSERTION. Everything above is setup.
       #

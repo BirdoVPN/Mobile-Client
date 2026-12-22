@@ -98,9 +98,31 @@ The committed recording was made while the app still started its crash reporter.
 Its lines about that name code that no longer runs at start. They are few (under
 2 % of the file), and the next recording drops them.
 
-It deliberately does **not** sign in, connect a tunnel or navigate deeper.
-Padding a profile with screens most launches never reach is precisely the
-mechanism by which a profile makes startup worse.
+It deliberately does **not** connect a tunnel or navigate deeper. Padding a
+profile with screens most launches never reach is precisely the mechanism by
+which a profile makes startup worse.
+
+### The start of a signed-in user
+
+Every later launch of a signed-in user opens on Connect, not on the sign-in
+screen. `BaselineProfileGenerator.signedInStartup` records that start as well,
+and needs a test account for it. Without one it skips itself, and the committed
+recording has only the fresh install so far.
+
+- **In CI:** the repository secret `BIRDO_PROFILE_ACCOUNT_NUMBER` holds the
+  account's 24 digits. The monthly run passes them on when the secret is set.
+- **By hand:** `BIRDO_PROFILE_ACCOUNT_NUMBER=<24 digits> scripts/generate-baseline-profile.sh`.
+
+Use an anonymous account on the free plan, made for this and used for nothing
+else: whoever has the number can sign in with it. Never write the number into a
+file, a commit, an issue or a log. If the account stops working, the run fails
+with "The Connect screen did not open". Run it once more first, because a slow
+network gives the same message. If it fails again, make a new account and
+replace the secret.
+
+The first run with the secret is expected to fail at the comparison, because
+the signed-in start is new to the profile. Commit the recording it uploads, and
+the next run compares against that.
 
 ## Measuring
 
