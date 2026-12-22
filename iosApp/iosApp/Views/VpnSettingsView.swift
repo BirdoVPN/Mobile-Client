@@ -144,6 +144,9 @@ struct VpnSettingsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: Back clear of the iPad's window buttons; before the
+            // column, where the row still reaches their corner.
+            .windowControlsClearance()
             .adaptiveColumn()
 
             Rectangle()

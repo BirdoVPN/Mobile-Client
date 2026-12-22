@@ -80,6 +80,8 @@ packages:
     #      the start/update/resume fails (TunnelSettingsApply.swift). A failed
     #      resume is retried on a timer and then reported to the provider
     #      through onResumeExhausted (TunnelResumeWatchdog.swift).
+    #      TunnelSettingsApplyTimedOut is public (MR-2829), so the provider can
+    #      tell a start the system never answered from one it refused.
     path: Vendor/wireguard-apple
 
 targets:
@@ -403,6 +405,14 @@ targets:
       # price never cut at AX5). SwiftUI + BirdoTheme + StoreCatalog only,
       # pinned by PricedTitleTests at AX3/AX5.
       - path: iosApp/Views/Components/PrimaryButton.swift
+      # MR-2917: the top of a paywall plan card (name, chips, price: no word or
+      # amount ever broken). SwiftUI + BirdoTheme + StoreCatalog only, laid out
+      # by UnbrokenAmountTests.
+      - path: iosApp/Views/Components/PlanCardHeader.swift
+      # MR-3213: the top bars' clearance of the iPad's window buttons. SwiftUI
+      # only, laid out by WindowControlsClearanceLayoutTests, where no window
+      # buttons are near: there it must change nothing.
+      - path: iosApp/Views/Components/WindowControlsClearance.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift
@@ -489,6 +499,10 @@ targets:
       # (inbound bytes), as on Android. Foundation-only by design, pinned by
       # TunnelProofTests; VpnViewModel and the views cannot be compiled here.
       - path: iosApp/Services/TunnelProof.swift
+      # MR-1041: what a web sign-in keeps while its browser is open, removed at
+      # the app's start. Foundation-only, pinned by PendingSignInTests;
+      # SSOService and BirdoVPNApp cannot be compiled into this bundle.
+      - path: iosApp/Services/PendingSignIn.swift
       # MR-1618: the Forgot-password destination (Foundation-only).
       - path: iosApp/Services/AuthLinks.swift
       # MR-1620/1621: the status label and VoiceOver announcement mapping
