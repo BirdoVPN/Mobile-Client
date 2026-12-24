@@ -1453,8 +1453,14 @@ final class VpnViewModel: ObservableObject {
             failOpenAppliedFor = nil
             return
         }
-        // The banner is published unconditionally — the user must be told even
-        // on a pass where the teardown cannot run yet.
+        // As above for a lapsed trip: while the app's own rebuild, switch or
+        // disconnect owns the session, failing open would stop the VPN and turn
+        // the kill switch off in the middle of it. The new peer has no
+        // handshake yet, so the extension cannot say yes either. The next pass
+        // asks again; a switch that succeeds has cleared the trip by then.
+        guard !(isRebuildingLive || isTearingDownForRedial) else { return }
+        // The banner is published on every other pass — the user must be told
+        // even on one where the teardown cannot run yet.
         breakerTrip = record
         // The TEARDOWN, though, is latched separately from the banner. Latching
         // on `breakerTrip` would mean a pass that failed to act (cold start:
