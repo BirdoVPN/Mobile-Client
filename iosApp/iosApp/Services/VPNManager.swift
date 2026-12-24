@@ -120,16 +120,22 @@ final class VPNManager: @unchecked Sendable {
 
     /// Read the kill-switch state from a FRESH copy of the system's
     /// configuration and report it (from a review). The in-memory `manager`
-    /// only knows this app's own edits: turning the VPN off in iOS Settings
-    /// (which also turns On Demand off) or choosing another VPN there never
-    /// reaches it, and a failed save leaves it edited while the system kept the
-    /// old values. The fresh copy is read and dropped — never assigned to
-    /// `manager` — so a reload can never overwrite edits this app is about to
-    /// save. Nil when the configuration is gone or cannot be read.
+    /// only knows this app's own edits: turning the VPN or On Demand off in iOS
+    /// Settings (whether the first also ends the second is not known) or
+    /// choosing another VPN there never reaches it, and a failed save leaves it
+    /// edited while the system kept the old values. The fresh copy is read and
+    /// dropped — never assigned to `manager` — so a reload can never overwrite
+    /// edits this app is about to save. Nil when the configuration is gone or
+    /// cannot be read. The tunnel extension's mark is corrected from the same
+    /// copy (`OnDemandMark`).
     func refreshKillSwitchState() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
             guard let self else { return }
             let state = error == nil ? managers?.first.map(Self.killSwitchState(of:)) : nil
+            let store = TunnelBreakerStore.shared
+            if let mark = OnDemandMark.correction(of: store.onDemandArmed, by: state) {
+                store.setOnDemandArmed(mark)
+            }
             DispatchQueue.main.async { [weak self] in self?.onKillSwitchStateChange?(state) }
         }
     }

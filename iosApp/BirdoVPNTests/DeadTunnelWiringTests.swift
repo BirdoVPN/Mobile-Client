@@ -142,4 +142,26 @@ final class DeadTunnelWiringTests: XCTestCase {
         let act = slice(vm, from: "private func actOnTunnelHeartbeat() {", to: "\n    }\n")
         XCTAssertTrue(act.contains("busy: isRebuildingLive || isTearingDownForRedial)"))
     }
+
+    /// A trip that still counts waits the same way, before it says or stops
+    /// anything. Otherwise a server switch or a settings change in the minutes
+    /// after a held tunnel came back ended the VPN and turned the kill switch
+    /// off instead of switching. A switch that succeeds clears the trip.
+    func testACurrentTripNeverFailsOpenUnderTheHostsOwnRebuild() throws {
+        let vm = SwiftSourceScan.code(try source("iosApp/ViewModels/VpnViewModel.swift"))
+        let check = slice(vm, from: "func checkCircuitBreaker() {", to: "\n    }\n")
+        // What follows the branch for a lapsed trip, which ends in this clear.
+        XCTAssertEqual(check.components(separatedBy: "store.clear()").count - 1, 1)
+        let current = slice(check, from: "store.clear()", to: "\n    }\n")
+        guard let wait = current.range(of: "guard !(isRebuildingLive || isTearingDownForRedial) else { return }"),
+              let banner = current.range(of: "breakerTrip = record"),
+              let failOpen = current.range(of: "guard vpnManager.failOpenAndStop() else { return }") else {
+            return XCTFail("a current trip fails open while the host's own rebuild owns the session")
+        }
+        XCTAssertLessThan(wait.lowerBound, banner.lowerBound)
+        XCTAssertLessThan(banner.lowerBound, failOpen.lowerBound)
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let commit = slice(finish, from: "case .commitNew:", to: "case .revertToOld:")
+        XCTAssertTrue(commit.contains("clearCircuitBreaker()"), "a switch that succeeded leaves the trip behind")
+    }
 }
