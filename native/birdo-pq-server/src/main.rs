@@ -218,7 +218,15 @@ mod acvp {
         ))
     }
 
+    // MR-3353: what birdo_pq_wiping.rs reads and checks.
+    const WIPING_SOURCE: &str = include_str!("main.rs");
+    const WIPING_SHARED_SECRET: &[(&str, &str)] = &[("fn encap(", "mut ss) = ")];
+    const WIPING_PRK: &[&str] = &[];
+    // HKDF fails only for more than 255 * 32 bytes, and the PSK has 32.
+    const WIPING_CANNOT_FAIL: &[&str] = &[r#".map_err(|e| format!("HKDF expand: {e}"))?"#];
+
     include!("../../testdata/birdo_pq_acvp.rs");
+    include!("../../testdata/birdo_pq_wiping.rs");
 }
 
 #[cfg(test)]
@@ -472,5 +480,21 @@ mod tests {
             field("psk_b64"),
             "the client must derive the PSK this binary printed"
         );
+    }
+
+    /// MR-3353: the nonce comes from the system's random source, a new one for
+    /// each call, and has the 32 bytes the clients insist on (MR-2597).
+    #[test]
+    fn encap_draws_a_new_32_byte_nonce() {
+        let key = B64.encode(unhex(NOBLE_EK_HEX));
+        let nonce = || {
+            let json = encap(&key).expect("encap");
+            let field = json.split("\"nonce_b64\":\"").nth(1).expect("the field");
+            let value = field.split('"').next().expect("its value");
+            B64.decode(value).expect("base64")
+        };
+        let (first, second) = (nonce(), nonce());
+        assert_eq!((first.len(), second.len()), (32, 32));
+        assert_ne!(first, second);
     }
 }

@@ -43,9 +43,9 @@ runs:
       run: |
         set -euo pipefail
         declare -A MIN_TESTS=(
-          [rosenpass-jni]=34
-          [birdo-pq-ios]=34
-          [birdo-pq-server]=18
+          [rosenpass-jni]=49
+          [birdo-pq-ios]=44
+          [birdo-pq-server]=25
         )
         rustup component add rustfmt clippy
         for crate in rosenpass-jni birdo-pq-ios birdo-pq-server; do
@@ -105,8 +105,8 @@ runs:
         fi
         "$shipped" 2>&1 | tee "$RUNNER_TEMP/shipped-code-tests.log"
         passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$RUNNER_TEMP/shipped-code-tests.log")
-        if [ "${passed:-0}" -lt 34 ]; then
-          echo "::error::rosenpass-jni ran ${passed:-0} test(s) with the shipped flags, expected at least 34, as in the step above"
+        if [ "${passed:-0}" -lt 49 ]; then
+          echo "::error::rosenpass-jni ran ${passed:-0} test(s) with the shipped flags, expected at least 49, as in the step above"
           exit 1
         fi
 

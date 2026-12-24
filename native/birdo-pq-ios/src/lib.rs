@@ -608,8 +608,19 @@ mod acvp {
         (status == BirdoPqStatus::Ok as i32).then_some(psk)
     }
 
+    // MR-3353: what birdo_pq_wiping.rs reads and checks.
+    const WIPING_SOURCE: &str = include_str!("lib.rs");
+    const WIPING_SHARED_SECRET: &[(&str, &str)] = &[
+        ("fn derive_psk_into(", "mut ss = "),
+        ("fn birdo_pq_test_encapsulate(", "mut ss) = "),
+    ];
+    const WIPING_PRK: &[&str] = &["fn hkdf_to_psk(", "fn hkdf_confirm_tag("];
+    const WIPING_CANNOT_FAIL: &[&str] = &[];
+
     include!("../../testdata/birdo_pq_acvp.rs");
     include!("../../testdata/birdo_pq_acvp_client.rs");
+    include!("../../testdata/birdo_pq_wiping.rs");
+    include!("../../testdata/birdo_pq_wiping_client.rs");
 }
 
 #[cfg(test)]
@@ -1432,5 +1443,170 @@ mod tests {
             birdo_pq_generate_keypair(pk.as_mut_ptr(), pk.len(), sk.as_mut_ptr(), sk.len())
         };
         assert_eq!(r, BirdoPqStatus::BufferSizeMismatch as i32);
+    }
+
+    // -- MR-3353: every argument check of the C entry points, on its own ------
+
+    type Arg = (*const u8, usize);
+    type Out = (*mut u8, usize);
+    const NULL: Arg = (std::ptr::null(), 0);
+    const NULL_OUT: Out = (std::ptr::null_mut(), 0);
+
+    fn arg(bytes: &[u8]) -> Arg {
+        (bytes.as_ptr(), bytes.len())
+    }
+
+    fn out(bytes: &mut [u8]) -> Out {
+        (bytes.as_mut_ptr(), bytes.len())
+    }
+
+    fn derive_status(sk: Arg, ct: Arg, nonce: Arg, psk: Out) -> i32 {
+        unsafe {
+            birdo_pq_derive_psk(
+                sk.0, sk.1, ct.0, ct.1, nonce.0, nonce.1, NULL.0, NULL.1, psk.0, psk.1,
+            )
+        }
+    }
+
+    fn encapsulate_status(pk: Arg, ct: Out, psk: Out, nonce: Arg) -> i32 {
+        unsafe { birdo_pq_test_encapsulate(pk.0, pk.1, ct.0, ct.1, psk.0, psk.1, nonce.0, nonce.1) }
+    }
+
+    /// Each null pointer is refused as one, whichever it is. The null arguments
+    /// have length 0, so a check that is gone gives another status and not a
+    /// read through a null pointer.
+    #[test]
+    fn derive_psk_names_each_null_pointer() {
+        let (sk, ct, nonce, _) = kat();
+        let mut psk = [0u8; BIRDO_PQ_PSK_LEN];
+        let null = BirdoPqStatus::NullPointer as i32;
+        let (sk, ct, nonce) = (arg(&sk), arg(&ct), arg(&nonce));
+
+        assert_eq!(derive_status(sk, ct, nonce, out(&mut psk)), 0);
+        assert_eq!(derive_status(NULL, ct, nonce, out(&mut psk)), null, "sk");
+        assert_eq!(derive_status(sk, NULL, nonce, out(&mut psk)), null, "ct");
+        assert_eq!(derive_status(sk, ct, nonce, NULL_OUT), null, "out_psk");
+        // A null nonce that claims a length is a null pointer; one that claims
+        // none is a nonce of the wrong length.
+        let claimed = (std::ptr::null(), 5);
+        assert_eq!(derive_status(sk, ct, claimed, out(&mut psk)), null, "nonce");
+        assert_eq!(
+            derive_status(sk, ct, NULL, out(&mut psk)),
+            BirdoPqStatus::BadNonce as i32,
+            "no nonce"
+        );
+    }
+
+    /// A buffer that is one byte short is refused and not written to.
+    #[test]
+    fn derive_psk_refuses_a_short_output_buffer() {
+        let (sk, ct, nonce, _) = kat();
+        let mut psk = [0xa5u8; BIRDO_PQ_PSK_LEN];
+        let short = (psk.as_mut_ptr(), BIRDO_PQ_PSK_LEN - 1);
+        assert_eq!(
+            derive_status(arg(&sk), arg(&ct), arg(&nonce), short),
+            BirdoPqStatus::BufferSizeMismatch as i32
+        );
+        assert_eq!(psk, [0xa5u8; BIRDO_PQ_PSK_LEN]);
+    }
+
+    /// 0 tells Swift to delete the stored key and make a new one.
+    #[test]
+    fn stored_key_usable_says_no_to_null_and_to_other_lengths() {
+        let (sk, ..) = kat();
+        let usable = |ptr: *const u8, len| unsafe { birdo_pq_stored_key_usable(ptr, len) };
+        assert_eq!(usable(sk.as_ptr(), sk.len()), 1);
+        assert_eq!(usable(sk.as_ptr(), sk.len() - 1), 0, "one byte short");
+        assert_eq!(usable(sk.as_ptr(), 0), 0, "empty");
+        assert_eq!(usable(std::ptr::null(), 0), 0, "null, no length");
+        assert_eq!(
+            usable(std::ptr::null(), BIRDO_PQ_SECRET_KEY_LEN),
+            0,
+            "null, the right length"
+        );
+    }
+
+    /// The test-only export ships too: each null pointer and each short length,
+    /// on its own.
+    #[test]
+    fn test_encapsulate_checks_each_argument() {
+        let ek = unhex(NOBLE_DK_HEX)[1536..1536 + BIRDO_PQ_PUBLIC_KEY_LEN].to_vec();
+        let nonce = [0x5au8; BIRDO_PQ_NONCE_LEN];
+        let mut ct = vec![0xa5u8; BIRDO_PQ_CIPHERTEXT_LEN];
+        let mut psk = [0xa5u8; BIRDO_PQ_PSK_LEN];
+        let (pk, ct, psk, nonce) = (arg(&ek), out(&mut ct), out(&mut psk), arg(&nonce));
+        let null = BirdoPqStatus::NullPointer as i32;
+        let size = BirdoPqStatus::BufferSizeMismatch as i32;
+
+        assert_eq!(encapsulate_status(NULL, ct, psk, nonce), null, "pk");
+        assert_eq!(encapsulate_status(pk, NULL_OUT, psk, nonce), null, "out_ct");
+        assert_eq!(encapsulate_status(pk, ct, NULL_OUT, nonce), null, "out_psk");
+        let short = (pk.0, pk.1 - 1);
+        assert_eq!(encapsulate_status(short, ct, psk, nonce), size, "short pk");
+        let short = (ct.0, ct.1 - 1);
+        assert_eq!(encapsulate_status(pk, short, psk, nonce), size, "short ct");
+        let short = (psk.0, psk.1 - 1);
+        assert_eq!(encapsulate_status(pk, ct, short, nonce), size, "short psk");
+        // SAFETY: both point into live buffers of these lengths.
+        unsafe {
+            assert_eq!(*ct.0, 0xa5, "a refusal wrote the ciphertext");
+            assert_eq!(*psk.0, 0xa5, "a refusal wrote the PSK");
+        }
+        assert_eq!(encapsulate_status(pk, ct, psk, nonce), 0);
+    }
+
+    /// The test-only export takes any nonce, the empty one too, and the PSK is
+    /// derived over exactly the bytes it was given.
+    #[test]
+    fn test_encapsulate_derives_over_the_nonce_it_was_given() {
+        let sk = unhex(NOBLE_DK_HEX);
+        let ek = sk[1536..1536 + BIRDO_PQ_PUBLIC_KEY_LEN].to_vec();
+        let one = [7u8];
+        for (nonce, bytes, what) in [
+            (NULL, &[][..], "null, no length"),
+            (arg(&one), &one[..], "one byte"),
+        ] {
+            let mut ct = vec![0u8; BIRDO_PQ_CIPHERTEXT_LEN];
+            let mut psk = [0u8; BIRDO_PQ_PSK_LEN];
+            let status = encapsulate_status(arg(&ek), out(&mut ct), out(&mut psk), nonce);
+            assert_eq!(status, 0, "{what}");
+            let mut opened = [0u8; BIRDO_PQ_PSK_LEN];
+            let status = derive_psk_into(&sk, &ct, bytes, None, &mut opened);
+            assert_eq!(status, BirdoPqStatus::Ok, "{what}");
+            assert!(opened == psk, "{what}: the two sides derive different PSKs");
+        }
+        // A null nonce that claims a length is refused. Last: with the check
+        // gone this reads through the null pointer and ends the test program.
+        let mut ct = vec![0u8; BIRDO_PQ_CIPHERTEXT_LEN];
+        let mut psk = [0u8; BIRDO_PQ_PSK_LEN];
+        let claimed = (std::ptr::null(), 5);
+        assert_eq!(
+            encapsulate_status(arg(&ek), out(&mut ct), out(&mut psk), claimed),
+            BirdoPqStatus::NullPointer as i32
+        );
+    }
+
+    /// Swift compares the status with the header's numbers, so the two must be
+    /// the same.
+    #[test]
+    fn status_numbers_are_the_headers() {
+        let header = include_str!("../include/birdo_pq_ios.h");
+        for (name, status) in [
+            ("BIRDO_PQ_OK", BirdoPqStatus::Ok),
+            ("BIRDO_PQ_ERR_NULL", BirdoPqStatus::NullPointer),
+            ("BIRDO_PQ_ERR_BUF_SIZE", BirdoPqStatus::BufferSizeMismatch),
+            ("BIRDO_PQ_ERR_BAD_SECRET_KEY", BirdoPqStatus::BadSecretKey),
+            ("BIRDO_PQ_ERR_BAD_CIPHERTEXT", BirdoPqStatus::BadCiphertext),
+            ("BIRDO_PQ_ERR_BAD_NONCE", BirdoPqStatus::BadNonce),
+            ("BIRDO_PQ_ERR_KEY_MISMATCH", BirdoPqStatus::KeyMismatch),
+            ("BIRDO_PQ_ERR_INTERNAL", BirdoPqStatus::Internal),
+        ] {
+            let defined = header.lines().find_map(|line| {
+                let mut words = line.split_whitespace();
+                (words.next() == Some("#define") && words.next() == Some(name))
+                    .then(|| words.next()?.parse::<i32>().ok())?
+            });
+            assert_eq!(defined, Some(status as i32), "{name}");
+        }
     }
 }
