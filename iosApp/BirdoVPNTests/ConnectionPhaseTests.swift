@@ -292,11 +292,75 @@ final class ConnectionPhaseTests: XCTestCase {
     func testTheConnectedArmKnowsWhetherTheRuleIsAlreadyArmed() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let connected = slice(vm, from: "case .connected:", to: "case .reasserting:")
-        XCTAssertTrue(connected.contains("HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: peerWasRestoredInPlace,"))
+        XCTAssertTrue(connected.contains("HandshakeArm.ruleAlreadyArmed(restoredRule: restoredRule,"))
         XCTAssertTrue(connected.contains("onDemandRuleArmed: redialsOnDrop)"))
         XCTAssertTrue(connected.contains("armKillSwitchAfterHandshake(ruleAlreadyArmed: ruleAlreadyArmed,"))
         let arm = slice(vm, from: "private func armKillSwitchAfterHandshake(", to: "case .inconclusive:")
         XCTAssertTrue(arm.contains("ruleAlreadyArmed: ruleAlreadyArmed,"), "the verdict ignores the armed rule")
+    }
+
+    /// The rule of a session whose previous peer is put back is read from the
+    /// VPN profile, in the one place that marks such a peer, before the restore
+    /// starts. A notice's words come from a reading of their own.
+    func testTheRuleOfARestoredPeerIsReadBeforeTheRestore() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        XCTAssertTrue(vm.contains("OnDemandRuleReading(redialsOnDrop: vpnManager.killSwitchState?.redialsOnDrop)"))
+        XCTAssertEqual(vm.components(separatedBy: "restoredRuleAwaitingConnected = onDemandRule").count - 1, 1)
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let gate = try XCTUnwrap(finish.range(of: "if HandshakeArm.restoresPeerInPlace(followUp) {"))
+        let read = try XCTUnwrap(finish.range(of: "restoredRuleAwaitingConnected = onDemandRule"))
+        let restore = try XCTUnwrap(finish.range(of: "try await vpnManager.restoreProfile(ctx.snapshot)"))
+        XCTAssertLessThan(gate.upperBound, read.lowerBound)
+        XCTAssertLessThan(read.upperBound, restore.lowerBound, "the restore can raise its `.connected` first")
+        XCTAssertFalse(finish[gate.lowerBound..<read.upperBound].contains("await"))
+        let connected = slice(vm, from: "case .connected:", to: "case .reasserting:")
+        XCTAssertTrue(connected.contains("restoredRuleAwaitingConnected = nil"), "a second `.connected` inherits it")
+        XCTAssertTrue(connected.contains("peerWasRestoredInPlace: restoredRule != nil)"))
+        let kept = slice(vm, from: "case .keepSessionFailClosed:", to: "case .tearDownFailOpen:")
+        XCTAssertTrue(kept.contains("HandshakeArm.unansweredNotice(peerWasRestoredInPlace: peerWasRestoredInPlace,"))
+        XCTAssertFalse(vm.contains("Traffic stays blocked"), "the notices live in HandshakeArm")
+    }
+
+    /// Only an armed rule dials a dropped session back: without one a live
+    /// rebuild ends there, and its "Switching…" with it.
+    func testADropDuringARebuildWaitsOnlyForAnArmedRule() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let dropped = slice(finish, from: "case .handOffToOnDemandRedial:", to: "case .stayFailedClosed(")
+        let check = try XCTUnwrap(dropped.range(of: "guard onDemandRule.countsAsArmed else {"))
+        let ended = try XCTUnwrap(dropped.range(of: "return false"))
+        let waits = try XCTUnwrap(dropped.range(of: "clearRebuildFlagsIfStalled()"))
+        XCTAssertLessThan(check.upperBound, ended.lowerBound)
+        XCTAssertLessThan(ended.upperBound, waits.lowerBound)
+        XCTAssertTrue(OnDemandRuleReading.armed.countsAsArmed)
+        XCTAssertTrue(OnDemandRuleReading.unreadable.countsAsArmed)
+        XCTAssertFalse(OnDemandRuleReading.notArmed.countsAsArmed)
+    }
+
+    /// A notice about a session goes with that session: after Disconnect, or
+    /// any other end, Home no longer shows it. Only the notice itself goes.
+    func testTheEndOfASessionClearsItsNotice() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        XCTAssertTrue(slice(vm, from: "    func disconnect() {", to: "\n    }\n").contains("resetSessionState()"))
+        let reset = slice(vm, from: "private func resetSessionState() {", to: "\n    }\n")
+        let held = try XCTUnwrap(reset.range(of: "if let notice = failClosedNotice {"),
+                                 "the notice outlives its session")
+        let cleared = try XCTUnwrap(reset.range(of: "if error == notice { error = nil }"))
+        XCTAssertLessThan(held.upperBound, cleared.lowerBound)
+        // The notice of a restore that failed is recorded like the arm's own.
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let failed = try XCTUnwrap(finish.range(of: "case .stayFailedClosed(let persistedProfileIsOld):"))
+        XCTAssertTrue(finish[failed.upperBound...].contains("HandshakeArm.revertFailedNotice(rule: onDemandRule,"))
+        XCTAssertTrue(finish[failed.upperBound...].contains("failClosedNotice = notice"))
+    }
+
+    /// MR-2212: a probe after a silent peer asks the server the session was on,
+    /// also when a live switch had moved it there.
+    func testACommittedSwitchMovesTheProbeToItsServer() throws {
+        let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
+        let finish = slice(vm, from: "private func finishRebuild(", to: "\n    }\n")
+        let commit = slice(finish, from: "case .commitNew:", to: "case .multiHop(")
+        XCTAssertTrue(commit.contains("lastDialRelayHost = ctx.newConfig?.serverAddress"))
     }
 
     /// Review of #689, I6 (MR-2680): the arm reads `isRebuildingLive` again
