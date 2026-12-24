@@ -53,6 +53,8 @@ struct UserProfile: Sendable, Equatable {
     let isAnonymousField: Bool?
     /// Owner item 86: the 24-digit account number, when the backend sends it.
     let accountNumber: String?
+    /// MR-3031: the website subscription's dates. Nil from an older backend.
+    var billing: BillingDates? = nil
 
     /// Anonymous account? The explicit `/auth/me` fields win; an older
     /// backend is read from the synthetic email `anon_<24digits>@anonymous.local`
@@ -91,6 +93,8 @@ extension UserProfile: Decodable {
         accountType = (try? c.decodeIfPresent(String.self, forKey: .accountType)) ?? nil
         isAnonymousField = (try? c.decodeIfPresent(Bool.self, forKey: .isAnonymous)) ?? nil
         accountNumber = (try? c.decodeIfPresent(String.self, forKey: .accountNumber)) ?? nil
+        // Its four keys stand beside the ones above, so it reads the same object.
+        billing = try? BillingDates(from: decoder)
     }
 }
 
