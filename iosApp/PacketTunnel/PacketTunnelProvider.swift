@@ -1597,13 +1597,18 @@ enum HeartbeatPins {
         // so a leaf moving off WE1 would have killed the tunnel heartbeat
         // outright with no remote recovery.
         "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        // GTS Root R1 (root of the second chain Cloudflare serves, to clients that accept only RSA)
+        "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+        // WR1 (Google Trust Services RSA intermediate, in that same second chain)
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
 
         // --- dormant: cross-CA insurance, not in today's chain ---
         // GlobalSign ECC Root CA - R4 (alternate Google cross-sign anchor)
         "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
-        // ISRG Root X1 — Let's Encrypt root. A default Let's Encrypt server
-        // sends the leaf + ONE issuing intermediate and never this root, so the
-        // four issuing intermediates below are what make the backup real.
+        // ISRG Root X1 — Let's Encrypt root. The check runs on the verified
+        // chain, so this pin covers every chain that ends at this root, whether
+        // or not the server sends it. It does not cover YE1 to YE3 below: their
+        // chain can end at ISRG Root X2, which is not pinned.
         "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
         // Let's Encrypt R10 (RSA issuing intermediate)
         "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
@@ -1613,6 +1618,14 @@ enum HeartbeatPins {
         "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
         // Let's Encrypt E6 (ECDSA issuing intermediate)
         "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        // Let's Encrypt YE1 (ECDSA issuing intermediate)
+        "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+        // Let's Encrypt YE2 (ECDSA issuing intermediate; it issued Cloudflare's last backup certificate)
+        "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+        // Let's Encrypt YE3 (ECDSA issuing intermediate, held in reserve)
+        "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+        // ISRG Root YE (root of YE1, YE2 and YE3)
+        "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
     ]
 
     /// True only when `trust` passes standard validation as `host` AND at least
