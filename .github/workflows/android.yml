@@ -521,7 +521,8 @@ jobs:
       # files cargo-ndk and the Xray provisioning wrote (label android).
       # BUILDINFO.txt records the runner image and toolchain, and names the
       # lines a rebuild is not expected to match yet (not_expected_to_match_yet:
-      # the APK and AAB lines, the source-built libxray.so). Both go into
+      # the APK and AAB lines; two stripped/ lines are in Android CI's list
+      # only). Both go into
       # SHA256SUMS.txt below, so its Sigstore bundle covers them. Additive:
       # this never fails the release (continue-on-error), and nothing else
       # reads these files. The script's self-test runs in android-ci.yml's r8

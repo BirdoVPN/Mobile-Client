@@ -13,8 +13,9 @@ rule is shown on synthetic archives:
   - a bad label, a missing file, two inputs with one name, an absolute name and
     no inputs all fail; buildinfo writes its header
   - buildinfo names the published lines a rebuild is NOT expected to match yet
-    (the APK, its entries, the AAB entries, the source-built libxray.so), and
-    leaves the rebuild targets (librosenpass_jni.so) unflagged
+    (the APK, its entries, the AAB entries, the stripped copies of the source-built
+    libxray.so), and leaves the rebuild targets (the jniLibs .so files,
+    librosenpass_jni.so and libxray.so) unflagged
   - buildinfo takes the build-tools and platform it records from
     app/build.gradle.kts (buildToolsVersion, compileSdk, compileSdkMinor), the
     one source of truth, never from a copy in the script
@@ -209,13 +210,13 @@ class Test(unittest.TestCase):
                     return any(fnmatch.fnmatchcase(f"{label}/{name}", p) for p in patterns)
 
                 for name in ("app-release.apk", "apk/classes.dex", "apk/lib/x86/libxray.so",
-                             "aab/base/dex/classes.dex", "jniLibs/armeabi-v7a/libxray.so",
-                             "jniLibs/x86/libxray.so", "stripped/armeabi-v7a/libxray.so",
+                             "aab/base/dex/classes.dex", "stripped/armeabi-v7a/libxray.so",
                              "stripped/x86/libxray.so"):
                     self.assertTrue(flagged(name), name)
                 for name in ("jniLibs/arm64-v8a/librosenpass_jni.so", "jniLibs/x86_64/librosenpass_jni.so",
                              "stripped/arm64-v8a/librosenpass_jni.so", "jniLibs/arm64-v8a/libxray.so",
-                             "jniLibs/x86_64/libxray.so"):
+                             "jniLibs/x86_64/libxray.so", "jniLibs/armeabi-v7a/libxray.so",
+                             "jniLibs/x86/libxray.so"):
                     self.assertFalse(flagged(name), name)
 
     def test_sdk_pins_come_from_app_build_gradle(self):
