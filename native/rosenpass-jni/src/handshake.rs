@@ -422,8 +422,19 @@ mod acvp {
         Some(psk.to_vec())
     }
 
+    // MR-3353: what birdo_pq_wiping.rs reads and checks.
+    const WIPING_SOURCE: &str = include_str!("handshake.rs");
+    const WIPING_SHARED_SECRET: &[(&str, &str)] = &[
+        ("fn decapsulate_to_psk(", "mut ss = "),
+        ("fn encapsulate(", "mut ss) = "),
+    ];
+    const WIPING_PRK: &[&str] = &["fn hkdf_to_psk(", "fn hkdf_confirm_tag("];
+    const WIPING_CANNOT_FAIL: &[&str] = &[];
+
     include!("../../testdata/birdo_pq_acvp.rs");
     include!("../../testdata/birdo_pq_acvp_client.rs");
+    include!("../../testdata/birdo_pq_wiping.rs");
+    include!("../../testdata/birdo_pq_wiping_client.rs");
 }
 
 #[cfg(test)]

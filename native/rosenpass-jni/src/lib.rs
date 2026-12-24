@@ -521,6 +521,9 @@ pub extern "system" fn Java_app_birdo_vpn_service_RosenpassNative_nativePskLengt
 }
 
 #[cfg(test)]
+mod jvm_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         derive_status, DERIVE_BAD_NONCE, DERIVE_FAILED, DERIVE_KEY_MISMATCH, DERIVE_OK,
