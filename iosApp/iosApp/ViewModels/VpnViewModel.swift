@@ -1283,6 +1283,9 @@ final class VpnViewModel: ObservableObject {
             } else {
                 error = RelayProbeVerdict.unprobedMessage
             }
+            // Nothing is being brought back any more. `.disconnected` cannot
+            // say so: it finds a session that is over already.
+            relayRecovery = nil
             vpnManager.disconnect()
             releaseServerSlot()
             resetSessionState()
