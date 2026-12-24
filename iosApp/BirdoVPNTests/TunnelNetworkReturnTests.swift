@@ -29,6 +29,11 @@ final class TunnelNetworkReturnTests: XCTestCase {
         var handshakeEvery = 120
         /// No traffic: keepalives and handshakes only.
         var isIdle = false
+        /// What the server says about the key of a dead tunnel (MR-1623).
+        var answer = DeadTunnelProbe.Answer.noReply
+        /// Does the server's data get through in this second? The phone's own
+        /// network stays, so nothing tells it.
+        var carriesData: (Int) -> Bool = { _ in true }
 
         func run(for seconds: Int) -> Outcome {
             var record: TunnelBreakerRecord?
@@ -66,7 +71,7 @@ final class TunnelNetworkReturnTests: XCTestCase {
                 case .unanswered, .stalled:
                     break
                 }
-                if case .charge(let kind) = DeadTunnelProbe.decision(verdict: verdict, answer: .noReply) {
+                if case .charge(let kind) = DeadTunnelProbe.decision(verdict: verdict, answer: answer) {
                     let now = Date(timeIntervalSince1970: 1_700_000_000 + TimeInterval(t))
                     let charged = TunnelCircuitBreaker.recordFailure(kind, nodeId: "node", now: now, into: record)
                     record = charged
@@ -90,8 +95,8 @@ final class TunnelNetworkReturnTests: XCTestCase {
         private func bytes(at t: Int, started: Int, first: Int?) -> (rx: Int64, tx: Int64) {
             let answered = first.map { $0 <= t } ?? false
             guard isIdle else {
-                let traffic = Int64((t - started) * 2000)
-                return (answered ? traffic : 0, traffic)
+                let carried = (started..<t).filter(carriesData).count
+                return (answered ? Int64(carried * 2000) : 0, Int64((t - started) * 2000))
             }
             let keepalives = (t - started) / 25
             let firstTries = (min(t, first ?? t) - started) / 5 + 1
@@ -139,6 +144,28 @@ final class TunnelNetworkReturnTests: XCTestCase {
         let phone = Phone(killSwitch: false, isOnline: { !(600..<658).contains($0) },
                           handshakeAfter: { $0 == 0 ? 0 : nil })
         XCTAssertEqual(phone.run(for: 1800), .vpnEnded(at: 840))
+    }
+
+    /// The server reports its own node offline. A tunnel that never gets a
+    /// handshake is counted as if nobody had answered, so with the kill switch
+    /// on the trip comes, and opening the app frees the phone. Before, such a
+    /// node was dialled again every 190 s for as long as it was down.
+    func testANodeReportedOfflineIsNotDialledForEver() {
+        let offline = DeadTunnelProbe.Answer.keyLive(nodeOffline: true)
+        XCTAssertEqual(Phone(killSwitch: false, handshakeAfter: { _ in nil }, answer: offline).run(for: 7200), .vpnEnded(at: 190))
+        XCTAssertEqual(Phone(killSwitch: true, handshakeAfter: { _ in nil }, answer: offline).run(for: 7200), .trafficHeld(at: 380))
+        // Down since the device was offline.
+        let gone = Phone(killSwitch: true, isOnline: { !(600..<658).contains($0) },
+                         handshakeAfter: { $0 == 0 ? 0 : nil }, answer: offline)
+        XCTAssertEqual(gone.run(for: 7200), .trafficHeld(at: 1030))
+        // It goes down under a running tunnel. The first re-dial, at 630 s, is
+        // not counted; the two that never get a handshake are.
+        let dies = Phone(killSwitch: true, handshakeAfter: { $0 < 600 ? 0 : nil }, answer: offline,
+                         carriesData: { $0 < 600 })
+        XCTAssertEqual(dies.run(for: 7200), .trafficHeld(at: 1010))
+        // A flap: the node is back after half a minute. One re-dial, no charge.
+        let flap = Phone(killSwitch: true, answer: offline, carriesData: { !(600..<630).contains($0) })
+        XCTAssertEqual(flap.run(for: 1800), .running(redials: 1))
     }
 
     // MARK: - A network that comes and goes
