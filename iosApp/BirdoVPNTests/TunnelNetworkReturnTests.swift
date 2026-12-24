@@ -34,6 +34,9 @@ final class TunnelNetworkReturnTests: XCTestCase {
         /// Does the server's data get through in this second? The phone's own
         /// network stays, so nothing tells it.
         var carriesData: (Int) -> Bool = { _ in true }
+        /// Kill switch off: would the server answer the extension's next try in
+        /// this second (`TunnelRetry`)? nil: the first dead verdict ends the VPN.
+        var answersAgain: ((Int) -> Bool)?
 
         func run(for seconds: Int) -> Outcome {
             var record: TunnelBreakerRecord?
@@ -41,6 +44,8 @@ final class TunnelNetworkReturnTests: XCTestCase {
             var tunnelStart = 0, wireGuardStart: Int?, pathChange = 0
             var liveness = DeadTunnelDetector.Liveness()
             var clock = HandshakeClock()
+            var retries = TunnelRetryBudget()
+            var ticks = 0, nextTick = 10
             for t in 0...seconds {
                 let up = isOnline(t)
                 if up != (wireGuardStart != nil) {
@@ -51,8 +56,11 @@ final class TunnelNetworkReturnTests: XCTestCase {
                 // The extension's tick: 10 s, not in the first minute, not while
                 // the adapter is paused, and only each third one while there is
                 // neither traffic nor a handshake to wait for.
-                guard t % 10 == 0, t - tunnelStart > 60, let started = wireGuardStart,
-                      liveness.busy || clock.awaitsHandshake || liveness.rx < 0 || (t - tunnelStart) % 30 == 0 else { continue }
+                guard t == nextTick else { continue }
+                ticks += 1
+                nextTick = t + 10
+                guard t - tunnelStart > 60, let started = wireGuardStart,
+                      liveness.busy || clock.awaitsHandshake || liveness.rx < 0 || ticks % 3 == 0 else { continue }
                 let first = handshakeAfter(started).map { started + $0 }
                 let age = first.flatMap { $0 <= t ? TimeInterval((t - $0) % handshakeEvery) : nil }
                 if age != nil { clock.handshakeSeen(now: TimeInterval(t)) }
@@ -62,7 +70,10 @@ final class TunnelNetworkReturnTests: XCTestCase {
                     now: TimeInterval(t), wall: 1_700_000_000 + TimeInterval(t), pathStableFor: TimeInterval(t - pathChange))
                 liveness = next
                 switch verdict {
-                case .alive, .skippedAfterSuspend:
+                case .alive:
+                    retries.read(received: rx, now: TimeInterval(t))
+                    continue
+                case .skippedAfterSuspend:
                     continue
                 case .neverHandshook:
                     guard DeadTunnelDetector.neverHandshookIsDead(
@@ -71,7 +82,18 @@ final class TunnelNetworkReturnTests: XCTestCase {
                 case .unanswered, .stalled:
                     break
                 }
-                if case .charge(let kind) = DeadTunnelProbe.decision(verdict: verdict, answer: answer) {
+                let decision = DeadTunnelProbe.decision(verdict: verdict, answer: answer)
+                if let answersAgain, TunnelRetry.applies(onDemandArmed: killSwitch, answer: answer, decision: decision),
+                   retries.admit(now: TimeInterval(t)),
+                   // The looks of `TunnelRetry.run`, every 5 s for two minutes.
+                   let back = stride(from: t + 5, through: t + 120, by: 5).first(where: answersAgain) {
+                    retries.ended(.answered, now: TimeInterval(back))
+                    liveness = .init()
+                    wireGuardStart = back
+                    nextTick = back + 10
+                    continue
+                }
+                if case .charge(let kind) = decision {
                     let now = Date(timeIntervalSince1970: 1_700_000_000 + TimeInterval(t))
                     let charged = TunnelCircuitBreaker.recordFailure(kind, nodeId: "node", now: now, into: record)
                     record = charged
@@ -81,6 +103,7 @@ final class TunnelNetworkReturnTests: XCTestCase {
                 // The on-demand rule starts a new session.
                 redials += 1
                 tunnelStart = t
+                ticks = 0
                 wireGuardStart = t
                 liveness = .init()
                 clock = .init()
@@ -214,6 +237,21 @@ final class TunnelNetworkReturnTests: XCTestCase {
                           isOnline: { $0 < 600 || (700..<702).contains($0) || $0 >= 1008 },
                           handshakeAfter: { $0 == 0 ? 0 : 5 })
         XCTAssertEqual(phone.run(for: 1800), .running(redials: 0))
+    }
+
+    // MARK: - A train, kill switch off
+
+    /// 35 s without an answer every two minutes, and data in between: the
+    /// server answers each time, so the VPN stays for the whole ride. Before,
+    /// the fourth dead zone within ten minutes ended it, at 595 s.
+    func testShortDeadZonesDoNotEndTheVPN() {
+        let works: (Int) -> Bool = { $0 < 200 || ($0 - 200) % 120 >= 35 }
+        let train = Phone(killSwitch: false, carriesData: works, answersAgain: works)
+        XCTAssertEqual(train.run(for: 3600), .running(redials: 0))
+        // The same network, and from 200 s on the server shakes hands and
+        // carries nothing: three rounds, and the fourth verdict ends the VPN.
+        let nothing = Phone(killSwitch: false, carriesData: { $0 < 200 }, answersAgain: { _ in true })
+        XCTAssertEqual(nothing.run(for: 3600), .vpnEnded(at: 425))
     }
 
     // MARK: - An idle tunnel
