@@ -344,6 +344,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
             os_log("Tunnel up", log: self.log, type: .info)
+            TunnelEndNotifier.clear()
             // finding #2: start the in-extension liveness heartbeat now that
             // the tunnel is up. Only when the host passed a keyId + token.
             // Stamp the start time before the heartbeat begins, so the liveness
@@ -683,6 +684,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 // Fresh per start: a swapped peer or a new session starts with no
                 // previous reading, so a stale rx/tx baseline can never misjudge it.
                 var liveness = DeadTunnelDetector.Liveness()
+                var retries = TunnelRetryBudget()
                 var ticks = 0
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
@@ -694,15 +696,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     // request goes through the tunnel (MR-953 F1), so the one condition
                     // worth detecting is exactly the condition that disables the detector.
                     // Battery: while the tunnel is idle one read every third tick
-                    // (30 s) is enough; traffic flowing keeps the 10 s cadence.
-                    if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
+                    // (30 s) is enough; traffic flowing keeps the 10 s cadence,
+                    // and so does the wait for a handshake after a return.
+                    if !liveness.busy && !self.awaitsHandshake() && ticks % 3 != 0 && liveness.rx >= 0 {
                         if ticks % beatEvery == 0 {
                             self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
                         }
                         continue
                     }
-                    await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
-                                                      clientVersion: clientVersion)
+                    await self.checkDataPlaneLiveness(&liveness, retries: &retries, keyId: keyId,
+                                                      token: token, clientVersion: clientVersion)
                     if Task.isCancelled { return }
                     if ticks % beatEvery == 0 {
                         self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
@@ -865,7 +868,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     ///
     ///   * **not armed** → `cancelTunnelWithError`. Nothing re-dials, the tunnel
     ///     stays down, and traffic immediately flows on the physical interface.
-    ///     A complete, unattended fail-open with no user action at all.
+    ///     A complete, unattended fail-open with no user action at all, so the
+    ///     user is told (`endTunnel`), and a tunnel that had worked has asked
+    ///     its server again first (`TunnelRetry`).
     ///   * **armed** → do NOT cancel. Cancelling is precisely what feeds the
     ///     loop. Hold the (dead) tunnel in place, stop the heartbeat/liveness
     ///     loop, and leave the tripped record for the host. Holding is not
@@ -895,7 +900,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                tripped ? "yes" : "no", store.onDemandArmed ? "yes" : "no")
 
         guard tripped else {
-            cancelTunnelWithError(error)
+            endTunnel(error)
             return
         }
 
@@ -910,7 +915,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         } else {
             os_log("Circuit breaker tripped; no on-demand rule armed — stopping for good, traffic falls back to the physical interface",
                    log: log, type: .error)
-            cancelTunnelWithError(TunnelError.circuitBreakerTripped)
+            endTunnel(TunnelError.circuitBreakerTripped)
         }
     }
 
@@ -955,8 +960,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// status change and on its tick): it would stop this working tunnel and
     /// turn the kill switch off. So while the stored record carries a trip,
     /// this session reads its own runtime every 2 s, for as long as the
-    /// liveness check gives a first handshake (`maxHandshakeAge`), and on the
-    /// first handshake clears the record if
+    /// liveness check waits for a first handshake
+    /// (`DeadTunnelDetector.neverHandshookIsDead`: time offline does not
+    /// count, so a handshake after the network came back still spends it),
+    /// and on the first handshake clears the record if
     /// `TunnelCircuitBreaker.handshakeSpendsTrip` says the trip is spent. The
     /// runtime is this session's own (a start brings up a fresh backend), so
     /// any handshake it reports is this session's. Stops when the session stops
@@ -964,10 +971,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func spendAnEarlierTripOnHandshake(sessionStartedAt: Date) {
         guard TunnelBreakerStore.shared.record?.trippedAt != nil else { return }
         Task { [weak self] in
-            let deadline = sessionStartedAt.addingTimeInterval(Self.maxHandshakeAge)
-            while Date() < deadline {
+            while true {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }
+                guard !DeadTunnelDetector.neverHandshookIsDead(
+                    startedFor: Date().timeIntervalSince(sessionStartedAt),
+                    onlineWithoutHandshake: self.onlineWithoutHandshake()) else { return }
                 let uapi: String? = await withCheckedContinuation { continuation in
                     self.adapter.getRuntimeConfiguration { config in
                         continuation.resume(returning: config)
@@ -984,6 +993,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
         }
+    }
+
+    /// The one place this extension cancels its own tunnel. With an on-demand
+    /// rule armed iOS dials again at once. Without one this is the end of the
+    /// VPN and the phone goes on without it, so the user gets a notification
+    /// first; the cancel waits at most `TunnelEndNotice.postTimeout` for it.
+    private func endTunnel(_ error: Error) {
+        guard TunnelEndNotice.isDue(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed) else {
+            cancelTunnelWithError(error)
+            return
+        }
+        TunnelEndNotifier.post { [weak self] in self?.cancelTunnelWithError(error) }
     }
 
     /// MR-953 F4: the adapter could not resume after a network change.
@@ -1016,19 +1037,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    // MARK: - Asking the server again (no on-demand rule)
+
+    /// `TunnelRetry.run` on the real adapter and clock.
+    private func askServerAgain() async -> TunnelRetry.Outcome {
+        os_log("Dead tunnel and no on-demand rule: asking the server again in place", log: log, type: .info)
+        let outcome = await TunnelRetry.run(
+            redial: {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    self.adapter.redialPeers { continuation.resume(returning: $0) }
+                }
+            },
+            answered: {
+                guard let uapi = await self.runtimeConfiguration() else { return nil }
+                // The attempt set the peers anew, so any handshake is its own.
+                let sample = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970)
+                return sample.handshakeAge != nil
+            },
+            pause: { seconds in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return !Task.isCancelled
+            })
+        os_log("Asked the server again: %{public}@", log: log, type: .info, String(describing: outcome))
+        return outcome
+    }
+
+    /// wg-go's own report (UAPI), nil while no backend runs.
+    private func runtimeConfiguration() async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            adapter.getRuntimeConfiguration { config in
+                continuation.resume(returning: config)
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func encodeStats(rx: Int64, tx: Int64) -> Data {
         let json = #"{"rx":\#(rx),"tx":\#(tx)}"#
         return json.data(using: .utf8) ?? Data()
     }
-
-    /// How stale a WireGuard handshake may get before we call the tunnel dead.
-    ///
-    /// WireGuard rekeys well inside two minutes on any live session, so a
-    /// handshake older than this means the peer is unreachable — not idle.
-    /// Matches Android's TunnelMonitor threshold so the platforms agree.
-    private static let maxHandshakeAge: TimeInterval = 180
 
     /// Grace period after connecting before liveness is enforced, so the very
     /// first handshake has time to complete on a slow network.
@@ -1048,22 +1096,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// handshake age; iOS had neither. Handshake age is the signal available here
     /// without new API, entitlements or background modes.
     private func checkDataPlaneLiveness(_ liveness: inout DeadTunnelDetector.Liveness,
+                                        retries: inout TunnelRetryBudget,
                                         keyId: String, token: String,
                                         clientVersion: String) async {
         guard let connectedAt = tunnelStartedAt,
               Date().timeIntervalSince(connectedAt) > Self.livenessGrace else { return }
 
-        let uapi: String? = await withCheckedContinuation { continuation in
-            adapter.getRuntimeConfiguration { config in
-                continuation.resume(returning: config)
-            }
-        }
-        guard let uapi else { return }
+        guard let uapi = await runtimeConfiguration() else { return }
 
         // MR-1622: the same two rules as Android's TunnelMonitor (see
         // DeadTunnelDetector) on a 10 s tick, instead of the single 180 s
         // handshake-age rule on a 30 s tick.
         let sample = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970)
+        if sample.handshakeAge != nil { noteHandshakeSeen() }
         let (next, verdict) = DeadTunnelDetector.assess(
             prev: liveness, sample: sample,
             now: ProcessInfo.processInfo.systemUptime,
@@ -1075,14 +1120,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // the tunnel that came up and never established -- re-dialling the same
         // endpoint is nearly worthless, so it gets a small budget and the user
         // is steered to a different location. It is only dead once the old
-        // 180 s window since start has passed (the host's handshake arm owns the
-        // first seconds). A handshake that existed and went quiet is the
+        // 180 s window has passed since the start (the host's handshake arm owns
+        // the first seconds) and since the network came back, when WireGuard
+        // starts anew. A handshake that existed and went quiet is the
         // NAT-rebind / node-restart shape, where re-dialling usually works.
         switch verdict {
         case .alive, .skippedAfterSuspend:
             return
         case .neverHandshook:
-            guard Date().timeIntervalSince(connectedAt) > Self.maxHandshakeAge else { return }
+            guard DeadTunnelDetector.neverHandshookIsDead(
+                startedFor: Date().timeIntervalSince(connectedAt),
+                onlineWithoutHandshake: onlineWithoutHandshake()) else { return }
         case .unanswered, .stalled:
             break
         }
@@ -1106,6 +1154,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         os_log("Data plane dead: %{public}@, answer %{public}@, then %{public}@",
                log: log, type: .error,
                String(describing: verdict), String(describing: answer), String(describing: decision))
+        // Without an on-demand rule a cancel is the END of the VPN, not a
+        // re-dial: ask the server again in place first, the tunnel still up.
+        if TunnelRetry.applies(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed,
+                               answer: answer, decision: decision),
+           retries.admit(now: Date().timeIntervalSince1970) {
+            switch await askServerAgain() {
+            case .answered, .paused:
+                // It works again, or there is nothing to judge. A fresh reading
+                // either way: the byte counters began again with the attempt.
+                liveness = DeadTunnelDetector.Liveness()
+                return
+            case .stopped:
+                return
+            case .silent:
+                break
+            }
+        }
         // Tell the app: the host shows this as "Tunnel failed: <reason>".
         if let reason = DeadTunnelProbe.reason(for: answer) { recordFailure(reason) }
         let stopped = NSError(
@@ -1117,10 +1182,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         case .charge(let kind):
             handleDataPlaneFailure(kind, error: stopped)
         case .redialOnly:
-            // Cancel WITHOUT recording: the on-demand rule (or the user) re-dials,
-            // and this can never trip the breaker.
+            // Cancel WITHOUT recording: the on-demand rule re-dials, and this
+            // can never trip the breaker. Without a rule this is the end, after
+            // the server stayed silent through `TunnelRetry`.
             stopHeartbeat()
-            cancelTunnelWithError(stopped)
+            endTunnel(stopped)
         case .keepWatching:
             // The tunnel stays; the FAST rule needs another 20 s of unanswered
             // sends before it asks again.
@@ -1134,6 +1200,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private let pathLock = NSLock()
     private var _pathSince: Date?
+    private var _handshakeClock = HandshakeClock()
     private var pathMonitor: NWPathMonitor?
 
     /// Seconds the network path has been satisfied and unchanged (0 when down
@@ -1144,14 +1211,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return Date().timeIntervalSince(since)
     }
 
+    private func noteHandshakeSeen() {
+        pathLock.lock(); defer { pathLock.unlock() }
+        _handshakeClock.handshakeSeen(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func onlineWithoutHandshake() -> TimeInterval {
+        pathLock.lock(); defer { pathLock.unlock() }
+        return _handshakeClock.onlineWithoutHandshake(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func awaitsHandshake() -> Bool {
+        pathLock.lock(); defer { pathLock.unlock() }
+        return _handshakeClock.awaitsHandshake
+    }
+
     private func startPathMonitor() {
         pathMonitor?.cancel()
+        pathLock.lock()
+        _handshakeClock = HandshakeClock()
+        pathLock.unlock()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             self.pathLock.lock()
             // Any change restarts the clock; an unsatisfied path clears it.
             self._pathSince = path.status == .satisfied ? Date() : nil
+            self._handshakeClock.network(up: path.status == .satisfied, now: ProcessInfo.processInfo.systemUptime)
             self.pathLock.unlock()
         }
         monitor.start(queue: DispatchQueue(label: "app.birdo.vpn.pathmonitor"))
