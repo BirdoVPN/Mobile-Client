@@ -12,8 +12,8 @@ import UIKit
 /// - Pull-to-refresh is real here (Android ships only the hint string).
 /// - Fetch failures render on THIS screen with a Retry (S2 fix) instead of
 ///   leaking to the Home banner.
-/// - Locked rows carry a plan badge + tap-to-upsell notice, and rows show
-///   small high-speed / port-forwarding capability glyphs.
+/// - Locked rows carry a plan badge + tap-to-upsell notice, and rows show a
+///   small high-speed glyph.
 struct ServerListView: View {
     @EnvironmentObject var vpnVM: VpnViewModel
     @EnvironmentObject var authVM: AuthViewModel
@@ -32,18 +32,17 @@ struct ServerListView: View {
 
     /// The old "Streaming" / "P2P" pills matched NOTHING in production — both
     /// flags were cosmetic and false on every node. They are replaced by the
-    /// two capabilities Birdo actually ships: a low-load / high-throughput
-    /// node, and inbound port forwarding. Birdo offers no streaming-unblocking
-    /// and no P2P servers, so no pill may imply otherwise.
+    /// capability Birdo actually ships: a low-load / high-throughput node.
+    /// Birdo offers no streaming-unblocking, no P2P servers and no port
+    /// forwarding, so no pill may imply otherwise.
     enum ServerFilter: CaseIterable {
-        case all, favorites, highSpeed, portForwarding
+        case all, favorites, highSpeed
 
         var baseLabel: String {
             switch self {
-            case .all:            return "All"
-            case .favorites:      return "★ Favorites"
-            case .highSpeed:      return "⚡ High-Speed"
-            case .portForwarding: return "⇄ Port Forwarding"
+            case .all:       return "All"
+            case .favorites: return "★ Favorites"
+            case .highSpeed: return "⚡ High-Speed"
             }
         }
     }
@@ -95,10 +94,9 @@ struct ServerListView: View {
 
                 let matchesFilter: Bool = {
                     switch activeFilter {
-                    case .all:            return true
-                    case .favorites:      return vpnVM.favoriteIds.contains(server.id)
-                    case .highSpeed:      return server.isHighSpeed
-                    case .portForwarding: return server.isPortForwarding
+                    case .all:       return true
+                    case .favorites: return vpnVM.favoriteIds.contains(server.id)
+                    case .highSpeed: return server.isHighSpeed
                     }
                 }()
 
@@ -540,9 +538,8 @@ struct ServerListView: View {
         if activeFilter == .favorites { return "No favorite servers yet" }
         if !trimmedQuery.isEmpty { return "No servers match \"\(trimmedQuery)\"" }
         switch activeFilter {
-        case .highSpeed:      return "No high-speed servers right now"
-        case .portForwarding: return "No port-forwarding servers right now"
-        default:              return "No servers available"
+        case .highSpeed: return "No high-speed servers right now"
+        default:         return "No servers available"
         }
     }
 
@@ -735,12 +732,6 @@ private struct ServerRow: View {
                             .birdoFont(10)
                             .foregroundStyle(BirdoTheme.onSurfaceFaint)
                             .accessibilityLabel("High-speed server")
-                    }
-                    if server.isPortForwarding {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .birdoFont(10)
-                            .foregroundStyle(BirdoTheme.onSurfaceFaint)
-                            .accessibilityLabel("Supports port forwarding")
                     }
                 }
             }
@@ -968,7 +959,7 @@ struct ServerInfo: Identifiable, Decodable, Equatable, Sendable {
     let isPremium: Bool
     /// Low-load / high-throughput node. NOT a streaming-unblocking claim.
     let isHighSpeed: Bool
-    /// Node supports inbound port forwarding (see PortForwardView).
+    /// Node supports inbound port forwarding. Read, but shown nowhere.
     let isPortForwarding: Bool
     let isOnline: Bool
 

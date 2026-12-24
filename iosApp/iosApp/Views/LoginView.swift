@@ -46,6 +46,7 @@ struct LoginView: View {
 
     @FocusState private var focusedField: Field?
     @Environment(\.openURL) private var openURL
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// The 2FA field's prompt: 14pt at the default size, scaled (a prompt
     /// must stay a `Text`, so it takes a font value, not `birdoFont`).
     @BirdoScaledFontValue(14) private var promptFont: Font
@@ -580,6 +581,9 @@ struct LoginView: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(.white)
+                // MR-3102: a title as wide as the button wraps before it
+                // touches the edge.
+                .padding(.horizontal, 12)
                 .frame(maxWidth: .infinity, minHeight: 48)
                 .background(
                     RoundedRectangle(cornerRadius: BirdoTheme.Radius.sub, style: .continuous)
@@ -598,10 +602,16 @@ struct LoginView: View {
     // MARK: - Sign-up row
 
     private var signUpRow: some View {
-        HStack(spacing: 0) {
+        // MR-3102: at the accessibility text sizes the question wraps, and its
+        // last line ran into "Sign up". There the link goes under it.
+        let row = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 0))
+        return row {
             Text("Don't have an account? ")
                 .birdoFont(13)
                 .foregroundStyle(BirdoTheme.white40)
+                .multilineTextAlignment(.center)
             Button {
                 // In-app account creation only — no external-purchase steering
                 // (guideline 3.1.1). Switching to the Anonymous tab surfaces the

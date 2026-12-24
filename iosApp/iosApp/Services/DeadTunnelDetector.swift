@@ -185,6 +185,22 @@ enum DeadTunnelDetector {
         return (next, .alive)
     }
 
+    /// Is a tunnel that reports no handshake at all (`.neverHandshook`) dead?
+    ///
+    /// Only after `stallThreshold` without one, counted from the later of two
+    /// moments: the tunnel started, or the network came back. iOS turns
+    /// WireGuard off while the device is offline and starts it ANEW afterwards,
+    /// so right after the return no handshake exists yet, however long the
+    /// tunnel had worked. Counted from the tunnel's start alone, a check in
+    /// those seconds ended a good tunnel at once.
+    ///
+    /// - Parameters:
+    ///   - startedFor: seconds since the tunnel came up, or took its present peer.
+    ///   - onlineWithoutHandshake: `HandshakeClock`'s count.
+    static func neverHandshookIsDead(startedFor: TimeInterval, onlineWithoutHandshake: TimeInterval) -> Bool {
+        min(startedFor, onlineWithoutHandshake) > stallThreshold
+    }
+
     /// Parse wg-go's UAPI dump: rx/tx summed over peers, and the age of the
     /// newest handshake (nil when no peer has ever handshaked).
     static func parseSample(uapi: String, nowEpoch: TimeInterval) -> Sample {
@@ -203,6 +219,57 @@ enum DeadTunnelDetector {
         let age: TimeInterval? = newest > 0 ? max(0, nowEpoch - TimeInterval(newest)) : nil
         return Sample(rx: rx, tx: tx, handshakeAge: age)
     }
+}
+
+/// How long the device has been online without a handshake on this tunnel.
+///
+/// Time offline does not count: WireGuard is off then. A handshake sets the
+/// count to zero. Short returns without one ADD UP, so a dead tunnel on a
+/// network that comes and goes every minute still ends, and a network that only
+/// flickers while the user leaves a lift does not use the window up.
+///
+/// `now` is the uptime (`ProcessInfo.systemUptime`), which stands still while
+/// the device sleeps: asleep, WireGuard cannot handshake either.
+struct HandshakeClock: Equatable, Sendable {
+    /// Since when the present stretch online counts, nil while offline.
+    private var countingSince: TimeInterval?
+    /// Online seconds without a handshake in the stretches before this one.
+    private var carried: TimeInterval = 0
+    /// A handshake was seen in the present stretch.
+    private var seen = false
+
+    init() {}
+
+    /// Every path update. One that says "up" again changes nothing: WireGuardKit
+    /// keeps the running WireGuard through a handover without a gap.
+    mutating func network(up: Bool, now: TimeInterval) {
+        if up {
+            if countingSince == nil { countingSince = now }
+        } else if let since = countingSince {
+            carried = seen ? 0 : carried + (now - since)
+            countingSince = nil
+            seen = false
+        }
+    }
+
+    /// wg-go reports a handshake.
+    mutating func handshakeSeen(now: TimeInterval) {
+        guard countingSince != nil else { return }
+        countingSince = now
+        carried = 0
+        seen = true
+    }
+
+    /// 0 while offline: then there is nothing to judge.
+    func onlineWithoutHandshake(now: TimeInterval) -> TimeInterval {
+        countingSince.map { carried + (now - $0) } ?? 0
+    }
+
+    /// Online, and no handshake seen since the network came back. The extension
+    /// then looks every 10 s, also at an idle tunnel: a look every 30 s missed
+    /// the good stretches of a network that comes and goes, and their seconds
+    /// added up against a good tunnel.
+    var awaitsHandshake: Bool { countingSince != nil && !seen }
 }
 
 /// MR-1623 -- ask the server about the key, BEFORE re-dialling a dead tunnel.

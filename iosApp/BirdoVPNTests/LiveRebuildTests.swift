@@ -373,13 +373,88 @@ final class LiveRebuildTests: XCTestCase {
         ])
         for event in restoring {
             XCTAssertEqual(HandshakeArm.noHandshakeOutcome(
-                ruleAlreadyArmed: HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true,
+                ruleAlreadyArmed: HandshakeArm.ruleAlreadyArmed(restoredRule: .armed,
                                                                 onDemandRuleArmed: false),
                 liveRebuildInFlight: false,
                 elapsed: .milliseconds(HandshakeArm.windowMs),
                 window: .milliseconds(HandshakeArm.windowMs)), .keepSessionFailClosed,
                 "\(event) leaves the OLD peer on a live, armed session")
         }
+    }
+
+    // MARK: - A restored peer and the rule of its session
+
+    /// The verdict on a restored peer that stayed silent for `elapsed`.
+    private func verdict(restoredUnder rule: OnDemandRuleReading, armedAtConnected: Bool = false,
+                         elapsed: Duration = .milliseconds(HandshakeArm.windowMs)) -> HandshakeArmOutcome {
+        HandshakeArm.noHandshakeOutcome(
+            ruleAlreadyArmed: HandshakeArm.ruleAlreadyArmed(restoredRule: rule, onDemandRuleArmed: armedAtConnected),
+            liveRebuildInFlight: false, elapsed: elapsed, window: .milliseconds(HandshakeArm.windowMs))
+    }
+
+    private func reading(_ state: KillSwitchSystemState?) -> OnDemandRuleReading {
+        OnDemandRuleReading(redialsOnDrop: state?.redialsOnDrop)
+    }
+
+    func testAPeerRestoredUnderAnArmedRuleIsKept() {
+        let rule = reading(KillSwitchSystemState(configurationEnabled: true, onDemandEnabled: true,
+                                                 hasConnectRule: true, includeAllNetworks: true))
+        XCTAssertEqual(rule, .armed)
+        XCTAssertEqual(verdict(restoredUnder: rule), .keepSessionFailClosed)
+        XCTAssertEqual(verdict(restoredUnder: rule, elapsed: .seconds(600)), .keepSessionFailClosed)
+        XCTAssertEqual(HandshakeArm.unansweredNotice(peerWasRestoredInPlace: true, rule: rule),
+                       "Your previous location hasn't answered yet. Traffic stays blocked until Birdo "
+                           + "recovers the connection — or tap Disconnect.")
+    }
+
+    func testAPeerRestoredUnderARuleThatIsNotArmedGetsTheFreshDialsVerdict() {
+        // The kill switch is on and the session has had no handshake yet, so
+        // the arm has not armed the rule.
+        let rule = reading(KillSwitchSystemState(configurationEnabled: true, onDemandEnabled: false,
+                                                 hasConnectRule: false, includeAllNetworks: true))
+        XCTAssertEqual(rule, .notArmed)
+        XCTAssertEqual(verdict(restoredUnder: rule), .tearDownFailOpen)
+        // A window that was not spent still decides nothing, and a rule armed
+        // since the reading is an armed rule.
+        XCTAssertEqual(verdict(restoredUnder: rule, elapsed: .milliseconds(14_999)), .inconclusive)
+        XCTAssertEqual(verdict(restoredUnder: rule, armedAtConnected: true), .keepSessionFailClosed)
+    }
+
+    func testAPeerRestoredWithTheKillSwitchOffGetsTheFreshDialsVerdict() {
+        // `VPNManager.applyKillSwitchFlag(false)`: no rule, and no flag.
+        let rule = reading(KillSwitchSystemState(configurationEnabled: true, onDemandEnabled: false,
+                                                 hasConnectRule: false, includeAllNetworks: false))
+        XCTAssertEqual(rule, .notArmed)
+        XCTAssertEqual(verdict(restoredUnder: rule), .tearDownFailOpen)
+    }
+
+    func testAPeerRestoredUnderARuleThatCannotBeReadIsKept() {
+        let rule = reading(nil)
+        XCTAssertEqual(rule, .unreadable)
+        XCTAssertEqual(verdict(restoredUnder: rule), .keepSessionFailClosed,
+                       "an armed session must never be stopped by mistake (#351)")
+        XCTAssertEqual(HandshakeArm.unansweredNotice(peerWasRestoredInPlace: true, rule: rule),
+                       "Your previous location hasn't answered yet. Birdo is still trying. Tap Disconnect to stop.")
+    }
+
+    func testTheNoticesFollowTheRuleAsItWasRead() {
+        for rule in OnDemandRuleReading.allCases {
+            let notices = [
+                HandshakeArm.unansweredNotice(peerWasRestoredInPlace: true, rule: rule),
+                HandshakeArm.unansweredNotice(peerWasRestoredInPlace: false, rule: rule),
+                HandshakeArm.revertFailedNotice(rule: rule, sessionUp: true),
+                HandshakeArm.revertFailedNotice(rule: rule, sessionUp: false),
+            ]
+            for notice in notices {
+                XCTAssertEqual(notice.contains("stays blocked"), rule == .armed, "\(rule): \(notice)")
+            }
+            for kept in notices.prefix(3) {
+                XCTAssertTrue(kept.contains("Disconnect"), "\(rule): no way out named: \(kept)")
+            }
+        }
+        XCTAssertEqual(HandshakeArm.revertFailedNotice(rule: .notArmed, sessionUp: false),
+                       HandshakeArm.connectionEndedNotice, "nothing is trying any more")
+        XCTAssertFalse(HandshakeArm.connectionEndedNotice.contains("still trying"))
     }
 
     func testAFollowUpThatSwappedNothingLocallyIsNotARestore() {
@@ -435,15 +510,15 @@ final class LiveRebuildTests: XCTestCase {
     /// leave unprotected once a network is back. Only a FRESH dial, whose
     /// profile `VPNManager.connect` saved with on-demand OFF, may fail open.
     func testASessionWhoseRuleIsAlreadyArmedNeverFailsOpen() {
-        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: true),
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(restoredRule: nil, onDemandRuleArmed: true),
                       "a reassert's end or the system's re-dial: the rule is armed")
-        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true, onDemandRuleArmed: false))
-        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: true, onDemandRuleArmed: true))
-        XCTAssertFalse(HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: false),
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(restoredRule: .armed, onDemandRuleArmed: false))
+        XCTAssertTrue(HandshakeArm.ruleAlreadyArmed(restoredRule: .armed, onDemandRuleArmed: true))
+        XCTAssertFalse(HandshakeArm.ruleAlreadyArmed(restoredRule: nil, onDemandRuleArmed: false),
                        "a fresh dial")
 
         let window = Duration.milliseconds(HandshakeArm.windowMs)
-        let armed = HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: true)
+        let armed = HandshakeArm.ruleAlreadyArmed(restoredRule: nil, onDemandRuleArmed: true)
         for elapsed: Duration in [.zero, .milliseconds(14_999), window, .seconds(60), .seconds(3_600)] {
             let outcome = HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: armed, liveRebuildInFlight: false,
                                                           elapsed: elapsed, window: window)
@@ -453,7 +528,7 @@ final class LiveRebuildTests: XCTestCase {
                                                        elapsed: window, window: window),
                        .keepSessionFailClosed)
         // The fresh dial keeps its deliberate fail-open.
-        let fresh = HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: false, onDemandRuleArmed: false)
+        let fresh = HandshakeArm.ruleAlreadyArmed(restoredRule: nil, onDemandRuleArmed: false)
         XCTAssertEqual(HandshakeArm.noHandshakeOutcome(ruleAlreadyArmed: fresh, liveRebuildInFlight: false,
                                                        elapsed: window, window: window),
                        .tearDownFailOpen)

@@ -87,6 +87,18 @@ final class TunnelBreakerStore: @unchecked Sendable {
         return true
     }
 
+    /// The other conditional reset of the extension: the tunnel it held for
+    /// `trip` carries traffic again (`HeldTunnel`). Deletes that trip only, so
+    /// a record written since is kept. Returns whether it cleared.
+    @discardableResult
+    func clearHeldTrip(_ trip: TunnelBreakerRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard record == trip else { return false }
+        delete(account: Self.recordAccount)
+        return true
+    }
+
     // MARK: - On-demand arming mirror
 
     /// Whether the host app currently has an on-demand rule armed.
