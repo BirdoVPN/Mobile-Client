@@ -338,6 +338,13 @@ class AuthViewModel @Inject constructor(
             pendingAnonymousId = unacknowledgedAnonymousId,
             // The session that filed a hold may be this one, resumed.
             deletionHoldFiledHereId = if (initiallyLoggedIn) tokenManager.getDeletionHoldFiledHere() else null,
+            // MR-3300: the server ended the session while no screen was there
+            // to say so (the VPN heartbeat's refresh got the 401).
+            error = if (initiallyLoggedIn || unacknowledgedAnonymousId != null) {
+                null
+            } else {
+                repository.signedOutReason?.let { strings.get(it.text) }
+            },
         )
     )
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
@@ -660,7 +667,8 @@ class AuthViewModel @Inject constructor(
     /**
      * The session is dead: from [checkSession], or from the VPN heartbeat's
      * 401 (the graph forwards VpnManager.sessionExpired). Back to Login, with
-     * the reason on it. The tokens are left as BirdoRepository left them.
+     * the reason on it: the one the server named (MR-3300), else that the
+     * session expired. The tokens are left as BirdoRepository left them.
      */
     fun onSessionExpired() {
         if (!_uiState.value.isLoggedIn) return
@@ -686,7 +694,13 @@ class AuthViewModel @Inject constructor(
             user = null,
             sessionExpired = true,
             error = strings.get(
-                if (holdRanOut) R.string.error_session_expired_after_hold else R.string.error_session_expired,
+                // A hold that ran out goes first: only that sentence says the
+                // account may no longer exist, so signing in may not work.
+                if (holdRanOut) {
+                    R.string.error_session_expired_after_hold
+                } else {
+                    repository.signedOutReason?.text ?: R.string.error_session_expired
+                },
             ),
         )
     }

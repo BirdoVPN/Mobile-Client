@@ -72,6 +72,29 @@ enum class FailureReason {
 }
 
 /**
+ * MR-3300: why the SERVER ended this session, when it says so. A refresh's 401
+ * carries one of these codes in `error` (birdo-web backend/contract/README.md,
+ * "Device-limit notices"); every other 401 carries none, and so does a session that
+ * ran out or was ended elsewhere. Told by the code, never by the wording. A
+ * code this build does not know reads as none: the plain expiry sentence.
+ */
+enum class SignedOutReason(internal val wire: String, @get:StringRes val text: Int) {
+    /** A newer sign-in took the account past its plan's limit on signed-in apps. */
+    SESSION_LIMIT("signed_out_session_limit", R.string.error_signed_out_session_limit),
+    /** Another device of the account kept the free plan's one connection. */
+    DEVICE_CONFLICT("signed_out_device_conflict", R.string.error_signed_out_device_conflict),
+    ;
+
+    companion object {
+        /** The reason in the raw body of a refresh's 401, or null when it names none. */
+        fun ofRefusal(rawBody: String?): SignedOutReason? {
+            val error = ApiErrorMapper.parseEnvelope(rawBody)?.error ?: return null
+            return entries.firstOrNull { it.wire == error }
+        }
+    }
+}
+
+/**
  * Which call a failure came from. The same status means different things on
  * different routes: a 401 from `/auth/login` is a wrong password, a 401 from
  * `/gdpr/delete` with "Incorrect password" is a wrong confirmation, and a 401
