@@ -115,6 +115,35 @@ class IosRequiredRowsGuardTest {
         )
     }
 
+    // ── MR-1173: the manifests name the same types as App Store Connect ──────
+
+    @Test
+    fun `the privacy manifests declare exactly the data types that App Privacy names`() {
+        fun types(path: String): List<String> {
+            val manifest = source(path).replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), "")
+            val entry = Regex(
+                """<dict>\s*<key>NSPrivacyCollectedDataType</key>\s*""" +
+                    """<string>NSPrivacyCollectedDataType(\w+)</string>\s*""" +
+                    """<key>NSPrivacyCollectedDataTypeLinked</key>\s*<true/>\s*""" +
+                    """<key>NSPrivacyCollectedDataTypeTracking</key>\s*<false/>\s*""" +
+                    """<key>NSPrivacyCollectedDataTypePurposes</key>\s*<array>\s*""" +
+                    """<string>NSPrivacyCollectedDataTypePurposeAppFunctionality</string>\s*</array>\s*</dict>""",
+            )
+            val found = entry.findAll(manifest).map { it.groupValues[1] }.toList()
+            assertEquals(
+                "$path has an entry that is not linked, tracks, or has another purpose",
+                Regex("<key>NSPrivacyCollectedDataType</key>").findAll(manifest).count(),
+                found.size,
+            )
+            return found.sorted()
+        }
+        assertEquals(
+            listOf("DeviceID", "EmailAddress", "Name", "OtherUsageData", "PurchaseHistory", "UserID"),
+            types("$ios/PrivacyInfo.xcprivacy"),
+        )
+        assertEquals(listOf("OtherUsageData", "UserID"), types("iosApp/PacketTunnel/PrivacyInfo.xcprivacy"))
+    }
+
     // ── MR-1727: the account number never reaches the app-switcher snapshot ─
 
     @Test

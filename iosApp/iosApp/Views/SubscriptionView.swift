@@ -756,7 +756,6 @@ private struct PlanCardModel: Identifiable, Sendable {
                 "Kill switch",
                 "DNS leak protection",
                 "Multi-hop routing",
-                "Port forwarding",
                 "Custom DNS",
                 "2FA / TOTP",
                 "Priority support",

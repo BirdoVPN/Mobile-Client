@@ -18,10 +18,14 @@ final class HeldTunnelTests: XCTestCase {
         case stopsTheTunnelAndSaysSo
     }
 
+    /// What comes of a check-in. It goes out beside the tunnel, so it reaches
+    /// the server whenever there is a network, also from a dead tunnel.
     private enum CheckIn {
         case accepted
-        /// The sign-in has run out: an answer all the same.
+        /// The sign-in has run out.
         case refused
+        /// The network lets the tunnel through and not the check-in.
+        case lost
         /// The server has ended this session.
         case ended
     }
@@ -32,11 +36,11 @@ final class HeldTunnelTests: XCTestCase {
         var isReachable = false
         /// What is sent through the tunnel comes back.
         var carriesData = true
-        /// Apps use the network all the time. Otherwise only the check-ins do.
+        /// Apps use the network all the time. Otherwise there is only WireGuard's keepalive.
         var isBusy = true
         /// No network at all: WireGuard is off.
         var isOffline = false {
-            didSet { if oldValue, !isOffline { handshakeAt = nil; received = 0 } }
+            didSet { if oldValue, !isOffline { handshakeAt = nil; received = 0; sent = 0 } }
         }
         var checkIn = CheckIn.accepted
         /// The phone's own time, which WireGuard writes its handshakes with.
@@ -46,12 +50,14 @@ final class HeldTunnelTests: XCTestCase {
         let latch = TunnelChargeLatch()
         private(set) var stored: TunnelBreakerRecord?
         private(set) var checkIns = 0
+        private(set) var answeredCheckIns = 0
         private(set) var timesTakenBack = 0
         private var held: HeldTunnel?
         private var isWatching = true
         private var handshakeAt: TimeInterval?
         private var secondsSinceHandshake: TimeInterval = .infinity
         private var received: Int64 = 0
+        private var sent: Int64 = 0
         private var keyIsSettled = false
 
         /// Tripped as the breaker trips: the last charge of the budget.
@@ -83,10 +89,9 @@ final class HeldTunnelTests: XCTestCase {
                     break
                 case .checkIn:
                     checkIns += 1
-                    guard isReachable, carriesData, !isOffline else { break }
-                    received += 300
+                    guard !isOffline, checkIn != .lost else { break }
+                    answeredCheckIns += 1
                     if checkIn == .ended { keyIsSettled = true }
-                    held!.noteCheckIn()
                 case .recovered:
                     XCTAssertEqual(stored, trip)
                     stored = nil
@@ -120,8 +125,13 @@ final class HeldTunnelTests: XCTestCase {
         private func worldGoesOn() {
             time += 10
             secondsSinceHandshake += 10
-            guard isReachable, !isOffline else { return }
-            if handshakeAt == nil || secondsSinceHandshake >= 120 { handshakeNow() }
+            guard !isOffline else { return }
+            let isHandshakeDue = handshakeAt == nil || secondsSinceHandshake >= 120
+            // Unanswered, a handshake is tried again every 5 s.
+            sent += isHandshakeDue ? 296 : 32
+            if isBusy { sent += 2_000 }
+            guard isReachable else { return }
+            if isHandshakeDue { handshakeNow() }
             if carriesData, isBusy { received += 1_000 }
         }
 
@@ -129,7 +139,7 @@ final class HeldTunnelTests: XCTestCase {
             let seconds = handshakeAt.map { Int64($0) } ?? 0
             return "private_key=x\npublic_key=y\nlast_handshake_time_sec=\(seconds)\n"
                 + "last_handshake_time_nsec=\(handshakeAt == nil ? 0 : 5)\n"
-                + "tx_bytes=9999\nrx_bytes=\(received)\npersistent_keepalive_interval=25\nerrno=0\n"
+                + "tx_bytes=\(sent)\nrx_bytes=\(received)\npersistent_keepalive_interval=25\nerrno=0\n"
         }
     }
 
@@ -159,28 +169,48 @@ final class HeldTunnelTests: XCTestCase {
         }
     }
 
-    /// Nobody uses the phone: only the check-ins bring something back.
-    func testAnIdleTunnelIsTakenBackToo() {
+    /// Nobody uses the phone, so there is no data and no proof. The tunnel
+    /// stays on trial for the whole night, the app that is opened leaves it
+    /// alone, and the first 30 s of use take it back.
+    func testAnIdleTunnelStaysOnTrialUntilItIsUsed() {
         let phone = Phone(.neverEstablished)
         phone.isBusy = false
         phone.isReachable = true
-        for _ in 0..<8 where phone.stored != nil {
+        for look in 0..<(6 * 60 * 8) {
             phone.look()
-            XCTAssertNotEqual(phone.openTheApp(), .stopsTheTunnelAndSaysSo, "a tunnel that works fell silent")
+            XCTAssertEqual(phone.openTheApp(), .leavesTheTunnelAlone, "look \(look): a tunnel that works fell silent")
         }
+        XCTAssertEqual(phone.stored, phone.trip, "nothing but handshakes came, and the trip is gone")
+        phone.isBusy = true
+        phone.look(times: 3)
         XCTAssertNil(phone.stored)
     }
 
-    /// After hours the sign-in the extension holds has run out, and the server
-    /// refuses the check-in. The refusal came through the tunnel, so it proves
-    /// the tunnel. An ending is heard by the app's own check-in, as ever.
-    func testARefusedCheckInStillProvesTheTunnel() {
-        let phone = Phone(.diedAfterHandshake)
-        phone.checkIn = .refused
-        phone.look(times: 6 * 60 * 8)
+    /// The same phone, and the server goes away again: the next handshake gets
+    /// no answer, and the tunnel is a held one like before.
+    func testAnIdleTunnelThatDiesAgainFallsSilent() {
+        let phone = Phone(.neverEstablished)
+        phone.isBusy = false
         phone.isReachable = true
-        phone.look(times: 4)
-        XCTAssertNil(phone.stored)
+        phone.look(times: 30)
+        XCTAssertEqual(phone.openTheApp(), .leavesTheTunnelAlone)
+        phone.isReachable = false
+        phone.look(times: 12 + HeldTunnel.quietLooks)
+        XCTAssertEqual(phone.openTheApp(), .stopsTheTunnelAndSaysSo)
+        XCTAssertEqual(phone.stored, phone.trip)
+    }
+
+    /// The data that arrives is the proof, whatever comes of the check-in: the
+    /// sign-in has run out after hours, or the network lets no check-in through.
+    func testATunnelIsTakenBackWithoutAGoodCheckIn() {
+        for checkIn in [CheckIn.refused, .lost] {
+            let phone = Phone(.diedAfterHandshake)
+            phone.checkIn = checkIn
+            phone.look(times: 6 * 60 * 8)
+            phone.isReachable = true
+            phone.look(times: 4)
+            XCTAssertNil(phone.stored, "\(checkIn)")
+        }
     }
 
     // MARK: - It does not come back
@@ -230,23 +260,30 @@ final class HeldTunnelTests: XCTestCase {
         XCTAssertEqual(phone.openTheApp(), .leavesTheTunnelAlone, "nobody knows yet")
         phone.look(times: HeldTunnel.quietLooks + 1)
         XCTAssertEqual(phone.openTheApp(), .stopsTheTunnelAndSaysSo)
-        // A handshake every two minutes and never any traffic, for hours.
+        // A handshake every two minutes and never any traffic, for hours. The
+        // server answers every check-in meanwhile, and that proves nothing.
         phone.look(times: 6 * 60 * 4)
+        XCTAssertGreaterThan(phone.answeredCheckIns, 100)
         XCTAssertEqual(phone.stored, phone.trip)
         XCTAssertEqual(phone.timesTakenBack, 0)
         XCTAssertFalse(phone.latch.claim())
     }
 
-    /// Something arrives in every look, but no check-in is ever answered.
-    func testBytesWithoutAnAnsweredCheckInAreNoProof() {
-        var held = HeldTunnel(handshake: nil, isWatched: true)
-        var received: Int64 = 0
-        for look in 0..<100 {
-            received += 92
-            let step = held.look("last_handshake_time_sec=\(1_770_000_000 + look)\nlast_handshake_time_nsec=0\nrx_bytes=\(received)\n",
-                                 keyIsSettled: false)
-            XCTAssertNotEqual(step, .recovered)
+    /// Handshakes and keepalives arrive in every look, as many as can, and
+    /// never any data. One byte more in each look is data.
+    func testHandshakesAndKeepalivesAreNoProof() {
+        func recovers(receivingPerLook bytes: Int64, looks: Int) -> Bool {
+            var held = HeldTunnel(handshake: nil, isWatched: true)
+            for look in 0...looks {
+                let step = held.look("last_handshake_time_sec=\(1_770_000_000 + look)\nlast_handshake_time_nsec=0\n"
+                                     + "tx_bytes=\(look * 2_000)\nrx_bytes=\(Int64(look) * bytes)\n", keyIsSettled: false)
+                if step == .recovered { return true }
+            }
+            return false
         }
+        XCTAssertGreaterThanOrEqual(HeldTunnel.mostWithoutData, 3 * 92 + 148 + 32)
+        XCTAssertFalse(recovers(receivingPerLook: HeldTunnel.mostWithoutData, looks: 1_000))
+        XCTAssertTrue(recovers(receivingPerLook: HeldTunnel.mostWithoutData + 1, looks: HeldTunnel.goodLooks))
     }
 
     // MARK: - A network that comes and goes
@@ -455,8 +492,9 @@ final class HeldTunnelTests: XCTestCase {
                       in: slice(store, from: "func clearHeldTrip(", to: "\n    }\n"))
     }
 
-    /// Whatever stops the heartbeat ends the watch, and a check-in counts only
-    /// after its reply was judged.
+    /// Whatever stops the heartbeat ends the watch. That an answered check-in
+    /// does not count is pinned beside the way it goes out
+    /// (TunnelRouteContractGuardTests).
     func testTheWatchLivesInTheHeartbeatsPlace() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         let stop = slice(provider, from: "private func stopHeartbeat() {", to: "\n    }\n")
@@ -465,9 +503,6 @@ final class HeldTunnelTests: XCTestCase {
         }
         let start = slice(provider, from: "private func startHeartbeat(", to: "\n    }\n")
         assertInOrder(["heartbeatTask?.cancel()", "_heldTunnel = nil", "_heartbeatCredentials = HeartbeatCredentials("], in: start)
-        let beat = slice(provider, from: "private func sendHeartbeat(", to: "\n    }\n")
-        assertInOrder(["heartbeatTransport.send(request)", "defer { if case .success = result { noteCheckInAnswered() } }",
-                       "switch HeartbeatBeatOutcome.of(result) {"], in: beat)
     }
 
     /// The extension answers the app's question from the runtime of now.

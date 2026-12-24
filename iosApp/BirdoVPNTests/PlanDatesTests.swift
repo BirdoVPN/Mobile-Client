@@ -20,9 +20,15 @@ final class PlanDatesTests: XCTestCase {
 
     private func line(_ keys: String, plan: String = "OPERATIVE", status: String? = "ACTIVE",
                       source: String? = "WEB", endsAt: String? = "2030-02-10T12:00:00.000Z",
-                      now: Date? = nil) throws -> String {
-        PlanDateLine.text(plan: plan, status: status, source: source, endsAt: endsAt,
+                      renewal: PlanRenewal? = nil, now: Date? = nil) throws -> String {
+        PlanDateLine.text(plan: plan, status: status, source: source, endsAt: endsAt, renewal: renewal,
                           web: try profile(keys).billing, now: now ?? self.now)
+    }
+
+    /// As VpnStats reads it: from the whole answer of `/vpn/stats`.
+    private func renewal(_ keys: String) throws -> PlanRenewal {
+        let body = #"{"plan":"OPERATIVE","status":"ACTIVE","subscriptionEndsAt":"\#(end)""# + keys + "}"
+        return try JSONDecoder().decode(PlanRenewal.self, from: Data(body.utf8))
     }
 
     private var withCredit: String {
@@ -103,7 +109,55 @@ final class PlanDatesTests: XCTestCase {
         XCTAssertEqual(try line(none, endsAt: nil), "Active subscription")
     }
 
+    /// MR-3089: a voucher, a referral reward, a grant or crypto is ACTIVE like a card
+    /// subscription, and nothing is charged at its end.
+    func testAWebsitePlanNobodyIsChargedForSaysWhenAccessEnds() throws {
+        let notCharged = noCredit + #","renews":false"#
+        XCTAssertEqual(try profile(notCharged).billing?.renews, false)
+        XCTAssertEqual(try line(notCharged), "Access until Feb 10, 2030")
+        XCTAssertEqual(try line(notCharged, status: "TRIALING"), "Access until Feb 10, 2030")
+        XCTAssertEqual(try line(notCharged, status: "PAST_DUE"), "Expires Feb 10, 2030")
+        XCTAssertEqual(try line(noCredit + #","renews":true"#), "Renews Feb 10, 2030")
+        XCTAssertEqual(try line(withCredit + #","renews":true"#), "Renews Jan 31, 2030, then 10 days of credit")
+    }
+
     // MARK: - Every other plan
+
+    /// MR-3088: with auto-renew off a store plan stays ACTIVE until its end.
+    func testAStorePlanWithAutoRenewOffSaysWhenAccessEnds() throws {
+        let off = try renewal(#","cancelAtPeriodEnd":true,"renews":false"#)
+        let on = try renewal(#","cancelAtPeriodEnd":false,"renews":true"#)
+        for source in ["APPLE_APP_STORE", "GOOGLE_PLAY"] {
+            // `/auth/me` says that an old website subscription renews: not this plan.
+            XCTAssertEqual(try line(withCredit, source: source, renewal: off), "Access until Feb 10, 2030", source)
+            XCTAssertEqual(try line(setToEnd, source: source, renewal: on), "Renews Feb 10, 2030", source)
+        }
+    }
+
+    /// Each of the two fields is enough, also for a website plan without its dates.
+    func testTheStatsSayWhenAccessEnds() throws {
+        for keys in [#","cancelAtPeriodEnd":true"#, #","cancelAtPeriodEnd":false,"renews":false"#, #","renews":false"#] {
+            XCTAssertEqual(try line(none, renewal: try renewal(keys)), "Access until Feb 10, 2030", keys)
+        }
+        XCTAssertEqual(try line(none, plan: "RECON", renewal: try renewal(#","cancelAtPeriodEnd":false,"renews":false"#)),
+                       "Free tier — upgrade for premium")
+    }
+
+    /// The backend leaves `renews` out when it could not read it: then no date is named.
+    func testWhenTheServerCannotTellTheLineNamesNoDate() throws {
+        let unknown = try renewal(#","cancelAtPeriodEnd":false"#)
+        XCTAssertEqual(unknown, PlanRenewal(cancelAtPeriodEnd: false, renews: nil))
+        XCTAssertEqual(try line(none, source: "APPLE_APP_STORE", renewal: unknown), "Active subscription")
+    }
+
+    /// An older backend, or a shape this build does not know, reads as before.
+    func testAnOlderStatsAnswerStillRenews() throws {
+        for keys in ["", #","cancelAtPeriodEnd":null,"renews":null"#, #","cancelAtPeriodEnd":"no","renews":{}"#] {
+            let old = try renewal(keys)
+            XCTAssertEqual(old, PlanRenewal(cancelAtPeriodEnd: nil, renews: nil), keys)
+            XCTAssertEqual(try line(none, source: "APPLE_APP_STORE", renewal: old), "Renews Feb 10, 2030", keys)
+        }
+    }
 
     /// `/auth/me` reads the website's row only. An App Store or Google Play plan must
     /// not get the dates of an old website subscription beside it.
@@ -119,7 +173,8 @@ final class PlanDatesTests: XCTestCase {
     /// As before this change.
     func testTheStatsAloneReadAsBefore() throws {
         func stats(_ plan: String, _ status: String?, _ endsAt: String?) -> String {
-            PlanDateLine.text(plan: plan, status: status, source: nil, endsAt: endsAt, web: nil, now: now)
+            PlanDateLine.text(plan: plan, status: status, source: nil, endsAt: endsAt, renewal: nil,
+                              web: nil, now: now)
         }
         XCTAssertEqual(stats("SOVEREIGN", "active", end), "Renews Feb 10, 2030")
         XCTAssertEqual(stats("SOVEREIGN", "CANCELED", end), "Access until Feb 10, 2030")
@@ -146,15 +201,18 @@ final class PlanDatesTests: XCTestCase {
 
     // MARK: - Wiring
 
-    /// ProfileView cannot be compiled into this bundle, so its call is read.
+    /// ProfileView and APIClient cannot be compiled into this bundle, so they are read.
     func testTheProfileCardUsesTheLine() throws {
         // .../iosApp/BirdoVPNTests/PlanDatesTests.swift -> .../iosApp
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let view = try String(contentsOf: root.appendingPathComponent("iosApp/Views/ProfileView.swift"), encoding: .utf8)
         for part in ["PlanDateLine.text(plan: plan,", "source: subscription?.source,",
-                     "endsAt: subscription?.subscriptionEndsAt,", "web: authVM.user?.billing)", "Text(dateLine)"] {
+                     "endsAt: subscription?.subscriptionEndsAt,", "renewal: subscription?.renewal,",
+                     "web: authVM.user?.billing)", "Text(dateLine)"] {
             XCTAssertEqual(view.components(separatedBy: part).count - 1, 1, part)
         }
+        let client = try String(contentsOf: root.appendingPathComponent("iosApp/Services/APIClient.swift"), encoding: .utf8)
+        XCTAssertEqual(client.components(separatedBy: "renewal = try? PlanRenewal(from: decoder)").count - 1, 1)
         for words in ["\"Renews ", "\"Access until ", "\"Expires "] {
             XCTAssertFalse(view.contains(words), "the card words its dates itself again: \(words)")
         }

@@ -80,49 +80,55 @@ final class TunnelRouteContractGuardTests: XCTestCase {
 
     // MARK: F1
 
-    /// The extension's 30 s heartbeat goes through `heartbeatTransport`; it is
-    /// never a URLSession request, which would leave outside the tunnel.
-    func testTheProviderSendsTheHeartbeatThroughTheTunnelTransport() throws {
+    /// The extension's 30 s heartbeat goes out as in 1.4.40: on the provider's
+    /// own pinned URLSession, outside the tunnel. The way through the tunnel
+    /// (`heartbeatTransport`, MR-953 F1) stays in the tree, unused: it has not
+    /// run on a device, and a beat that never arrives costs a working tunnel
+    /// its key after 12 minutes. When it has, the one send line goes back and
+    /// this test with it.
+    func testTheHeartbeatGoesOutAsIn1440() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
-        XCTAssertTrue(provider.contains("TunnelHeartbeatTransport(provider: self)"))
         let beat = try member("private func sendHeartbeat(", in: provider)
-        XCTAssertTrue(beat.contains("result = .success(try await heartbeatTransport.send(request))"))
+        XCTAssertTrue(beat.contains("result = .success(try await deadKeyProbeSession.data(for: request))"),
+                      "the beat no longer goes out as in 1.4.40")
+        XCTAssertEqual(count("TunnelHeartbeatTransport(provider: self)", in: provider), 1)
+        XCTAssertEqual(count("heartbeatTransport", in: provider), 1, "the way through the tunnel is used before its device run")
+        // Its answer says nothing about the tunnel, so it never takes a held one back (HeldTunnelTests).
+        XCTAssertFalse(beat.contains("_heldTunnel"), "an answered check-in counts for the held tunnel")
+        XCTAssertFalse(provider.contains("noteCheckIn"), "an answered check-in counts for the held tunnel")
         // MR-2832: no way into the tunnel is HeartbeatBeatOutcome's `.skipped`
         // (HeartbeatBeatTests), and the skip only says so.
         let skipped = try branch("case .skipped:", in: beat)
         XCTAssertTrue(skipped.contains("os_log(\"Heartbeat skipped: no route into the tunnel\", log: log, type: .info)"),
                       "no way into the tunnel must skip the beat, never send it around the tunnel")
-        XCTAssertFalse(skipped.contains("send("), "a skipped beat is sent some other way")
-        XCTAssertFalse(beat.contains(".data(for:"), "a URLSession request in the beat leaves outside the tunnel")
-        XCTAssertFalse(beat.contains("deadKeyProbeSession"), "the beat uses the probe's outside session")
-        XCTAssertFalse(provider.contains("heartbeatSession"), "the beat's old URLSession is back")
+        XCTAssertFalse(skipped.contains("send(") || skipped.contains(".data(for:"), "a skipped beat is sent some other way")
+        XCTAssertFalse(provider.contains("heartbeatSession"), "a second session next to the pinned one")
         // #605 review NIT: main's comments said the heartbeat's URLSession
         // "rides the live tunnel". It never did.
         XCTAssertFalse(try source("PacketTunnel/PacketTunnelProvider.swift").contains("rides the live tunnel"))
     }
 
     /// Owner decision, 2026-12-05 (MR-2339, option (a)): the MR-1623 dead-key
-    /// probe is the ONE request this extension sends outside its tunnel, on a
-    /// direct, pinned URLSession. It runs right after the tunnel is judged
-    /// dead and must be answered then, which only a connection outside the
-    /// tunnel can be: that is how a revoked or reaped key is found on a dead
-    /// tunnel. The beat goes through the tunnel (above).
+    /// probe goes outside the tunnel, on a direct, pinned URLSession. It runs
+    /// right after the tunnel is judged dead and must be answered then, which
+    /// only a connection outside the tunnel can be: that is how a revoked or
+    /// reaped key is found on a dead tunnel. For now the beat uses the same
+    /// session (above), and nothing else does.
     ///
-    /// One switch point: the probe's send is the provider's only URLSession
-    /// request, and the session serves nothing else. Moving the probe into the
-    /// tunnel (option (b)) changes that one line, and
+    /// One switch point each: moving the probe into the tunnel (option (b))
+    /// changes its one send, and
     /// DeadTunnelWiringTests.testTheProbeGoesOutsideTheTunnel then asks for
     /// `DeadTunnelProbe.decision` to be revisited.
-    func testTheDeadKeyProbeIsTheOneRequestOutsideTheTunnel() throws {
+    func testOnlyTheBeatAndTheDeadKeyProbeGoOutsideTheTunnel() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         let probe = try member("private func probeDeadKey(", in: provider)
         XCTAssertTrue(probe.contains("try await deadKeyProbeSession.data(for: request)"),
                       "the dead-key probe no longer goes outside the tunnel on its own session")
         XCTAssertFalse(probe.contains("heartbeatTransport"))
 
-        XCTAssertEqual(count(".data(for:", in: provider), 1, "the probe's send is the one URLSession request")
-        XCTAssertEqual(count("deadKeyProbeSession", in: provider), 2, "declared once, used once: by the probe")
-        XCTAssertEqual(count("URLSession(", in: provider), 1, "the probe's session is the only URLSession")
+        XCTAssertEqual(count(".data(for:", in: provider), 2, "the beat's send and the probe's are the only URLSession requests")
+        XCTAssertEqual(count("deadKeyProbeSession", in: provider), 3, "declared once, used twice: by the beat and by the probe")
+        XCTAssertEqual(count("URLSession(", in: provider), 1, "the pinned session is the only URLSession")
 
         let session = try member("private lazy var deadKeyProbeSession: URLSession = {", in: provider)
         XCTAssertTrue(session.contains("URLSession(configuration: config,"))
@@ -164,8 +170,8 @@ final class TunnelRouteContractGuardTests: XCTestCase {
     /// This one reads every Swift file the PacketTunnel target compiles
     /// (`SwiftSourceScan.packetTunnelSources`, from project.yml), so a file
     /// added to the target cannot open a connection outside the tunnel unseen:
-    /// the transport's NWConnection and the dead-key probe's URLSession stay
-    /// the only ones, each in its own file.
+    /// the transport's NWConnection and the URLSession of the beat and the
+    /// dead-key probe stay the only ones, each in its own file.
     func testNoOtherFileInTheExtensionOpensAConnection() throws {
         let files = try SwiftSourceScan.packetTunnelSources(iosRoot: iosRoot)
         XCTAssertTrue(files.contains("PacketTunnel/PacketTunnelProvider.swift"))
@@ -178,8 +184,8 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         XCTAssertEqual(holders("NWConnection("), ["PacketTunnel/TunnelHeartbeatTransport.swift"])
         XCTAssertEqual(total("NWConnection("), 1, "every NWConnection must be the one built on the tunnel's interface")
         XCTAssertEqual(holders("URLSession("), ["PacketTunnel/PacketTunnelProvider.swift"])
-        XCTAssertEqual(total("URLSession("), 1, "the dead-key probe's session is the extension's only URLSession")
-        XCTAssertEqual(total(".data(for:"), 1, "the probe's send is the extension's one URLSession request")
+        XCTAssertEqual(total("URLSession("), 1, "the pinned session is the extension's only URLSession")
+        XCTAssertEqual(total(".data(for:"), 2, "the beat's send and the probe's are the extension's only URLSession requests")
         for outside in ["createTCPConnection(to:", "createUDPSession(to:", "URLSession.shared", ".dataTask(with:",
                         ".upload(for:", ".download(for:", ".bytes(for:", "nw_connection_create(", "CFStreamCreatePairWith"] {
             XCTAssertEqual(holders(outside), [], "\(outside) in the extension")

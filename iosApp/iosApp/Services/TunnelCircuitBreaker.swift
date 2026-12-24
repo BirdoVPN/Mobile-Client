@@ -326,10 +326,12 @@ final class TunnelChargeLatch: @unchecked Sendable {
 /// decides, one look every `DeadTunnelDetector.checkInterval`, whether the
 /// tunnel has come back.
 ///
-/// A handshake alone is not enough. It opens a trial: the first check-in goes
-/// out at once, and the trip stays recorded until the server has answered a
-/// check-in through the tunnel AND the tunnel received something new in
-/// `goodLooks` looks without falling silent in between. Only then does the
+/// A handshake alone is not enough. It opens a trial: a check-in goes out at
+/// once, so a session the server has ended is known first, and the trip stays
+/// recorded until the tunnel has received data in `goodLooks` looks without
+/// falling silent in between. Data is more than handshakes and keepalives can
+/// bring (`mostWithoutData`). An answered check-in proves nothing here: it
+/// goes out beside the tunnel. Only then does the
 /// extension clear the trip and give the session its one charge back
 /// (`TunnelChargeLatch`). A trial that falls silent is a held tunnel again, on
 /// the same trip: nothing was charged, nothing was dialled, and the app still
@@ -341,18 +343,23 @@ final class TunnelChargeLatch: @unchecked Sendable {
 ///
 /// Foundation-only, run by HeldTunnelTests; `PacketTunnelProvider` feeds it.
 struct HeldTunnel: Equatable, Sendable {
-    /// Looks that must find something new received.
+    /// Looks that must find data received.
     static let goodLooks = 3
-    /// Looks in a row with nothing new that a trial survives. A check-in goes
-    /// out every third look, so an idle tunnel that works never has more.
+    /// Looks in a row that a trial survives in which something was sent and
+    /// nothing at all came back. A tunnel nobody uses sends its keepalive and
+    /// no more: that is no silence, and it stays on trial until it is used.
     static let quietLooks = 2
+    /// The most that arrives between two looks without any data: three
+    /// handshakes the tunnel started (92 bytes each, one every 5 s), one the
+    /// server started (148) and a keepalive (32), rounded up.
+    static let mostWithoutData: Int64 = 512
     /// The check-in's cadence in looks: 30 s, as while the tunnel is not held.
     static let looksPerCheckIn = 3
 
     /// What the extension does after one look.
     enum Step: Equatable, Sendable {
         case wait
-        /// Send a check-in through the tunnel now.
+        /// Send a check-in now.
         case checkIn
         /// The tunnel carries traffic: the trip is over.
         case recovered
@@ -365,10 +372,10 @@ struct HeldTunnel: Equatable, Sendable {
     private var isWatched: Bool
     private var isOnTrial = false
     private var received: Int64 = 0
+    private var sent: Int64 = 0
     private var looks = 0
     private var good = 0
     private var quiet = 0
-    private var checkedIn = false
 
     /// - Parameters:
     ///   - handshake: the last one WireGuard reported before the trip.
@@ -394,37 +401,33 @@ struct HeldTunnel: Equatable, Sendable {
             return .wait
         }
         let now = Self.handshake(in: uapi)
-        let total = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: 0).rx
+        let total = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: 0)
         guard isOnTrial else {
             guard Self.isNew(now, after: known) else { return .wait }
             isOnTrial = true
-            received = total
+            received = total.rx
+            sent = total.tx
             looks = 0
             good = 0
             quiet = 0
-            checkedIn = false
             return .checkIn
         }
         looks += 1
-        if total > received {
-            good += 1
+        if total.rx - received > Self.mostWithoutData { good += 1 }
+        if total.rx > received {
             quiet = 0
-        } else {
+        } else if total.tx - sent > DeadTunnelDetector.keepaliveAllowance {
             quiet += 1
         }
-        received = total
+        received = total.rx
+        sent = total.tx
         if quiet > Self.quietLooks {
             isOnTrial = false
             known = now
             return .wait
         }
-        if good >= Self.goodLooks, checkedIn { return .recovered }
+        if good >= Self.goodLooks { return .recovered }
         return looks % Self.looksPerCheckIn == 0 ? .checkIn : .wait
-    }
-
-    /// The server answered a check-in through the tunnel, whatever it said.
-    mutating func noteCheckIn() {
-        if isOnTrial { checkedIn = true }
     }
 
     /// For the app's question (`TunnelQuestion`): is the tunnel on trial, or
