@@ -29,8 +29,7 @@ import java.time.Duration
 
 /**
  * MR-2129 hardening: a clear that WorkManager could not schedule falls back to
- * this process's own timer, and leaves a breadcrumb that survives a release
- * build (which strips every Log call). WorkManager reports an enqueue that
+ * this process's own timer, and leaves a trail line. WorkManager reports an enqueue that
  * fails on its own thread only through the returned Operation, so that is
  * where the failure must be heard, not just a throw from getInstance().
  *

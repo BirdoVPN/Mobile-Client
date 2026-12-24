@@ -75,7 +75,11 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
     func testTheExtensionBeatDecidesWithTheHostsPolicy() throws {
         let provider = try source("PacketTunnel/PacketTunnelProvider.swift")
         let beat = slice(provider, from: "private func sendHeartbeat(", to: "\n    }\n")
-        XCTAssertTrue(beat.contains("JSONDecoder().decode(HeartbeatResult.self, from: data)"),
+        // MR-2832: the decode moved, as it was, into HeartbeatBeatOutcome
+        // (HeartbeatBeat.swift, run by HeartbeatBeatTests), which the beat asks.
+        XCTAssertTrue(beat.contains("switch HeartbeatBeatOutcome.of(result) {"), "the beat no longer asks HeartbeatBeatOutcome")
+        let outcome = try source("PacketTunnel/HeartbeatBeat.swift")
+        XCTAssertTrue(outcome.contains("JSONDecoder().decode(HeartbeatResult.self, from: data)"),
                       "the beat does not read the reply as the host does")
         XCTAssertTrue(beat.contains("actOnHeartbeat(reply, keyId: keyId)"))
         XCTAssertFalse(beat.contains("json[\"valid\"]"), "the beat acts on valid alone again")
@@ -91,7 +95,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
                       "the extension decides by itself again")
     }
 
-    // MARK: - Review round 1 (vpn-94, 2026-11-25): F1-F5 and the wider leak pin
+    // MARK: - Review round 1 (2026-11-25): F1-F5 and the wider leak pin
 
     /// F5: the key the tunnel rides is recorded at start and by a successful
     /// reconfigure, before its heartbeat starts, and an ending re-checks it
@@ -130,7 +134,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
             return XCTFail("the ending branch is gone")
         }
         let beforeStop = String(act[act.startIndex..<stopAt.lowerBound])
-        for teardown in ["cancelTunnelWithError", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
+        for teardown in ["cancelTunnelWithError", "endTunnel", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
                          "stopTunnel("] {
             XCTAssertFalse(beat.contains(teardown), "the beat tears down by itself: \(teardown)")
             XCTAssertFalse(beforeStop.contains(teardown), "a keep, a rebuild or a move tears down: \(teardown)")
@@ -267,13 +271,14 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
         let act = slice(provider, from: "private func actOnHeartbeat(", to: "\n    }\n")
         let leave = slice(act, from: "case .leaveToHost(let verdict):", to: "case .stop(let verdict):")
         XCTAssertTrue(leave.contains("TunnelBreakerStore.shared.setHeartbeatHandOff("), "the host is never told")
-        for teardown in ["cancelTunnelWithError", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
+        for teardown in ["cancelTunnelWithError", "endTunnel", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
                          "stopTunnel", "recordFailure"] {
             XCTAssertFalse(leave.contains(teardown), "a rebuild or a move tears the tunnel down again: \(teardown)")
         }
         let keep = slice(act, from: "case .keep:", to: "case .leaveToHost(let verdict):")
         XCTAssertTrue(keep.contains("return"))
-        XCTAssertFalse(keep.contains("handleDataPlaneFailure") || keep.contains("cancelTunnelWithError"))
+        XCTAssertFalse(keep.contains("handleDataPlaneFailure") || keep.contains("cancelTunnelWithError")
+                       || keep.contains("endTunnel"))
     }
 
     /// An ending still stops as before, through the breaker's `revoked` budget

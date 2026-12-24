@@ -8,11 +8,9 @@ License: CC-BY-NC-4.0
 #    Google's proprietary Play Billing and Play Integrity libraries. This is
 #    the same APK as GitHub Releases; both libraries are compiled in and are
 #    active only in the Google Play build (BuildConfig.IS_PLAY_BUILD).
-#  - Tracking: the APK contains the Sentry crash-reporting SDK. It is OFF by
-#    default and starts only if the user turns it on (consent screen or
-#    Settings); no sessions, no account data. Declared anyway, because the
-#    reporter ships in this APK and a privacy audience should see it listed
-#    (audit 2026-09-29, D-11 / C-3).
+#  - Tracking: the APK still contains the Sentry crash-reporting library, but
+#    the app never starts it and sends no reports. Declared until a release
+#    without the library.
 AntiFeatures:
   - NonFreeNet
   - NonFreeDep
@@ -60,9 +58,10 @@ Description: |-
   Features:
 
   * Kill switch: if the tunnel drops unexpectedly, the app blocks traffic
-    until it reconnects. Protection applies while BirdoVPN's VPN service is
-    running. To stay blocked even if the app is closed, turn on Android's
-    Always-on VPN and Block connections without VPN for BirdoVPN
+    until it reconnects. If reconnecting keeps failing, the app stops
+    blocking. Protection applies while BirdoVPN's VPN service is running. To
+    stay blocked even if the app is closed, turn on Android's Always-on VPN
+    and Block connections without VPN for BirdoVPN
   * Split tunnelling: choose which apps use the VPN
   * Your DNS requests go through the encrypted tunnel
   * An optional stealth transport for networks that block VPN traffic
@@ -73,12 +72,8 @@ Description: |-
     you connect to
   * Accounts can be created without an email address
 
-  Crash reporting: the app contains the Sentry crash-reporting SDK. It is off
-  by default and sends nothing unless you turn it on (on the first screen, or
-  later in Settings). When on, it sends crash and error reports: crashes, and
-  errors when an app feature such as connecting or the kill switch fails, with
-  the app and OS version and device model. No account details, IP address or
-  browsing data.
+  Crash reporting: the app sends no crash or error reports. The APK still
+  contains the Sentry library from earlier versions; the app never starts it.
 
   This build is distributed outside Google Play and is signed with Birdo's own
   release key. It is the same APK published on GitHub Releases. A BirdoVPN

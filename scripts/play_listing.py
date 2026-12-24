@@ -2,7 +2,9 @@
 """Publish the Google Play store listing for app.birdo.vpn from repo assets.
 
 Everything the Play Developer API exposes for a store listing is driven from
-files committed in this repo, so the listing is reviewable + reproducible:
+files committed in this repo, so the listing is reviewable + reproducible.
+en-US is the only language: an en-GB listing left on Play from before is removed
+(RETIRED_LANGS), and readers of English (United Kingdom) then get the en-US text.
 
   store-assets/listing/en-US/title.txt              -> listing title
   store-assets/listing/en-US/short-description.txt  -> short description (<=80)
@@ -14,7 +16,7 @@ files committed in this repo, so the listing is reviewable + reproducible:
 Modes (exactly one required):
   --probe    Read-only sanity check: verifies the service account can access
              the app on the (organisation) Play account, prints current track
-             releases + whether an en-US listing exists. Creates a throwaway
+             releases + every language Play has a listing in. Creates a throwaway
              edit and deletes it; commits nothing.
   --dry-run  Stages listing text + images + contact details into a new edit,
              runs server-side validation, then DELETES the edit. Nothing is
@@ -52,12 +54,15 @@ UPLOAD_BASE = (
     f"https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/{PACKAGE}"
 )
 LANG = "en-US"
+# Listings Play still holds that this repo does not write. The en-GB one kept an
+# old text through every en-US update, because nothing here touched it (MR-3008).
+RETIRED_LANGS = ("en-GB",)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ASSETS = REPO_ROOT / "store-assets"
 LISTING_DIR = ASSETS / "listing" / LANG
 
 CONTACT = {
-    "contactEmail": "support@birdo.app",
+    "contactEmail": "admin@birdo.app",
     "contactWebsite": "https://birdo.app",
     "defaultLanguage": LANG,
 }
@@ -182,20 +187,30 @@ def probe(s: AuthorizedSession) -> None:
                     f"  {t['track']:<12} {rel.get('status', '?'):<10} "
                     f"versionCodes={rel.get('versionCodes', [])}"
                 )
-        listing = s.get(f"{BASE}/edits/{edit_id}/listings/{LANG}")
-        if listing.status_code == 404:
+        listings = read_listings(s, edit_id)
+        if LANG not in listings:
             print(f"{LANG} listing: NOT SET yet (apply will create it)")
-        else:
-            data = check_response_passthrough(listing)
-            print(f"{LANG} listing: present (title={data.get('title')!r})")
+        for lang, title in sorted(listings.items()):
+            note = "" if lang == LANG else "; apply removes it" if lang in RETIRED_LANGS else "; not in this repo"
+            print(f"{lang} listing: present (title={title!r}){note}")
     finally:
         delete_edit(s, edit_id)
 
 
-def check_response_passthrough(resp):
-    if resp.status_code >= 400:
-        die(f"read listing failed: HTTP {resp.status_code}: {resp.text[:500]}")
-    return resp.json()
+def read_listings(s: AuthorizedSession, edit_id: str) -> dict:
+    """{language: title} of every listing the edit holds."""
+    data = check(s.get(f"{BASE}/edits/{edit_id}/listings"), "list listings")
+    return {item["language"]: item.get("title") for item in data.get("listings", [])}
+
+
+def retire_listings(s: AuthorizedSession, edit_id: str) -> None:
+    """Remove the RETIRED_LANGS listings; warn about any other this repo does not write."""
+    for lang in sorted(read_listings(s, edit_id)):
+        if lang in RETIRED_LANGS:
+            check(s.delete(f"{BASE}/edits/{edit_id}/listings/{lang}"), f"remove the {lang} listing")
+            print(f"{lang} listing: removal staged ({LANG} is shown instead)")
+        elif lang != LANG:
+            print(f"::warning::Play has a {lang} listing that this repo does not hold; it keeps its old text")
 
 
 def stage(s: AuthorizedSession, edit_id: str, listing: dict, images: dict) -> None:
@@ -230,6 +245,9 @@ def stage(s: AuthorizedSession, edit_id: str, listing: dict, images: dict) -> No
                 f"upload {image_type} {Path(path).name}",
             )
             print(f"uploaded {image_type}: {Path(path).name}")
+    # Last: the details above first make en-US the default language, in case
+    # en-GB is the default on Play today.
+    retire_listings(s, edit_id)
 
 
 def main() -> None:

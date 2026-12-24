@@ -21,9 +21,10 @@ import os.log
 /// `Task`, whose closure is `@Sendable` and therefore requires a Sendable
 /// `self`. The cross-context mutable state is `heartbeatTask` and
 /// `tunnelStartedAt` (via its locked accessor), both guarded by
-/// `heartbeatLock`; the lazily-initialised `adapter`/`heartbeatSession` are set
-/// once and treated as effectively immutable thereafter (the existing stats /
-/// wake callbacks already read them off-thread). Mirrors the codebase's
+/// `heartbeatLock`; the lazily-initialised `adapter`, `heartbeatTransport` and
+/// `deadKeyProbeSession` are set once and treated as effectively immutable
+/// thereafter (the existing stats / wake callbacks already read them
+/// off-thread). Mirrors the codebase's
 /// `VPNManager: @unchecked Sendable` posture on the host side.
 final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private let log = OSLog(subsystem: "app.birdo.vpn.tunnel", category: "tunnel")
@@ -44,9 +45,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// in the host app: iOS suspends the host seconds after the device locks,
     /// so a host-app timer stops and the backend reaps the peer after 5 min —
     /// with the kill switch ON (includeAllNetworks) that blackholes ALL device
-    /// traffic. The extension lives exactly as long as the tunnel and its
-    /// URLSession rides the live tunnel, so it can keep the peer alive as long
-    /// as the tunnel is up.
+    /// traffic. The extension lives exactly as long as the tunnel, so it can
+    /// keep the peer alive as long as the tunnel is up. Its request leaves
+    /// OUTSIDE the tunnel, as in 1.4.40 (`sendHeartbeat`): NetworkExtension
+    /// routes the provider's own connections outside its own tunnel.
     private static let heartbeatInterval: TimeInterval = 30
     /// Base URL of the API — same host the host app's APIClient targets.
     private static let apiBaseURL = URL(string: "https://api.birdo.app")!
@@ -88,6 +90,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _heartbeatKeyIdInUse = newValue }
     }
 
+    /// What the running heartbeat sends with, for a held tunnel's check-ins
+    /// (`watchHeldTunnel`). Gone with the heartbeat (`stopHeartbeat`).
+    private var _heartbeatCredentials: HeartbeatCredentials?
+    /// The tunnel the breaker holds, nil while it holds none.
+    private var _heldTunnel: HeldTunnel?
+
     /// Identity the circuit breaker attributes failures to: the endpoint host
     /// this tunnel dials (`NEVPNProtocol.serverAddress` — the ENTRY node for a
     /// Multi-Hop session, the only peer this device handshakes with). Keying by
@@ -102,16 +110,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     /// MR-2342: one dead tunnel is charged to the breaker once. Claimed at the
     /// top of `handleDataPlaneFailure`, reset at each session start (the start
-    /// and a reconfigure to a new peer). See `TunnelChargeLatch`.
+    /// and a reconfigure to a new peer) and when a held tunnel is back. See
+    /// `TunnelChargeLatch`.
     private let chargeLatch = TunnelChargeLatch()
 
-    /// Dedicated URLSession for the heartbeat. Ephemeral + no cache so no auth
-    /// header or body is ever written to disk, matching the host APIClient —
-    /// and SPKI-PINNED like the host APIClient. This session carries the
-    /// account's bearer token every 30 s for the tunnel's whole life, a
-    /// strictly higher-volume exposure than the host app's occasional calls,
-    /// so an unpinned session here was a hole in the app's pinning guarantee.
-    private lazy var heartbeatSession: URLSession = {
+    /// The heartbeat's way THROUGH this tunnel or not at all (MR-953 F1,
+    /// TunnelHeartbeatTransport). NOT USED yet: it has not run on a device, and
+    /// a beat that never arrives costs a working tunnel its key after 12
+    /// minutes. Until it has, `sendHeartbeat` goes out as in 1.4.40. Going back
+    /// is that one send (TunnelRouteContractGuardTests).
+    private lazy var heartbeatTransport = TunnelHeartbeatTransport(provider: self)
+
+    /// What this extension sends OUTSIDE its tunnel: the 30 s beat for now
+    /// (`sendHeartbeat`), and the MR-1623 dead-key probe (`probeDeadKey`), by
+    /// the owner's decision of 2026-12-05 (MR-2339, option (a)). The probe is
+    /// asked only right after the tunnel was judged dead, and it must be
+    /// answered then, which only a connection outside the tunnel can be: that
+    /// is how a revoked or reaped key is found on a dead tunnel, instead of
+    /// minutes later. NetworkExtension routes a URLSession here outside the
+    /// tunnel. Ephemeral, no cookie or cache, and SPKI-PINNED
+    /// (`DeadKeyProbePinningDelegate`, `HeartbeatPins`): both requests carry
+    /// the account's bearer token. Nothing else may use it
+    /// (TunnelRouteContractGuardTests).
+    private lazy var deadKeyProbeSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 30
@@ -119,7 +140,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config,
-                          delegate: HeartbeatPinningDelegate(),
+                          delegate: DeadKeyProbePinningDelegate(),
                           delegateQueue: nil)
     }()
 
@@ -310,6 +331,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                        String(describing: adapterError))
                 // Case name only — `.dnsResolution` carries the server endpoint.
                 self?.recordFailure("adapter start failed: \(Self.errorDiscriminant(adapterError))")
+                // MR-2829: settings the system never applied make a dead
+                // tunnel, charged to the breaker. No tunnel is up to hold, so
+                // a trip ends the start with the breaker's error.
+                if self?.chargeStartFailure(adapterError, nodeId: breakerNode) == true {
+                    completionHandler(TunnelError.circuitBreakerTripped)
+                    return
+                }
                 completionHandler(TunnelError.adapterFailed(String(describing: adapterError)))
                 return
             }
@@ -320,13 +348,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 return
             }
             os_log("Tunnel up", log: self.log, type: .info)
+            TunnelEndNotifier.clear()
             // finding #2: start the in-extension liveness heartbeat now that
             // the tunnel is up. Only when the host passed a keyId + token.
             // Stamp the start time before the heartbeat begins, so the liveness
             // grace window is measured from when the tunnel actually came up.
-            self.tunnelStartedAt = Date()
+            let startedAt = Date()
+            self.tunnelStartedAt = startedAt
             self.startPathMonitor()
             self.breakerNodeId = breakerNode
+            // MR-2829 review: a handshake on this session spends a trip an
+            // earlier start left, so the host leaves this tunnel up.
+            self.spendAnEarlierTripOnHandshake(sessionStartedAt: startedAt)
             if let keyId = heartbeatKeyId, !keyId.isEmpty,
                let token = heartbeatToken, !token.isEmpty {
                 self.startHeartbeat(keyId: keyId, token: token, clientVersion: heartbeatClientVersion)
@@ -388,6 +421,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// IPC from the host app. Supported commands:
     ///   "stats" → JSON `{ "rx": <bytes>, "tx": <bytes> }`
     ///   "ping"  → JSON `{ "ok": true }`
+    ///   "answers" → JSON `{ "answers": Bool }` (`TunnelQuestion`)
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard let command = String(data: messageData, encoding: .utf8) else {
             completionHandler?(nil)
@@ -411,6 +445,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
         case "ping":
             completionHandler?(#"{"ok":true}"#.data(using: .utf8))
+        case TunnelQuestion.message:
+            adapter.getRuntimeConfiguration { [weak self] uapi in
+                completionHandler?(TunnelQuestion.reply(self?.tunnelAnswers(uapi) ?? false))
+            }
         default:
             completionHandler?(nil)
         }
@@ -627,51 +665,84 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// so a dead peer stops blackholing traffic even while the host app is
     /// suspended. Transport failures and a stale-token 401 are IGNORED — a
     /// missed heartbeat or an expired token must never kill a live tunnel.
+    ///
+    /// The beat goes outside the tunnel, so it is answered on a dead tunnel
+    /// too: its answer proves the key, never the data plane. A tunnel that
+    /// carries nothing is found by the dead-tunnel check below (MR-1622), with
+    /// its dead-key probe (MR-1623).
     private func startHeartbeat(keyId: String, token: String, clientVersion: String) {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
+        _heldTunnel = nil
+        _heartbeatCredentials = HeartbeatCredentials(keyId: keyId, token: token, clientVersion: clientVersion)
         // MR-1622: the loop ticks at the liveness cadence (10 s, Android's
         // `TunnelMonitor.CHECK_INTERVAL_MS`); the network heartbeat still goes
         // out every `heartbeatInterval` (30 s), i.e. every third tick.
         let tick = DeadTunnelDetector.checkInterval
         let beatEvery = max(1, Int((Self.heartbeatInterval / tick).rounded()))
         heartbeatTask = Task { [weak self] in
-            // Fresh per start: a swapped peer or a new session starts with no
-            // previous reading, so a stale rx/tx baseline can never misjudge it.
-            var liveness = DeadTunnelDetector.Liveness()
-            var ticks = 0
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
-                if Task.isCancelled { return }
-                guard let self else { return }
-                ticks += 1
-                // Data-plane liveness FIRST, and independently of the network
-                // heartbeat below. The heartbeat cannot detect a dead tunnel: its
-                // URLSession rides the live tunnel, so the one condition worth
-                // detecting is exactly the condition that disables the detector.
-                // Battery: while the tunnel is idle one read every third tick
-                // (30 s) is enough; traffic flowing keeps the 10 s cadence.
-                if !liveness.busy && ticks % 3 != 0 && liveness.rx >= 0 {
-                    if ticks % beatEvery == 0 {
-                        await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+            // MR-2831 (#710's review, LOW-3): the beat runs beside this loop, never
+            // awaited by it, one at a time (`HeartbeatSingleFlight`). On a
+            // network that does not answer, a beat runs to its 20 s timeout,
+            // and awaiting it held the liveness sample below back by those
+            // 20 s. A beat still running when the next is due is skipped. The
+            // loop's cancellation cancels the beat in flight at once, so a
+            // reply that lands later is still dropped (review F5).
+            let beats = HeartbeatSingleFlight()
+            await withTaskCancellationHandler {
+                // Fresh per start: a swapped peer or a new session starts with no
+                // previous reading, so a stale rx/tx baseline can never misjudge it.
+                var liveness = DeadTunnelDetector.Liveness()
+                var retries = TunnelRetryBudget()
+                var ticks = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(tick * 1_000_000_000))
+                    if Task.isCancelled { return }
+                    guard let self else { return }
+                    ticks += 1
+                    // Data-plane liveness FIRST, and independently of the network
+                    // heartbeat below. The heartbeat cannot detect a dead tunnel: its
+                    // request goes outside the tunnel, so a dead one answers it as well.
+                    // Battery: while the tunnel is idle one read every third tick
+                    // (30 s) is enough; traffic flowing keeps the 10 s cadence,
+                    // and so does the wait for a handshake after a return.
+                    if !liveness.busy && !self.awaitsHandshake() && ticks % 3 != 0 && liveness.rx >= 0 {
+                        if ticks % beatEvery == 0 {
+                            self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                        }
+                        continue
                     }
-                    continue
+                    await self.checkDataPlaneLiveness(&liveness, retries: &retries, keyId: keyId,
+                                                      token: token, clientVersion: clientVersion)
+                    if Task.isCancelled { return }
+                    if ticks % beatEvery == 0 {
+                        self.launchHeartbeat(beats, keyId: keyId, token: token, clientVersion: clientVersion)
+                    }
                 }
-                await self.checkDataPlaneLiveness(&liveness, keyId: keyId, token: token,
-                                                  clientVersion: clientVersion)
-                if Task.isCancelled { return }
-                if ticks % beatEvery == 0 {
-                    await self.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
-                }
+            } onCancel: {
+                beats.cancel()
             }
+            // The loop also ends when the provider is gone.
+            beats.cancel()
         }
         heartbeatLock.unlock()
+    }
+
+    /// MR-2831: one beat, started beside the liveness loop in `beats`, which
+    /// skips it while the previous one is still running.
+    private func launchHeartbeat(_ beats: HeartbeatSingleFlight, keyId: String, token: String,
+                                 clientVersion: String) {
+        beats.launch { [weak self] in
+            await self?.sendHeartbeat(keyId: keyId, token: token, clientVersion: clientVersion)
+        }
     }
 
     private func stopHeartbeat() {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        _heartbeatCredentials = nil
+        _heldTunnel = nil
         heartbeatLock.unlock()
     }
 
@@ -684,34 +755,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
 
-        let data: Data
-        let response: URLResponse
+        let result: Result<(Data, URLResponse), Error>
         do {
-            (data, response) = try await heartbeatSession.data(for: request)
+            // As in 1.4.40, outside the tunnel. The way through it
+            // (`heartbeatTransport`, MR-953 F1) waits for its device run.
+            result = .success(try await deadKeyProbeSession.data(for: request))
         } catch {
+            result = .failure(error)
+        }
+        // MR-2832 (#710's review, LOW-4): what the result means is
+        // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
+        // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
+        // judged; everything else is logged and ignored.
+        switch HeartbeatBeatOutcome.of(result) {
+        case .judge(let reply):
+            // MR-2524: the host's HeartbeatResult and decoder, so the two read
+            // every reply alike: an absent `valid` is valid, and a surprise in
+            // an additive field never fails the reply.
+            actOnHeartbeat(reply, keyId: keyId)
+        case .skipped:
+            // MR-953 F1: only the way through the tunnel ends like this: no way
+            // in, and nothing is sent around the tunnel instead.
+            os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
+        case .transportFailed(let cause):
             // Transient transport failure — NEVER tear down over a missed beat.
-            os_log("Heartbeat transport failure (ignored)", log: log, type: .info)
+            // #710's review, LOW-1: say why, by the case's name only. The enum is
+            // payload-free (CaseIterable keeps it so), and anything else is
+            // "unclassified", never its own description.
+            os_log("Heartbeat transport failure (ignored): %{public}@", log: log, type: .info, cause)
+        case .ignoredStatus(let status):
+            // A stale/expired token surfaces as 401 here (the extension cannot
+            // refresh tokens — it has no refresh token). Do NOT tear down: the host
+            // app passes a fresh token on the next connect, and the kernel tunnel's
+            // PersistentKeepalive keeps handshaking so the backend's handshake-age
+            // check keeps the peer alive. Only a reply that ENDS the session tears down.
+            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, status)
+        case .unreadable:
+            // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
+            // kill a live tunnel (matches the host HeartbeatResult default).
             return
         }
-        guard let http = response as? HTTPURLResponse else { return }
-        // A stale/expired token surfaces as 401 here (the extension cannot
-        // refresh tokens — it has no refresh token). Do NOT tear down: the host
-        // app passes a fresh token on the next connect, and the kernel tunnel's
-        // PersistentKeepalive keeps handshaking so the backend's handshake-age
-        // check keeps the peer alive. Only a reply that ENDS the session tears down.
-        guard (200...299).contains(http.statusCode) else {
-            os_log("Heartbeat HTTP %{public}ld (ignored)", log: log, type: .info, http.statusCode)
-            return
-        }
-        // Fail OPEN on any decode surprise: an absent/garbled `valid` must never
-        // kill a live tunnel (matches the host HeartbeatResult default).
-        // MR-2524: it IS the host's HeartbeatResult and decoder now, so the two
-        // read every reply alike: an absent `valid` is valid, and a surprise in
-        // an additive field never fails the reply.
-        guard let reply = try? JSONDecoder().decode(HeartbeatResult.self, from: data) else {
-            return
-        }
-        actOnHeartbeat(reply, keyId: keyId)
     }
 
     /// The heartbeat request, shared by the periodic beat and the MR-1623 probe
@@ -739,12 +822,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// fail-open: nil when there is no usable reply. Read exactly as the beat
     /// reads its own (review MEDIUM-2): the host's `HeartbeatResult` and decoder.
     ///
-    /// It goes OUTSIDE the tunnel (#605 review NOTE): `heartbeatSession` is a
-    /// plain URLSession in this process, and NetworkExtension routes a packet
-    /// tunnel provider's own connections outside its tunnel (that is how
-    /// wg-go's UDP socket here reaches the relay at all; #621 F1). So it is
+    /// It goes OUTSIDE the tunnel, on purpose: the owner's decision of
+    /// 2026-12-05 (MR-2339, option (a)) keeps it on `deadKeyProbeSession`,
+    /// whichever way the 30 s beat goes (`sendHeartbeat`). NetworkExtension
+    /// routes a packet tunnel provider's own connections outside its tunnel
+    /// (that is how wg-go's UDP socket here reaches the relay at all). So it is
     /// answered on a dead tunnel too, and its answer proves the key, never the
     /// data plane (`DeadTunnelProbe.decision`).
+    ///
+    /// The send below is the probe's ONE switch point. Moving the probe into
+    /// the tunnel (option (b)) is that line, `heartbeatTransport.send(request)`,
+    /// and DeadTunnelWiringTests then asks for `DeadTunnelProbe.decision` to be
+    /// revisited: through the tunnel, a dead tunnel never answers.
     private func probeDeadKey(keyId: String, token: String, clientVersion: String) async -> HeartbeatResult? {
         guard let request = makeHeartbeatRequest(keyId: keyId, token: token,
                                                  clientVersion: clientVersion,
@@ -752,7 +841,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return nil
         }
         do {
-            let (data, response) = try await heartbeatSession.data(for: request)
+            let (data, response) = try await deadKeyProbeSession.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -790,10 +879,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     ///
     ///   * **not armed** → `cancelTunnelWithError`. Nothing re-dials, the tunnel
     ///     stays down, and traffic immediately flows on the physical interface.
-    ///     A complete, unattended fail-open with no user action at all.
+    ///     A complete, unattended fail-open with no user action at all, so the
+    ///     user is told (`endTunnel`), and a tunnel that had worked has asked
+    ///     its server again first (`TunnelRetry`).
     ///   * **armed** → do NOT cancel. Cancelling is precisely what feeds the
     ///     loop. Hold the (dead) tunnel in place, stop the heartbeat/liveness
-    ///     loop, and leave the tripped record for the host. Holding is not
+    ///     loop, and leave the tripped record for the host. The held tunnel is
+    ///     still watched, and taken back once it has carried traffic again
+    ///     (`watchHeldTunnel`). Holding is not
     ///     "worse than cancelling": under `includeAllNetworks` both states drop
     ///     every packet, but holding stops the thrash, stops the server-side
     ///     peer churn, and — crucially — leaves `NEVPNStatus == .connected` so
@@ -805,18 +898,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// The escape hatch never depends on this code being right: the host clears
     /// the breaker on every user-initiated connect, and the trip lapses after
     /// `TunnelCircuitBreaker.tripCooldown` on its own.
-    private func handleDataPlaneFailure(_ kind: TunnelFailureKind, error: Error) {
+    ///
+    /// - Parameter handshake: WireGuard's last handshake when the tunnel was
+    ///   judged dead (`HeldTunnel.handshake`), nil without one.
+    private func handleDataPlaneFailure(_ kind: TunnelFailureKind, error: Error, handshake: String? = nil) {
         // MR-2342: the first charge of this session decided (a cancel, or a
         // hold with the heartbeat stopped). A later one is the same dead tunnel
         // reported again, e.g. a held tunnel whose resume then ran out of
         // retries, and must not spend a re-dial that never happened.
-        guard chargeLatch.claim() else {
-            os_log("Data-plane failure (%{public}@) after this session was charged; not charged again",
-                   log: log, type: .info, kind.rawValue)
-            return
-        }
+        guard let record = chargeBreaker(kind, nodeId: breakerNodeId) else { return }
         let store = TunnelBreakerStore.shared
-        let record = store.recordFailure(kind, nodeId: breakerNodeId)
         let tripped = TunnelCircuitBreaker.isTripped(record, now: Date())
 
         os_log("Data-plane failure (%{public}@) #%{public}ld — tripped=%{public}@ onDemandArmed=%{public}@",
@@ -825,23 +916,193 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                tripped ? "yes" : "no", store.onDemandArmed ? "yes" : "no")
 
         guard tripped else {
-            cancelTunnelWithError(error)
+            endTunnel(error)
             return
         }
 
         // Stop probing: the verdict is in, and further polls would only append
         // failures to a record that is already tripped.
+        let credentials = heartbeatCredentials()
         stopHeartbeat()
 
         if store.onDemandArmed {
             os_log("Circuit breaker tripped with on-demand armed — holding the tunnel instead of re-dialling. Open Birdo to restore traffic.",
                    log: log, type: .error)
             // Deliberately NO cancelTunnelWithError here. See the doc comment.
+            // A session the server ended has no key to come back with.
+            // The trip as it is stored: that is what clears it again.
+            watchHeldTunnel(after: store.record ?? record, handshake: handshake,
+                            with: kind == .revoked ? nil : credentials)
         } else {
             os_log("Circuit breaker tripped; no on-demand rule armed — stopping for good, traffic falls back to the physical interface",
                    log: log, type: .error)
-            cancelTunnelWithError(TunnelError.circuitBreakerTripped)
+            endTunnel(TunnelError.circuitBreakerTripped)
         }
+    }
+
+    // MARK: - A tunnel the breaker holds
+
+    private func heartbeatCredentials() -> HeartbeatCredentials? {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        return _heartbeatCredentials
+    }
+
+    /// Look at the held tunnel every 10 s until it is back (`HeldTunnel`), or
+    /// the session stops, or a reconfigure starts a new one. It takes the
+    /// heartbeat's place (`heartbeatTask`), so whatever stops the one stops the
+    /// other. Nothing here cancels the tunnel, dials it or touches its routes:
+    /// the kill switch stays as it is. Without credentials nobody could ask
+    /// the server, so the tunnel is held and not watched.
+    private func watchHeldTunnel(after trip: TunnelBreakerRecord, handshake: String?,
+                                 with credentials: HeartbeatCredentials?) {
+        guard let sessionStartedAt = tunnelStartedAt else { return }
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        _heldTunnel = HeldTunnel(handshake: handshake, isWatched: credentials != nil)
+        guard let credentials else { return }
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            let beats = HeartbeatSingleFlight()
+            await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(DeadTunnelDetector.checkInterval * 1_000_000_000))
+                    guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }
+                    let uapi = await self.runtimeConfiguration()
+                    if Task.isCancelled { return }
+                    switch self.lookAtHeldTunnel(uapi, keyId: credentials.keyId) {
+                    case .wait:
+                        break
+                    case .checkIn:
+                        self.launchHeartbeat(beats, keyId: credentials.keyId, token: credentials.token,
+                                             clientVersion: credentials.clientVersion)
+                    case .recovered:
+                        self.takeBackHeldTunnel(after: trip, with: credentials)
+                        return
+                    case .over:
+                        return
+                    }
+                }
+            } onCancel: {
+                beats.cancel()
+            }
+            beats.cancel()
+        }
+    }
+
+    private func lookAtHeldTunnel(_ uapi: String?, keyId: String) -> HeldTunnel.Step {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        return _heldTunnel?.look(uapi, keyIsSettled: _heartbeatState.settled && _heartbeatState.keyId == keyId) ?? .over
+    }
+
+    /// The held tunnel carries traffic again: the trip is over, the session
+    /// has its one charge back, and the usual heartbeat and liveness check run
+    /// again. A failure from now on is a new one.
+    private func takeBackHeldTunnel(after trip: TunnelBreakerRecord, with credentials: HeartbeatCredentials) {
+        TunnelBreakerStore.shared.clearHeldTrip(trip)
+        noteHandshakeSeen()
+        chargeLatch.reset()
+        os_log("The held tunnel carries traffic again; trip cleared", log: log, type: .info)
+        startHeartbeat(keyId: credentials.keyId, token: credentials.token, clientVersion: credentials.clientVersion)
+    }
+
+    /// The app's question before it stops this tunnel because of a trip. A
+    /// held tunnel answers by its own rule; any other by having a handshake.
+    private func tunnelAnswers(_ uapi: String?) -> Bool {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        if let held = _heldTunnel { return held.answers(uapi) }
+        return uapi.flatMap(HeldTunnel.handshake(in:)) != nil
+    }
+
+    /// The breaker's one charge site (MR-2342; MR-2829 adds the start).
+    /// Claims the session's one charge first: a later report of the same dead
+    /// tunnel returns nil and spends nothing. Otherwise charges `kind` to
+    /// `nodeId` and returns the record that leaves.
+    private func chargeBreaker(_ kind: TunnelFailureKind, nodeId: String) -> TunnelBreakerRecord? {
+        guard chargeLatch.claim() else {
+            os_log("Data-plane failure (%{public}@) after this session was charged; not charged again",
+                   log: log, type: .info, kind.rawValue)
+            return nil
+        }
+        return TunnelBreakerStore.shared.recordFailure(kind, nodeId: nodeId)
+    }
+
+    /// MR-2829: a start that failed because the system never answered the
+    /// tunnel's network settings (local WireGuardKit patch 5: two requests of
+    /// 5 s) is charged to the breaker like a dead tunnel, as
+    /// `TunnelStartCharge.settingsTimedOut`, to `nodeId`, the node the start
+    /// dialled (`breakerNodeId` is only set once a tunnel is up). Returns
+    /// whether that charge tripped the breaker. Any other start failure is not
+    /// charged and returns false. See `TunnelStartCharge` for the kind and for
+    /// why a start that trips is not held.
+    private func chargeStartFailure(_ error: WireGuardAdapterError, nodeId: String) -> Bool {
+        guard case .setNetworkSettings(let failure) = error, failure is TunnelSettingsApplyTimedOut,
+              let record = chargeBreaker(TunnelStartCharge.settingsTimedOut, nodeId: nodeId) else {
+            return false
+        }
+        os_log("Start failed: the system did not apply the tunnel's settings — charged #%{public}ld",
+               log: log, type: .error, record.consecutiveFailures)
+        return TunnelCircuitBreaker.isTripped(record, now: Date())
+    }
+
+    /// MR-2829 review (BLOCKER): spend a trip an earlier session left, once
+    /// this session proves a handshake.
+    ///
+    /// A start that trips the breaker is not held, so on-demand keeps
+    /// re-dialling, and a later re-dial can come up and work. The host fails
+    /// open on ANY record that carries a trip, current or lapsed
+    /// (`VpnViewModel.checkCircuitBreaker`, on launch, on foreground, on every
+    /// status change and on its tick): it would stop this working tunnel and
+    /// turn the kill switch off, had it not asked this extension first
+    /// (`TunnelQuestion`). So while the stored record carries a trip,
+    /// this session reads its own runtime every 2 s, for as long as the
+    /// liveness check waits for a first handshake
+    /// (`DeadTunnelDetector.neverHandshookIsDead`: time offline does not
+    /// count, so a handshake after the network came back still spends it),
+    /// and on the first handshake clears the record if
+    /// `TunnelCircuitBreaker.handshakeSpendsTrip` says the trip is spent. The
+    /// runtime is this session's own (a start brings up a fresh backend), so
+    /// any handshake it reports is this session's. Stops when the session stops
+    /// or a reconfigure starts a new one. No trip stored, nothing runs.
+    private func spendAnEarlierTripOnHandshake(sessionStartedAt: Date) {
+        guard TunnelBreakerStore.shared.record?.trippedAt != nil else { return }
+        Task { [weak self] in
+            while true {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }
+                guard !DeadTunnelDetector.neverHandshookIsDead(
+                    startedFor: Date().timeIntervalSince(sessionStartedAt),
+                    onlineWithoutHandshake: self.onlineWithoutHandshake()) else { return }
+                let uapi: String? = await withCheckedContinuation { continuation in
+                    self.adapter.getRuntimeConfiguration { config in
+                        continuation.resume(returning: config)
+                    }
+                }
+                guard let uapi,
+                      DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970).handshakeAge != nil else {
+                    continue
+                }
+                if TunnelBreakerStore.shared.clearTripSpent(sessionStartedAt: sessionStartedAt) {
+                    os_log("A handshake on this session spent the breaker's earlier trip; record cleared",
+                           log: self.log, type: .info)
+                }
+                return
+            }
+        }
+    }
+
+    /// The one place this extension cancels its own tunnel. With an on-demand
+    /// rule armed iOS dials again at once. Without one this is the end of the
+    /// VPN and the phone goes on without it, so the user gets a notification
+    /// first; the cancel waits at most `TunnelEndNotice.postTimeout` for it.
+    private func endTunnel(_ error: Error) {
+        guard TunnelEndNotice.isDue(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed) else {
+            cancelTunnelWithError(error)
+            return
+        }
+        TunnelEndNotifier.post { [weak self] in self?.cancelTunnelWithError(error) }
     }
 
     /// MR-953 F4: the adapter could not resume after a network change.
@@ -874,19 +1135,46 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    // MARK: - Asking the server again (no on-demand rule)
+
+    /// `TunnelRetry.run` on the real adapter and clock.
+    private func askServerAgain() async -> TunnelRetry.Outcome {
+        os_log("Dead tunnel and no on-demand rule: asking the server again in place", log: log, type: .info)
+        let outcome = await TunnelRetry.run(
+            redial: {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    self.adapter.redialPeers { continuation.resume(returning: $0) }
+                }
+            },
+            answered: {
+                guard let uapi = await self.runtimeConfiguration() else { return nil }
+                // The attempt set the peers anew, so any handshake is its own.
+                let sample = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970)
+                return sample.handshakeAge != nil
+            },
+            pause: { seconds in
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return !Task.isCancelled
+            })
+        os_log("Asked the server again: %{public}@", log: log, type: .info, String(describing: outcome))
+        return outcome
+    }
+
+    /// wg-go's own report (UAPI), nil while no backend runs.
+    private func runtimeConfiguration() async -> String? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            adapter.getRuntimeConfiguration { config in
+                continuation.resume(returning: config)
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private func encodeStats(rx: Int64, tx: Int64) -> Data {
         let json = #"{"rx":\#(rx),"tx":\#(tx)}"#
         return json.data(using: .utf8) ?? Data()
     }
-
-    /// How stale a WireGuard handshake may get before we call the tunnel dead.
-    ///
-    /// WireGuard rekeys well inside two minutes on any live session, so a
-    /// handshake older than this means the peer is unreachable — not idle.
-    /// Matches Android's TunnelMonitor threshold so the platforms agree.
-    private static let maxHandshakeAge: TimeInterval = 180
 
     /// Grace period after connecting before liveness is enforced, so the very
     /// first handshake has time to complete on a slow network.
@@ -906,22 +1194,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// handshake age; iOS had neither. Handshake age is the signal available here
     /// without new API, entitlements or background modes.
     private func checkDataPlaneLiveness(_ liveness: inout DeadTunnelDetector.Liveness,
+                                        retries: inout TunnelRetryBudget,
                                         keyId: String, token: String,
                                         clientVersion: String) async {
         guard let connectedAt = tunnelStartedAt,
               Date().timeIntervalSince(connectedAt) > Self.livenessGrace else { return }
 
-        let uapi: String? = await withCheckedContinuation { continuation in
-            adapter.getRuntimeConfiguration { config in
-                continuation.resume(returning: config)
-            }
-        }
-        guard let uapi else { return }
+        guard let uapi = await runtimeConfiguration() else { return }
 
         // MR-1622: the same two rules as Android's TunnelMonitor (see
         // DeadTunnelDetector) on a 10 s tick, instead of the single 180 s
         // handshake-age rule on a 30 s tick.
         let sample = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: Date().timeIntervalSince1970)
+        if sample.handshakeAge != nil { noteHandshakeSeen() }
         let (next, verdict) = DeadTunnelDetector.assess(
             prev: liveness, sample: sample,
             now: ProcessInfo.processInfo.systemUptime,
@@ -933,14 +1218,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // the tunnel that came up and never established -- re-dialling the same
         // endpoint is nearly worthless, so it gets a small budget and the user
         // is steered to a different location. It is only dead once the old
-        // 180 s window since start has passed (the host's handshake arm owns the
-        // first seconds). A handshake that existed and went quiet is the
+        // 180 s window has passed since the start (the host's handshake arm owns
+        // the first seconds) and since the network came back, when WireGuard
+        // starts anew. A handshake that existed and went quiet is the
         // NAT-rebind / node-restart shape, where re-dialling usually works.
         switch verdict {
         case .alive, .skippedAfterSuspend:
             return
         case .neverHandshook:
-            guard Date().timeIntervalSince(connectedAt) > Self.maxHandshakeAge else { return }
+            guard DeadTunnelDetector.neverHandshookIsDead(
+                startedFor: Date().timeIntervalSince(connectedAt),
+                onlineWithoutHandshake: onlineWithoutHandshake()) else { return }
         case .unanswered, .stalled:
             break
         }
@@ -964,6 +1252,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         os_log("Data plane dead: %{public}@, answer %{public}@, then %{public}@",
                log: log, type: .error,
                String(describing: verdict), String(describing: answer), String(describing: decision))
+        // Without an on-demand rule a cancel is the END of the VPN, not a
+        // re-dial: ask the server again in place first, the tunnel still up.
+        if TunnelRetry.applies(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed,
+                               answer: answer, decision: decision),
+           retries.admit(now: Date().timeIntervalSince1970) {
+            switch await askServerAgain() {
+            case .answered, .paused:
+                // It works again, or there is nothing to judge. A fresh reading
+                // either way: the byte counters began again with the attempt.
+                liveness = DeadTunnelDetector.Liveness()
+                return
+            case .stopped:
+                return
+            case .silent:
+                break
+            }
+        }
         // Tell the app: the host shows this as "Tunnel failed: <reason>".
         if let reason = DeadTunnelProbe.reason(for: answer) { recordFailure(reason) }
         let stopped = NSError(
@@ -973,12 +1278,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         )
         switch decision {
         case .charge(let kind):
-            handleDataPlaneFailure(kind, error: stopped)
+            handleDataPlaneFailure(kind, error: stopped, handshake: HeldTunnel.handshake(in: uapi))
         case .redialOnly:
-            // Cancel WITHOUT recording: the on-demand rule (or the user) re-dials,
-            // and this can never trip the breaker.
+            // Cancel WITHOUT recording: the on-demand rule re-dials, and this
+            // can never trip the breaker. Without a rule this is the end, after
+            // the server stayed silent through `TunnelRetry`.
             stopHeartbeat()
-            cancelTunnelWithError(stopped)
+            endTunnel(stopped)
         case .keepWatching:
             // The tunnel stays; the FAST rule needs another 20 s of unanswered
             // sends before it asks again.
@@ -992,6 +1298,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private let pathLock = NSLock()
     private var _pathSince: Date?
+    private var _handshakeClock = HandshakeClock()
     private var pathMonitor: NWPathMonitor?
 
     /// Seconds the network path has been satisfied and unchanged (0 when down
@@ -1002,14 +1309,33 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return Date().timeIntervalSince(since)
     }
 
+    private func noteHandshakeSeen() {
+        pathLock.lock(); defer { pathLock.unlock() }
+        _handshakeClock.handshakeSeen(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func onlineWithoutHandshake() -> TimeInterval {
+        pathLock.lock(); defer { pathLock.unlock() }
+        return _handshakeClock.onlineWithoutHandshake(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func awaitsHandshake() -> Bool {
+        pathLock.lock(); defer { pathLock.unlock() }
+        return _handshakeClock.awaitsHandshake
+    }
+
     private func startPathMonitor() {
         pathMonitor?.cancel()
+        pathLock.lock()
+        _handshakeClock = HandshakeClock()
+        pathLock.unlock()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             self.pathLock.lock()
             // Any change restarts the clock; an unsatisfied path clears it.
             self._pathSince = path.status == .satisfied ? Date() : nil
+            self._handshakeClock.network(up: path.status == .satisfied, now: ProcessInfo.processInfo.systemUptime)
             self.pathLock.unlock()
         }
         monitor.start(queue: DispatchQueue(label: "app.birdo.vpn.pathmonitor"))
@@ -1176,6 +1502,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 }
 
+/// What a heartbeat is sent with, for one key.
+struct HeartbeatCredentials {
+    let keyId: String
+    let token: String
+    let clientVersion: String
+}
+
+/// The key and the token never print.
+extension HeartbeatCredentials: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("keyId", Redaction.marker), ("token", Redaction.marker), ("clientVersion", clientVersion)]
+    }
+}
+
 // MARK: - Errors
 
 enum TunnelError: Error, LocalizedError {
@@ -1187,8 +1527,9 @@ enum TunnelError: Error, LocalizedError {
     /// blackholing all traffic under the kill switch.
     case connectionRevoked
     /// The re-dial circuit breaker ran out of budget for this node
-    /// (P1-ios-redial-loop-blackhole). Only used on the path where no on-demand
-    /// rule is armed, i.e. where stopping actually restores traffic.
+    /// (P1-ios-redial-loop-blackhole). Used where stopping actually restores
+    /// traffic: a dead tunnel with no on-demand rule armed, and a start that
+    /// tripped the breaker (MR-2829), which has no tunnel to hold.
     case circuitBreakerTripped
 
     var errorDescription: String? {
@@ -1205,7 +1546,9 @@ enum TunnelError: Error, LocalizedError {
 
 // MARK: - Certificate Pinning (extension copy)
 
-/// SPKI-pinning URLSession delegate for the heartbeat session.
+/// SPKI pinning for the session of the heartbeat and the dead-key probe
+/// (`DeadKeyProbePinningDelegate`) and for the heartbeat's way through the
+/// tunnel (TunnelHeartbeatTransport): one pin set, one check.
 ///
 /// The appex and the host app do not share source files, so — exactly like
 /// `sharedAccessGroup` above — this is a deliberate per-target copy of the
@@ -1213,10 +1556,11 @@ enum TunnelError: Error, LocalizedError {
 /// lockstep with it (and with Android's `NetworkModule.kt` /
 /// `network_security_config.xml`). Pin-set expiration: 2027-06-01.
 ///
-/// Fails CLOSED on every uncertain path: standard CA validation first, then at
-/// least one certificate in the chain must match a pinned SPKI hash; an
-/// unreadable chain or key cancels the challenge rather than falling through.
-private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
+/// Fails CLOSED on every uncertain path: standard CA validation for the host
+/// first, then at least one certificate in the chain must match a pinned SPKI
+/// hash; an unreadable chain or key refuses rather than falling through
+/// (`PinnedTrust`, HeartbeatTrust.swift).
+enum HeartbeatPins {
     /// Base64-encoded SHA-256 hashes of the SubjectPublicKeyInfo (SPKI) of
     /// every certificate we accept, anywhere in the chain.
     ///
@@ -1237,13 +1581,18 @@ private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
         // so a leaf moving off WE1 would have killed the tunnel heartbeat
         // outright with no remote recovery.
         "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        // GTS Root R1 (root of the second chain Cloudflare serves, to clients that accept only RSA)
+        "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+        // WR1 (Google Trust Services RSA intermediate, in that same second chain)
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
 
         // --- dormant: cross-CA insurance, not in today's chain ---
         // GlobalSign ECC Root CA - R4 (alternate Google cross-sign anchor)
         "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
-        // ISRG Root X1 — Let's Encrypt root. A default Let's Encrypt server
-        // sends the leaf + ONE issuing intermediate and never this root, so the
-        // four issuing intermediates below are what make the backup real.
+        // ISRG Root X1 — Let's Encrypt root. The check runs on the verified
+        // chain, so this pin covers every chain that ends at this root, whether
+        // or not the server sends it. It does not cover YE1 to YE3 below: their
+        // chain can end at ISRG Root X2, which is not pinned.
         "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
         // Let's Encrypt R10 (RSA issuing intermediate)
         "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
@@ -1253,8 +1602,31 @@ private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
         "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
         // Let's Encrypt E6 (ECDSA issuing intermediate)
         "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        // Let's Encrypt YE1 (ECDSA issuing intermediate)
+        "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+        // Let's Encrypt YE2 (ECDSA issuing intermediate; it issued Cloudflare's last backup certificate)
+        "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+        // Let's Encrypt YE3 (ECDSA issuing intermediate, held in reserve)
+        "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+        // ISRG Root YE (root of YE1, YE2 and YE3)
+        "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
     ]
 
+    /// True only when `trust` passes standard validation as `host` AND at least
+    /// one certificate in its chain matches a pinned SPKI. The decision itself
+    /// is `PinnedTrust.isTrusted` (HeartbeatTrust.swift), which the unit tests
+    /// run against certificate fixtures; this supplies the pin set.
+    static func isTrusted(_ trust: SecTrust, host: String) -> Bool {
+        PinnedTrust.isTrusted(trust, host: host, pins: pins)
+    }
+}
+
+/// The delegate of `deadKeyProbeSession`, which carries the heartbeat and the
+/// dead-key probe (owner decision MR-2339 option (a)) outside the tunnel. Both
+/// are pinned with the one pin set and the one decision
+/// (`HeartbeatPins.isTrusted`, `PinnedTrust`). Fails CLOSED: a server-trust
+/// challenge that does not pass is cancelled.
+private final class DeadKeyProbePinningDelegate: NSObject, URLSessionDelegate {
     func urlSession(
         _ session: URLSession,
         didReceive challenge: URLAuthenticationChallenge,
@@ -1265,79 +1637,10 @@ private final class HeartbeatPinningDelegate: NSObject, URLSessionDelegate {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-
-        var trustError: CFError?
-        guard SecTrustEvaluateWithError(trust, &trustError) else {
+        if HeartbeatPins.isTrusted(trust, host: challenge.protectionSpace.host) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
             completionHandler(.cancelAuthenticationChallenge, nil)
-            return
         }
-
-        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        for cert in chain {
-            guard let pubKey = SecCertificateCopyKey(cert),
-                  let pubKeyData = SecKeyCopyExternalRepresentation(pubKey, nil) as Data? else {
-                continue
-            }
-            let spkiHeader = Self.spkiHeader(for: pubKey)
-            var hashable = spkiHeader
-            hashable.append(pubKeyData)
-            let hash = Self.sha256(hashable).base64EncodedString()
-            if Self.pins.contains(hash) {
-                completionHandler(.useCredential, URLCredential(trust: trust))
-                return
-            }
-        }
-        completionHandler(.cancelAuthenticationChallenge, nil)
-    }
-
-    /// ASN.1 SubjectPublicKeyInfo header bytes that prefix the raw key data
-    /// produced by `SecKeyCopyExternalRepresentation`. RSA 2048/4096 +
-    /// EC P-256 / P-384 cover every CA in the pin set.
-    private static func spkiHeader(for key: SecKey) -> Data {
-        let attrs = SecKeyCopyAttributes(key) as? [CFString: Any] ?? [:]
-        let type = (attrs[kSecAttrKeyType] as? String) ?? ""
-        let size = (attrs[kSecAttrKeySizeInBits] as? Int) ?? 0
-        let rsaType = kSecAttrKeyTypeRSA as String
-        let ecType = kSecAttrKeyTypeECSECPrimeRandom as String
-        switch (type, size) {
-        case (rsaType, 2048):
-            return Data([
-                0x30, 0x82, 0x01, 0x22, 0x30, 0x0d, 0x06, 0x09,
-                0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-                0x01, 0x05, 0x00, 0x03, 0x82, 0x01, 0x0f, 0x00,
-            ])
-        case (rsaType, 4096):
-            return Data([
-                0x30, 0x82, 0x02, 0x22, 0x30, 0x0d, 0x06, 0x09,
-                0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
-                0x01, 0x05, 0x00, 0x03, 0x82, 0x02, 0x0f, 0x00,
-            ])
-        case (ecType, 256):
-            return Data([
-                0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86,
-                0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-                0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
-                0x42, 0x00,
-            ])
-        case (ecType, 384):
-            return Data([
-                0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86,
-                0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
-                0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
-            ])
-        default:
-            return Data() // Unknown key type — hash will not match any pin.
-        }
-    }
-
-    private static func sha256(_ data: Data) -> Data {
-        var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        data.withUnsafeBytes {
-            _ = CC_SHA256($0.baseAddress, CC_LONG(data.count), &hash)
-        }
-        return Data(hash)
     }
 }

@@ -29,7 +29,7 @@ struct KillSwitchSystemState: Equatable, Sendable {
     /// `NEVPNManager.isEnabled`: this app's configuration is the one the system
     /// will use. Turning the VPN off in iOS Settings, or choosing another
     /// app's VPN there, clears it, and then none of the flags below does
-    /// anything (vpn-d3 review).
+    /// anything (from a review).
     var configurationEnabled: Bool
     /// `NEVPNManager.isOnDemandEnabled`.
     var onDemandEnabled: Bool
@@ -80,4 +80,17 @@ enum KillSwitchChip: Equatable, Sendable {
         if tunnelUp { return .hidden }
         return preferenceOn ? .armsOnConnect : .hidden
     }
+}
+
+/// MR-1072: what the Kill Switch does not do, shown under its row in Settings
+/// (owner, 2026-12-22). A short exposure during a restart of the VPN and the
+/// release of the block when the VPN cannot come back are known limits. The
+/// app restarts the VPN on its own too, not only after a change the user
+/// makes, so the text says "for example" and names no number.
+/// KillSwitchLimitsTests holds the text and where it is shown.
+enum KillSwitchLimits {
+    static let note = "The app sometimes has to restart the VPN, for example when you change Local Network Sharing or Multi-Hop while connected. Traffic can then go outside the VPN for a moment, even with the kill switch on. If the VPN cannot reconnect, the app stops blocking, and you are online without the VPN until you connect again."
+
+    /// Under Local Network Sharing: the one row whose change always restarts it.
+    static let localNetworkSharingNote = "While on, devices on your local network can reach this device. Changing this while connected restarts the VPN, and traffic can go outside it for a moment, even with the kill switch on."
 }

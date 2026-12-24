@@ -19,10 +19,9 @@ import java.lang.reflect.Method
  * (`false` / `-1` / `null`) so that a broken engine surfaces as a
  * [VpnState.Error] instead of crashing the VPN service. That is correct
  * behaviour and must stay — but it means the exception is the ONLY evidence
- * the failure happened, and `android.util.Log` is stripped from release builds
- * (see app/proguard-rules.pro). Every catch below therefore goes through
- * [app.birdo.vpn.utils.FaultReporter], which is the only channel that survives
- * R8. An anonymous, unbound catch in this file is a blind spot by
+ * of WHICH failure happened. Every catch below therefore goes through
+ * [app.birdo.vpn.utils.FaultReporter], which names it by a code in a debug
+ * build's log. An anonymous, unbound catch in this file is a blind spot by
  * construction, so DataplaneFaultReportingTest scans this file and fails the
  * build if one reappears or if a catch stops reporting.
  *
@@ -31,7 +30,7 @@ import java.lang.reflect.Method
  * - wgTurnOff(handle: Int): Void
  * - wgGetSocketV4(handle: Int): Int
  * - wgGetSocketV6(handle: Int): Int
- * - wgGetConfig(handle: Int): String   (optional — may not exist in all builds)
+ * - wgGetConfig(handle: Int): String   (without it no tunnel can be verified, so no connect succeeds)
  */
 internal object WgNative {
 
@@ -97,15 +96,15 @@ internal object WgNative {
                         Int::class.javaPrimitiveType,
                     ).apply { isAccessible = true }
                 } catch (e: NoSuchMethodException) {
-                    // Degraded, not broken: the tunnel still runs, but traffic
-                    // stats and handshake-stall detection go dark
-                    // (TunnelMonitor gates both on canReadConfig()). Losing
-                    // stall detection across a wireguard-android bump is
-                    // exactly the silent regression this reporter exists for.
+                    // The tunnel would come up, but TransportProbe cannot see
+                    // its handshake and fails every connect (MR-980), and
+                    // TunnelMonitor has no stats and no stall detection.
+                    // scripts/check_r8_keeps.py keeps such a build from
+                    // shipping; this reports one that did.
                     FaultReporter.report(
                         FaultReporter.PATH_CONNECT,
                         "wg_get_config_unavailable",
-                        "wgGetConfig not available — traffic stats and stall detection disabled",
+                        "wgGetConfig not available — no tunnel can be verified, so no connect succeeds",
                         e,
                     )
                 }
@@ -185,8 +184,7 @@ internal object WgNative {
      * through `as? Int ?: -1` and were indistinguishable from it: an
      * unresolved method handle and an unexpected return type. Both mean the
      * socket will never be protected — wg-go's own traffic routes back into
-     * the tunnel — so both are reported, as is a *throw*. Throttled, because
-     * the callers poll. That elvis shape is banned in this file by
+     * the tunnel — so both are reported, as is a *throw*. That elvis shape is banned in this file by
      * DataplaneFaultReportingTest.
      */
     fun getSocketV4(handle: Int): Int =
@@ -244,8 +242,8 @@ internal object WgNative {
      * Returns `null` if the method is unavailable or the call fails.
      */
     fun getConfig(handle: Int): String? {
-        // Absent by design on some wireguard-android builds: reported ONCE at
-        // init (wg_get_config_unavailable) and gated by canReadConfig() at
+        // Absent only on a build that should not have shipped: reported ONCE
+        // at init (wg_get_config_unavailable) and gated by canReadConfig() at
         // every caller, so a null here is deliberately not a second event.
         // Explicit, not folded into a `?.` chain, so it cannot be mistaken
         // for the case below.
@@ -264,7 +262,7 @@ internal object WgNative {
                     // The handle resolved but its return type is not what the
                     // bridge was written against (a wireguard-android bump).
                     // `as? String` used to fold this into the null above,
-                    // where it read as a stall. Throttled — polling loop.
+                    // where it read as a stall.
                     FaultReporter.report(
                         FaultReporter.PATH_TUNNEL,
                         "wg_get_config_unexpected_type",
@@ -274,7 +272,6 @@ internal object WgNative {
                 }
             }
         } catch (e: Exception) {
-            // Throttled in FaultReporter — this is called from a polling loop.
             // Worth reporting because stall detection silently stops working
             // when it fails, and the tunnel then looks healthy while dead.
             FaultReporter.report(

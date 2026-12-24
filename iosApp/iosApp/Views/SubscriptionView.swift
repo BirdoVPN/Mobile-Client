@@ -211,10 +211,13 @@ struct SubscriptionView: View {
                     : AnyLayout(HStackLayout(spacing: 0))
                 metrics {
                     heroMetric("Devices", "\(sub.activeConnections)/\(sub.maxConnections)")
-                    heroMetric("Bandwidth", sub.hasBandwidthCap
+                    heroMetric("Data", sub.hasBandwidthCap
                                ? "\(Self.formatGb(sub.bandwidthLimitGb)) GB"
                                : "Unlimited")
                     heroMetric("Premium", sub.hasPremiumServers ? "Yes" : "No")
+                }
+                if !sub.hasBandwidthCap {
+                    FairUseNote(devices: sub.maxConnections)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -400,7 +403,7 @@ struct SubscriptionView: View {
             }
             .accessibilityIdentifier("subscription_restore")
 
-            Text("Already subscribed on this Apple ID? Restore brings it back to this Birdo account.")
+            Text("Already subscribed on this Apple Account? Restore brings it back to this Birdo account.")
                 .birdoFont(11)
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .fixedSize(horizontal: false, vertical: true)
@@ -430,7 +433,7 @@ struct SubscriptionView: View {
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 14) {
+            FootnoteLinks {
                 Button("Terms of Use") {
                     if let url = URL(string: "https://birdo.app/terms") { openURL(url) }
                 }
@@ -442,6 +445,7 @@ struct SubscriptionView: View {
                 }
             }
             .birdoFont(11, weight: .semibold)
+            .multilineTextAlignment(.leading)
             .foregroundStyle(BirdoTheme.accent)
             .buttonStyle(.plain)
         }
@@ -487,65 +491,13 @@ struct SubscriptionView: View {
 
         return BirdoCard(horizontalPadding: 20, verticalPadding: 20) {
             VStack(alignment: .leading, spacing: 12) {
-                let name = Text(plan.name)
-                    .birdoFont(16, weight: .bold)
-                    .foregroundStyle(BirdoTheme.onSurface)
-                let tagline = Text(plan.tagline)
-                    .font(BirdoTheme.Fonts.bodySmall)
-                    .foregroundStyle(BirdoTheme.white60)
-                let parts = priceParts(for: plan, product: product)
-                // MR-2383 review (L2): never cut, never broken mid-word. On one
-                // line when it fits; otherwise the period ("/yr") takes its own
-                // line under the amount. No lineLimit: a truncated period
-                // reads as unclear pricing (App Review 3.1.2).
-                let price = ViewThatFits(in: .horizontal) {
-                    Text(parts.whole)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(parts.amount)
-                        if !parts.period.isEmpty {
-                            Text(parts.period)
-                        }
-                    }
-                }
-                .birdoFont(18, weight: .bold)
-                .foregroundStyle(plan.slug == "RECON"
-                                 ? BirdoTheme.white60
-                                 : BirdoTheme.onSurface)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(parts.whole)
-
-                if dynamicTypeSize.isAccessibilitySize {
-                    // One per line: a shared row breaks the name and the price
-                    // mid-word at these sizes. The chips wrap under each other
-                    // if they do not fit side by side.
-                    VStack(alignment: .leading, spacing: 6) {
-                        name
-                        if plan.isPopular || isCurrent {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 8) { planChips(plan, accent: accent, isCurrent: isCurrent) }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    planChips(plan, accent: accent, isCurrent: isCurrent)
-                                }
-                            }
-                        }
-                        tagline
-                        price
-                    }
-                } else {
-                    HStack(alignment: .top, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                name
-                                planChips(plan, accent: accent, isCurrent: isCurrent)
-                            }
-                            tagline
-                        }
-
-                        Spacer(minLength: 8)
-
-                        price
-                    }
-                }
+                PlanCardHeader(name: plan.name,
+                               chips: planChips(plan, accent: accent, isCurrent: isCurrent),
+                               tagline: plan.tagline,
+                               parts: priceParts(for: plan, product: product),
+                               priceColor: plan.slug == "RECON"
+                                   ? BirdoTheme.white60
+                                   : BirdoTheme.onSurface)
 
                 // 2.3.2: a paid plan's feature list must say, in words, that
                 // the features below it are part of a paid subscription.
@@ -558,7 +510,7 @@ struct SubscriptionView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(plan.features, id: \.self) { feature in
-                        HStack(spacing: 8) {
+                        let line = HStack(spacing: 8) {
                             Image(systemName: "checkmark")
                                 .birdoFont(12, weight: .semibold, max: 16)
                                 .foregroundStyle(accent)
@@ -567,8 +519,14 @@ struct SubscriptionView: View {
                             Text(feature)
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
+                                .multilineTextAlignment(.leading)
                         }
                         .padding(.vertical, 3)
+                        if FairUse.pointsToTerms(feature) {
+                            Link(destination: FairUse.termsURL) { line }
+                        } else {
+                            line
+                        }
                     }
                 }
 
@@ -684,26 +642,15 @@ struct SubscriptionView: View {
         }
     }
 
-    @ViewBuilder
-    private func planChips(_ plan: PlanCardModel, accent: Color, isCurrent: Bool) -> some View {
+    private func planChips(_ plan: PlanCardModel, accent: Color, isCurrent: Bool) -> [PlanCardHeader.Chip] {
+        var chips: [PlanCardHeader.Chip] = []
         if plan.isPopular {
-            planChip("POPULAR", color: accent)
+            chips.append(.init(text: "POPULAR", color: accent))
         }
         if isCurrent {
-            planChip("CURRENT", color: BirdoTheme.green)
+            chips.append(.init(text: "CURRENT", color: BirdoTheme.green))
         }
-    }
-
-    private func planChip(_ text: String, color: Color) -> some View {
-        Text(text)
-            .birdoFont(10, weight: .bold)
-            .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(color.opacity(0.15))
-            )
+        return chips
     }
 }
 
@@ -783,7 +730,7 @@ private struct PlanCardModel: Identifiable, Sendable {
             features: [
                 "3 device connections",
                 "All server locations",
-                "Unlimited bandwidth",
+                FairUse.planFeature(devices: 3),
                 "WireGuard® encryption",
                 "Post-quantum key exchange",
                 "Kill switch",
@@ -803,13 +750,12 @@ private struct PlanCardModel: Identifiable, Sendable {
             features: [
                 "5 device connections",
                 "All server locations",
-                "Unlimited bandwidth",
+                FairUse.planFeature(devices: 5),
                 "WireGuard® encryption",
                 "Post-quantum key exchange",
                 "Kill switch",
                 "DNS leak protection",
                 "Multi-hop routing",
-                "Port forwarding",
                 "Custom DNS",
                 "2FA / TOTP",
                 "Priority support",

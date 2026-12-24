@@ -12,8 +12,8 @@ import UIKit
 /// - Pull-to-refresh is real here (Android ships only the hint string).
 /// - Fetch failures render on THIS screen with a Retry (S2 fix) instead of
 ///   leaking to the Home banner.
-/// - Locked rows carry a plan badge + tap-to-upsell notice, and rows show
-///   small high-speed / port-forwarding capability glyphs.
+/// - Locked rows carry a plan badge + tap-to-upsell notice, and rows show a
+///   small high-speed glyph.
 struct ServerListView: View {
     @EnvironmentObject var vpnVM: VpnViewModel
     @EnvironmentObject var authVM: AuthViewModel
@@ -32,18 +32,17 @@ struct ServerListView: View {
 
     /// The old "Streaming" / "P2P" pills matched NOTHING in production — both
     /// flags were cosmetic and false on every node. They are replaced by the
-    /// two capabilities Birdo actually ships: a low-load / high-throughput
-    /// node, and inbound port forwarding. Birdo offers no streaming-unblocking
-    /// and no P2P servers, so no pill may imply otherwise.
+    /// capability Birdo actually ships: a low-load / high-throughput node.
+    /// Birdo offers no streaming-unblocking, no P2P servers and no port
+    /// forwarding, so no pill may imply otherwise.
     enum ServerFilter: CaseIterable {
-        case all, favorites, highSpeed, portForwarding
+        case all, favorites, highSpeed
 
         var baseLabel: String {
             switch self {
-            case .all:            return "All"
-            case .favorites:      return "★ Favorites"
-            case .highSpeed:      return "⚡ High-Speed"
-            case .portForwarding: return "⇄ Port Forwarding"
+            case .all:       return "All"
+            case .favorites: return "★ Favorites"
+            case .highSpeed: return "⚡ High-Speed"
             }
         }
     }
@@ -62,6 +61,11 @@ struct ServerListView: View {
     /// plan reaches" is genuinely account data and "where Birdo has servers"
     /// is not (5.1.1(v)).
     private var isGuest: Bool { authVM.isGuest }
+
+    /// A tap on another server was refused because a Multi-Hop session is up.
+    private var switchRefused: Bool {
+        MultiHopSwitchRefusal.belongsInServerList(error: vpnVM.error, multiHopUp: vpnVM.activeMultiHop != nil)
+    }
 
     private var filteredLocations: [PublicLocation] {
         let query = trimmedQuery
@@ -90,10 +94,9 @@ struct ServerListView: View {
 
                 let matchesFilter: Bool = {
                     switch activeFilter {
-                    case .all:            return true
-                    case .favorites:      return vpnVM.favoriteIds.contains(server.id)
-                    case .highSpeed:      return server.isHighSpeed
-                    case .portForwarding: return server.isPortForwarding
+                    case .all:       return true
+                    case .favorites: return vpnVM.favoriteIds.contains(server.id)
+                    case .highSpeed: return server.isHighSpeed
                     }
                 }()
 
@@ -145,6 +148,14 @@ struct ServerListView: View {
                             .padding(.top, BirdoTheme.Spacing.sm)
                     }
 
+                    if switchRefused {
+                        // MR-3155: said here, where the tap was, and above the
+                        // list, so it shows however far that is scrolled.
+                        ErrorBanner(MultiHopSwitchRefusal.message, icon: "exclamationmark.circle")
+                            .padding(.horizontal, BirdoTheme.Spacing.lg)
+                            .padding(.top, BirdoTheme.Spacing.sm)
+                    }
+
                     if vpnVM.isLoadingServers && !vpnVM.servers.isEmpty {
                         // Refresh-with-content: thin progress bar, list stays.
                         ThinRefreshBar()
@@ -163,6 +174,7 @@ struct ServerListView: View {
                 .frame(maxWidth: .infinity)
             }
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.serversError)
+            .animation(BirdoTheme.Motion.easeStandard(), value: switchRefused)
             .animation(BirdoTheme.Motion.easeStandard(), value: vpnVM.isLoadingServers)
         }
         // HideNavigationBar is a no-op on macOS, where the system back chevron
@@ -249,6 +261,10 @@ struct ServerListView: View {
             .padding(.horizontal, BirdoTheme.Spacing.md)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: Back clear of the iPad's window buttons, and the row in
+            // the content's column (the 560 above), as VPN Settings does.
+            .windowControlsClearance()
+            .adaptiveColumn(560)
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)
@@ -522,9 +538,8 @@ struct ServerListView: View {
         if activeFilter == .favorites { return "No favorite servers yet" }
         if !trimmedQuery.isEmpty { return "No servers match \"\(trimmedQuery)\"" }
         switch activeFilter {
-        case .highSpeed:      return "No high-speed servers right now"
-        case .portForwarding: return "No port-forwarding servers right now"
-        default:              return "No servers available"
+        case .highSpeed: return "No high-speed servers right now"
+        default:         return "No servers available"
         }
     }
 
@@ -585,23 +600,21 @@ private struct PublicLocationRow: View {
 
     var body: some View {
         Button(action: onTap) {
-            HStack(spacing: 12) {
+            IconRow(spacing: 12) {
                 Text(location.flag)
                     .birdoFont(24)
                     .accessibilityHidden(true)
-
+            } words: {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(location.city.isEmpty ? location.countryName : location.city)
+                    WholeWordText(location.city.isEmpty ? location.countryName : location.city, lines: 1)
                         .birdoFont(15, weight: .semibold)
                         .foregroundStyle(BirdoTheme.onSurface)
-                        .lineLimit(1)
-                    Text(subtitle)
+                    WholeWordText(subtitle, lines: 1)
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.white60)
-                        .lineLimit(1)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-
+            } control: {
                 Text("Set up")
                     .birdoFont(12, weight: .semibold)
                     .foregroundStyle(BirdoTheme.accent)
@@ -662,8 +675,16 @@ private struct ServerRow: View {
     private var isLocked: Bool { !server.accessible }
     private var isSelectable: Bool { server.isOnline && !isLocked }
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
-        HStack(spacing: 0) {
+        // MR-2486: at the accessibility text sizes the name and what follows
+        // it ("Switching…", the plan) are one under the other.
+        let large = dynamicTypeSize.isAccessibilitySize
+        let nameLine = large
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 6))
+        IconRow(spacing: 0) {
             // Flag badge
             Text(server.flag)
                 .birdoFont(20, max: 26)
@@ -673,16 +694,13 @@ private struct ServerRow: View {
                         .fill(BirdoTheme.surfaceRaised)
                 )
                 .accessibilityHidden(true)
-
-            Spacer().frame(width: 12)
-
+        } words: {
             // Name + location
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(server.name)
+                nameLine {
+                    WholeWordText(server.name, lines: 1)
                         .birdoFont(14, weight: .semibold)
                         .foregroundStyle(isSelectable ? Color.white : BirdoTheme.onSurfaceFaint)
-                        .lineLimit(1)
 
                     if isSwitching {
                         Text("Switching…")
@@ -700,15 +718,14 @@ private struct ServerRow: View {
                         // The badge names the required plan and carries the
                         // "Locked — requires the X plan" a11y label itself.
                         PlanBadge(server.minPlan, locked: true)
-                            .fixedSize()
+                            .fixedSize(horizontal: !large, vertical: true)
                     }
                 }
 
                 HStack(spacing: 6) {
-                    Text(locationText)
+                    WholeWordText(locationText, lines: 1)
                         .font(BirdoTheme.Fonts.bodySmall)
                         .foregroundStyle(BirdoTheme.onSurfaceMuted)
-                        .lineLimit(1)
 
                     if server.isHighSpeed {
                         Image(systemName: "bolt.fill")
@@ -716,44 +733,41 @@ private struct ServerRow: View {
                             .foregroundStyle(BirdoTheme.onSurfaceFaint)
                             .accessibilityLabel("High-speed server")
                     }
-                    if server.isPortForwarding {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .birdoFont(10)
-                            .foregroundStyle(BirdoTheme.onSurfaceFaint)
-                            .accessibilityLabel("Supports port forwarding")
-                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, large ? 0 : 12)
+        } control: {
+            HStack(spacing: 0) {
+                Spacer().frame(width: 8)
 
-            Spacer().frame(width: 8)
+                // Status column. Server load is never surfaced to users — it is
+                // still what `filteredServers` sorts on, so a downed node is the
+                // only thing this column has left to say.
+                if !server.isOnline {
+                    Text("Offline")
+                        .birdoFont(12, weight: .medium)
+                        .foregroundStyle(BirdoTheme.white40)
+                }
 
-            // Status column. Server load is never surfaced to users — it is
-            // still what `filteredServers` sorts on, so a downed node is the
-            // only thing this column has left to say.
-            if !server.isOnline {
-                Text("Offline")
-                    .birdoFont(12, weight: .medium)
-                    .foregroundStyle(BirdoTheme.white40)
+                Spacer().frame(width: 6)
+
+                // Favorite star (48pt hit target, 36pt visual)
+                Button {
+                    Haptics.selectionChanged()
+                    onToggleFavorite()
+                } label: {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .birdoFont(18, max: 26)
+                        .foregroundStyle(isFavorite ? BirdoTheme.yellowLight : BirdoTheme.onSurfaceFaint)
+                        .symbolEffect(.bounce, value: isFavorite)
+                        .frame(width: 36, height: 36)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
             }
-
-            Spacer().frame(width: 6)
-
-            // Favorite star (48pt hit target, 36pt visual)
-            Button {
-                Haptics.selectionChanged()
-                onToggleFavorite()
-            } label: {
-                Image(systemName: isFavorite ? "star.fill" : "star")
-                    .birdoFont(18, max: 26)
-                    .foregroundStyle(isFavorite ? BirdoTheme.yellowLight : BirdoTheme.onSurfaceFaint)
-                    .symbolEffect(.bounce, value: isFavorite)
-                    .frame(width: 36, height: 36)
-                    .frame(width: 48, height: 48)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isFavorite ? "Remove from favorites" : "Add to favorites")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
@@ -945,7 +959,7 @@ struct ServerInfo: Identifiable, Decodable, Equatable, Sendable {
     let isPremium: Bool
     /// Low-load / high-throughput node. NOT a streaming-unblocking claim.
     let isHighSpeed: Bool
-    /// Node supports inbound port forwarding (see PortForwardView).
+    /// Node supports inbound port forwarding. Read, but shown nowhere.
     let isPortForwarding: Bool
     let isOnline: Bool
 

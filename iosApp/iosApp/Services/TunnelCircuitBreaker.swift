@@ -38,6 +38,8 @@ import Foundation
 ///     so a manual tap always wins — a bug in here can delay an automatic
 ///     re-dial, never prevent the user connecting.
 ///   * A decode failure or a missing record reads as "not tripped".
+///   * A tunnel the breaker holds is still watched (`HeldTunnel`): once it has
+///     carried traffic again the extension clears the trip itself.
 /// Nothing here disables the VPN permanently and nothing here blocks traffic.
 /// The trip *action* on the host side is to stop blocking (disarm on-demand and
 /// `includeAllNetworks`, then stop the tunnel) — see `VPNManager.failOpenAndStop()`.
@@ -58,7 +60,7 @@ enum TunnelFailureKind: String, Codable, Equatable, Sendable {
     case neverEstablished
 
     /// A handshake DID complete, and later went stale past
-    /// `PacketTunnelProvider.maxHandshakeAge`.
+    /// `DeadTunnelDetector.stallThreshold`.
     ///
     /// Recovery: a re-dial is genuinely likely to work — this is what a NAT
     /// rebind, a node restart or a roaming path change looks like, and the peer
@@ -156,6 +158,11 @@ enum TunnelCircuitBreaker {
     ///     servers resets the breaker);
     ///   * a failure more than `failureWindow` after the previous one starts a
     ///     fresh streak at 1;
+    ///   * a failure after the record's trip has lapsed (`tripCooldown`) starts
+    ///     a fresh streak at 1: the lapsed trip is spent history. Failures can
+    ///     keep coming after a trip (a start that times out is not held, and
+    ///     on-demand re-dials it, MR-2829), and carrying the old trip forward
+    ///     past its cooldown would leave a record that never trips again;
     ///   * otherwise the streak increments and the record adopts the NEW kind,
     ///     so a mixed sequence is judged by the budget of the most recent
     ///     failure. A run that degrades into `.revoked` therefore trips at once
@@ -174,6 +181,7 @@ enum TunnelCircuitBreaker {
         let continues: Bool = {
             guard let previous else { return false }
             guard previous.nodeId == nodeId else { return false }
+            if let trippedAt = previous.trippedAt, nowSeconds - trippedAt >= tripCooldown { return false }
             return nowSeconds - previous.lastFailureAt <= failureWindow
         }()
 
@@ -235,10 +243,37 @@ enum TunnelCircuitBreaker {
                 + "Traffic is no longer being blocked. Try a different location, or a "
                 + "different network."
         case .diedAfterHandshake:
+            // Neutral (MR-2829): a start the system never applied the settings
+            // for is charged as this kind too, and that is not the server's fault.
             return "Birdo stopped reconnecting after \(attempts) \(plural): the connection "
-                + "to this server keeps dropping. Traffic is no longer being blocked. "
+                + "kept dropping or could not be set up. Traffic is no longer being blocked. "
                 + "Tap Connect to retry, or pick another location."
         }
+    }
+
+    /// MR-2829 review: whether a session that has PROVEN A HANDSHAKE on its own
+    /// runtime spends the stored record's trip. The caller has seen the
+    /// handshake; this decides what it means for the record.
+    ///
+    /// A start that trips the breaker is not held (there is no tunnel), so
+    /// on-demand keeps re-dialling, and a later re-dial can come up and work.
+    /// The host fails open on ANY record that carries a trip, current or lapsed
+    /// (`VpnViewModel.checkCircuitBreaker`), whatever the session is doing: it
+    /// would stop that working tunnel and turn the kill switch off the next time
+    /// the app runs. A handshake on a session that started after the record's
+    /// last failure proves the node works now, so the trip is spent and the
+    /// record is cleared, as the host's own reset on inbound bytes clears it.
+    /// The host asks first now (`TunnelQuestion`), but a trip that is spent
+    /// must not stay either: the next failure would find it still tripped.
+    ///
+    /// Not spent:
+    ///   * a streak still under budget: a tunnel that handshakes and then dies
+    ///     must keep counting toward its budget while the app is suspended;
+    ///   * a record whose last failure is this session's own (at or after its
+    ///     start): that is this session's verdict, not an earlier one.
+    static func handshakeSpendsTrip(_ record: TunnelBreakerRecord?, sessionStartedAt: Date) -> Bool {
+        guard let record, record.trippedAt != nil else { return false }
+        return record.lastFailureAt < sessionStartedAt.timeIntervalSince1970
     }
 }
 
@@ -254,9 +289,12 @@ enum TunnelCircuitBreaker {
 /// held with its heartbeat stopped. A later charge in the same session is the
 /// same dead tunnel reported again (a held tunnel whose resume then fails, say)
 /// and would spend a re-dial that never happened, tripping the breaker early.
+/// A start whose network settings the system never applied claims it too
+/// (MR-2829, `TunnelStartCharge`).
 ///
 /// `claim()` is the one test-and-set; `reset()` opens a new session (the start
-/// and a reconfigure to a new peer). Locked, because the detectors run on
+/// and a reconfigure to a new peer) or ends the hold of a tunnel that carries
+/// traffic again (`HeldTunnel`). Locked, because the detectors run on
 /// different queues. Foundation-only, compiled into the extension and the unit
 /// tests with the rest of this file (TunnelChargeLatchTests).
 final class TunnelChargeLatch: @unchecked Sendable {
@@ -272,10 +310,212 @@ final class TunnelChargeLatch: @unchecked Sendable {
         return true
     }
 
-    /// A new session: its first failure is charged again.
+    /// A new session, or a held one that is back: its first failure is charged
+    /// again.
     func reset() {
         lock.lock()
         defer { lock.unlock() }
         charged = false
     }
+}
+
+// MARK: - A tunnel the breaker holds
+
+/// A tunnel the breaker holds is still a running WireGuard: its keepalive goes
+/// on and starts a new handshake as soon as the server can be reached. This
+/// decides, one look every `DeadTunnelDetector.checkInterval`, whether the
+/// tunnel has come back.
+///
+/// A handshake alone is not enough. It opens a trial: a check-in goes out at
+/// once, so a session the server has ended is known first, and the trip stays
+/// recorded until the tunnel has received data in `goodLooks` looks without
+/// falling silent in between. Data is more than handshakes and keepalives can
+/// bring (`mostWithoutData`). An answered check-in proves nothing here: it
+/// goes out beside the tunnel. Only then does the
+/// extension clear the trip and give the session its one charge back
+/// (`TunnelChargeLatch`). A trial that falls silent is a held tunnel again, on
+/// the same trip: nothing was charged, nothing was dialled, and the app still
+/// finds the trip. So a network that comes and goes costs nothing.
+///
+/// The handshake is compared with the one WireGuard reported when the tunnel
+/// was judged dead, as WireGuard wrote it, and never with a clock: the phone's
+/// time can jump.
+///
+/// Foundation-only, run by HeldTunnelTests; `PacketTunnelProvider` feeds it.
+struct HeldTunnel: Equatable, Sendable {
+    /// Looks that must find data received.
+    static let goodLooks = 3
+    /// Looks in a row that a trial survives in which something was sent and
+    /// nothing at all came back. A tunnel nobody uses sends its keepalive and
+    /// no more: that is no silence, and it stays on trial until it is used.
+    static let quietLooks = 2
+    /// The most that arrives between two looks without any data: three
+    /// handshakes the tunnel started (92 bytes each, one every 5 s), one the
+    /// server started (148) and a keepalive (32), rounded up.
+    static let mostWithoutData: Int64 = 512
+    /// The check-in's cadence in looks: 30 s, as while the tunnel is not held.
+    static let looksPerCheckIn = 3
+
+    /// What the extension does after one look.
+    enum Step: Equatable, Sendable {
+        case wait
+        /// Send a check-in now.
+        case checkIn
+        /// The tunnel carries traffic: the trip is over.
+        case recovered
+        /// Nothing more to look for: only the app can go on.
+        case over
+    }
+
+    /// WireGuard's last handshake when the tunnel fell silent (`handshake(in:)`).
+    private var known: String?
+    private var isWatched: Bool
+    private var isOnTrial = false
+    private var received: Int64 = 0
+    private var sent: Int64 = 0
+    private var looks = 0
+    private var good = 0
+    private var quiet = 0
+
+    /// - Parameters:
+    ///   - handshake: the last one WireGuard reported before the trip.
+    ///   - isWatched: false for a session the server ended, or one that has
+    ///     nothing to check in with. Such a tunnel never counts as back.
+    init(handshake: String?, isWatched: Bool) {
+        known = handshake
+        self.isWatched = isWatched
+    }
+
+    /// One look.
+    ///
+    /// - Parameters:
+    ///   - uapi: WireGuard's own report, nil while it is off (no network).
+    ///   - keyIsSettled: the server has ended this key, or left it to the app
+    ///     (`TunnelHeartbeatState.settled`). What it said is carried out as it
+    ///     always is, and the tunnel is not taken back.
+    mutating func look(_ uapi: String?, keyIsSettled: Bool) -> Step {
+        if keyIsSettled { isWatched = false }
+        guard isWatched else { return .over }
+        guard let uapi else {
+            isOnTrial = false
+            return .wait
+        }
+        let now = Self.handshake(in: uapi)
+        let total = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: 0)
+        guard isOnTrial else {
+            guard Self.isNew(now, after: known) else { return .wait }
+            isOnTrial = true
+            received = total.rx
+            sent = total.tx
+            looks = 0
+            good = 0
+            quiet = 0
+            return .checkIn
+        }
+        looks += 1
+        if total.rx - received > Self.mostWithoutData { good += 1 }
+        if total.rx > received {
+            quiet = 0
+        } else if total.tx - sent > DeadTunnelDetector.keepaliveAllowance {
+            quiet += 1
+        }
+        received = total.rx
+        sent = total.tx
+        if quiet > Self.quietLooks {
+            isOnTrial = false
+            known = now
+            return .wait
+        }
+        if good >= Self.goodLooks { return .recovered }
+        return looks % Self.looksPerCheckIn == 0 ? .checkIn : .wait
+    }
+
+    /// For the app's question (`TunnelQuestion`): is the tunnel on trial, or
+    /// has a handshake come since the last look?
+    func answers(_ uapi: String?) -> Bool {
+        guard isWatched, let uapi else { return false }
+        return isOnTrial || Self.isNew(Self.handshake(in: uapi), after: known)
+    }
+
+    /// WireGuard's last handshake as it reports it, nil while there is none.
+    static func handshake(in uapi: String) -> String? {
+        let lines = uapi.split(separator: "\n").filter { $0.hasPrefix("last_handshake_time_") }
+        guard lines.contains(where: { !$0.hasSuffix("=0") }) else { return nil }
+        return lines.joined(separator: " ")
+    }
+
+    private static func isNew(_ handshake: String?, after known: String?) -> Bool {
+        handshake != nil && handshake != known
+    }
+}
+
+/// What the app asks the extension before it stops a running tunnel because of
+/// a trip: does the tunnel answer? One plain message, like "stats".
+enum TunnelQuestion {
+    static let message = "answers"
+    /// The longest the app waits. The extension answers at once, except while
+    /// WireGuard resumes after a network change: that is two waits of 5 s.
+    static let timeout: TimeInterval = 12
+
+    static func reply(_ answers: Bool) -> Data {
+        Data((answers ? #"{"answers":true}"# : #"{"answers":false}"#).utf8)
+    }
+
+    /// No reply, or one that cannot be read, is a no: an extension that cannot
+    /// answer the app is not carrying its traffic.
+    static func isYes(_ reply: Data?) -> Bool {
+        guard let reply, let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] else { return false }
+        return json["answers"] as? Bool ?? false
+    }
+
+    /// Whether the app asks before it acts on `record`: only about a trip,
+    /// only while a tunnel runs, and once per pass.
+    ///
+    /// - Parameters:
+    ///   - tunnelIsUp: nil while the app does not know yet.
+    ///   - silent: the trip the extension has just said no about.
+    ///   - actedOn: the trip the app has already stopped the tunnel for.
+    static func isDue(_ record: TunnelBreakerRecord, tunnelIsUp: Bool?,
+                      silent: TunnelBreakerRecord?, actedOn: TunnelBreakerRecord?) -> Bool {
+        record.trippedAt != nil && tunnelIsUp == true && silent != record && actedOn != record
+    }
+}
+
+// MARK: - A start the system never applied (MR-2829)
+
+/// MR-2829: a START whose network settings the system never applied is a dead
+/// tunnel, charged to the breaker as one.
+///
+/// Local WireGuardKit patch 5 fails such a start after two unanswered
+/// `setTunnelNetworkSettings` requests of 5 s each
+/// (`.setNetworkSettings(TunnelSettingsApplyTimedOut)`). Nothing charged it,
+/// so with on-demand armed iOS re-dialled it at its own cadence, one attempt
+/// per 10 s or more, for as long as the system did not answer, and the breaker
+/// that bounds every other dead tunnel never tripped.
+///
+/// It is charged as `.diedAfterHandshake`, the kind the provider gives a
+/// resume that cannot apply the settings (`handleResumeExhausted`): the same
+/// failure, the system's rather than the node's, which a later fresh start can
+/// genuinely fix, so it gets the largest budget. `.neverEstablished` is for a
+/// node the tunnel cannot reach, and its message sends the user to another
+/// location. One kind also keeps a resume that ran out and the on-demand
+/// starts that follow it on one streak and one budget.
+///
+/// A start has no tunnel to hold, so a start that trips the breaker ends with
+/// `TunnelError.circuitBreakerTripped` whether or not on-demand is armed.
+/// Completing the start without its settings instead would report the tunnel
+/// up without its routes, which is what patch 5 exists to prevent. Nothing
+/// gates a start on the trip either: failing a start at once would only make
+/// iOS re-dial faster. So while the app stays suspended on-demand keeps
+/// re-dialling, each attempt still waiting out the settings (10 s); each one is
+/// charged, and once the trip lapses (`tripCooldown`) the next failure starts a
+/// fresh streak that trips again. What stops the re-dials is the host's
+/// fail-open (`VpnViewModel.checkCircuitBreaker()`), which disarms on-demand
+/// the next time the app runs. If a re-dial comes up and proves a handshake
+/// first, the trip is spent and cleared (`handshakeSpendsTrip`), so the host
+/// leaves that working tunnel alone. Other start failures (the system's
+/// refusal, an endpoint that does not resolve) are not charged.
+enum TunnelStartCharge {
+    /// The kind a start that timed out applying its settings is charged as.
+    static let settingsTimedOut: TunnelFailureKind = .diedAfterHandshake
 }

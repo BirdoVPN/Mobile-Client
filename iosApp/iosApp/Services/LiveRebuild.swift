@@ -402,7 +402,8 @@ enum LiveRebuildPolicy {
 /// place in this client that stops a tunnel because a peer stayed silent, and
 /// what it does is a deliberate fail-OPEN: `VPNManager.disconnect()` persists
 /// on-demand OFF *before* stopping, and the server-side key is DELETEd. That is
-/// right for exactly one input — a FRESH dial, whose rule was never armed and
+/// right for exactly one input — a session whose rule was never armed (a FRESH
+/// dial, or a peer put back under such a rule, `OnDemandRuleReading`) and
 /// which would otherwise become the re-dial blackhole the circuit breaker
 /// exists to escape (see the doc comment on `armKillSwitchAfterHandshake`).
 ///
@@ -495,7 +496,8 @@ enum HandshakeArm {
 
     /// Does this follow-up leave a peer that this client RESTORED on the live
     /// session — i.e. one whose `.connected` is a reconfigure of a tunnel that
-    /// never dropped and whose on-demand rule has been armed throughout?
+    /// never dropped? Whether its on-demand rule is armed is a second question,
+    /// read from the profile (`OnDemandRuleReading`).
     ///
     /// Exhaustive on purpose (no `default`): a follow-up added later cannot
     /// compile until someone has decided which side of the fail-open it is on.
@@ -522,20 +524,51 @@ enum HandshakeArm {
     /// teardown persists on-demand OFF and deletes the key, so traffic would
     /// leave unprotected the moment a network is back.
     ///
-    /// That covers a peer this client restored in place (#351), the end of
-    /// any `.reasserting` of a session that was up (its rule was armed after
-    /// its first handshake), and the system's own re-dial of a dropped session
-    /// (only an armed rule re-dials). Only a FRESH dial may fail open: the
-    /// app's own connect saves its profile with on-demand OFF, so its rule is
-    /// never armed at its `.connected`.
+    /// That covers a peer this client restored in place (#351) under an armed
+    /// rule, the end of any `.reasserting` of a session that was up (its rule
+    /// was armed after its first handshake), and the system's own re-dial of a
+    /// dropped session (only an armed rule re-dials). A session whose rule is
+    /// not armed gets the fresh dial's verdict: the app's own connect saves its
+    /// profile with on-demand OFF, so the rule is never armed at its
+    /// `.connected`, and a live rebuild leaves the rule as it was.
     ///
     /// - Parameters:
-    ///   - peerWasRestoredInPlace: #351's marker for a live rebuild's revert.
+    ///   - restoredRule: for a peer a live rebuild put back (#351), the rule as
+    ///     it was read before the restore; nil for every other `.connected`.
     ///   - onDemandRuleArmed: the profile holds an enabled on-demand Connect
     ///     rule at this `.connected` (`KillSwitchSystemState.redialsOnDrop`).
-    static func ruleAlreadyArmed(peerWasRestoredInPlace: Bool, onDemandRuleArmed: Bool) -> Bool {
-        peerWasRestoredInPlace || onDemandRuleArmed
+    static func ruleAlreadyArmed(restoredRule: OnDemandRuleReading?, onDemandRuleArmed: Bool) -> Bool {
+        onDemandRuleArmed || (restoredRule?.countsAsArmed ?? false)
     }
+
+    /// What Home says while a session that has not answered is kept
+    /// (`HandshakeArmOutcome.keepSessionFailClosed`).
+    static func unansweredNotice(peerWasRestoredInPlace: Bool, rule: OnDemandRuleReading) -> String {
+        let unanswered = peerWasRestoredInPlace
+            ? "Your previous location hasn't answered yet. "
+            : "This connection hasn't answered yet. "
+        guard rule.readAsArmed else { return unanswered + stillTrying }
+        return unanswered + (peerWasRestoredInPlace
+            ? "Traffic stays blocked until Birdo recovers the connection — or tap Disconnect."
+            : "Traffic stays blocked until Birdo recovers it — or tap Disconnect.")
+    }
+
+    /// What Home says when a live rebuild could not put the previous peer back
+    /// (`LiveRebuildFollowUp.stayFailedClosed`).
+    static func revertFailedNotice(rule: OnDemandRuleReading, sessionUp: Bool) -> String {
+        let notRestored = "That server didn't answer and the tunnel couldn't be switched back. "
+        if rule.readAsArmed {
+            return notRestored + "Traffic stays blocked until Birdo recovers the connection — or tap Disconnect."
+        }
+        return sessionUp ? notRestored + stillTrying : connectionEndedNotice
+    }
+
+    /// For a session that is kept, with nothing said about the traffic.
+    private static let stillTrying = "Birdo is still trying. Tap Disconnect to stop."
+
+    /// For a live rebuild whose session went down, with nothing to dial it back.
+    static let connectionEndedNotice =
+        "That server didn't answer and the connection ended. Tap Connect to try again."
 
     /// The verdict when the probe ends with no inbound bytes. The order of the
     /// tests is the order of the evidence: a window that was not spent proves
@@ -582,6 +615,37 @@ enum HandshakeArm {
     }
 }
 
+/// The on-demand Connect rule of the running session, as the app reads it from
+/// the VPN profile (`VPNManager.killSwitchState`). The app arms the rule after
+/// the session's first handshake, and never with the kill switch off, so a live
+/// rebuild can find it either way. Two questions hang on it, and a rule that
+/// cannot be read answers them differently.
+enum OnDemandRuleReading: Equatable, Sendable, CaseIterable {
+    case armed
+    case notArmed
+    /// No VPN profile is loaded to read it from.
+    case unreadable
+
+    /// - Parameter redialsOnDrop: `KillSwitchSystemState.redialsOnDrop`, nil
+    ///   when there is no state to read.
+    init(redialsOnDrop: Bool?) {
+        guard let redialsOnDrop else {
+            self = .unreadable
+            return
+        }
+        self = redialsOnDrop ? .armed : .notArmed
+    }
+
+    /// Keep a session that does not answer, and wait for the system to dial it
+    /// back? Yes for a rule that cannot be read too: an armed session must never
+    /// be stopped by mistake (#351).
+    var countsAsArmed: Bool { self != .notArmed }
+
+    /// May Home say that traffic stays blocked? Only for a rule that was read,
+    /// and read as armed.
+    var readAsArmed: Bool { self == .armed }
+}
+
 /// What the handshake arm may do when its window ends with no inbound bytes.
 /// Pure so the one decision that can disarm a live kill switch is asserted in
 /// BirdoVPNTests rather than on a device with a peer removed by hand.
@@ -589,13 +653,14 @@ enum HandshakeArmOutcome: Equatable {
     /// FRESH dial, window actually spent, still nothing received: stop the
     /// tunnel and release the server-side key. A fail-OPEN, and the deliberate
     /// one — nothing re-dials a tunnel that was never armed, and the user is
-    /// told which server did not answer.
+    /// told which server did not answer. The same for a restored peer whose
+    /// rule was not armed (`OnDemandRuleReading`).
     case tearDownFailOpen
     /// The session under this `.connected` already had its on-demand rule
     /// armed (`HandshakeArm.ruleAlreadyArmed`: a peer RESTORED in place, #351;
     /// the end of a reassert; the system's re-dial of a drop). Keep the
-    /// session and the armed rule exactly as they are and tell the user
-    /// traffic is blocked: the extension's liveness check, the armed rule's
+    /// session and the rule exactly as they are and tell the user what holds
+    /// (`HandshakeArm.unansweredNotice`): the extension's liveness check, the armed rule's
     /// re-dial and then the circuit breaker are the recovery, which is the
     /// same escape `LiveRebuildFollowUp.stayFailedClosed` relies on.
     case keepSessionFailClosed

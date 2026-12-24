@@ -5,7 +5,9 @@ On a pull request that leaves verification alone the guard has nothing to
 find, so a guard that could never fail would look the same. Each fixture turns
 verification off one way Gradle accepts and must fail; the tree it starts from
 (this repository's shapes: the baseline-profile line, the writer workflow,
-#646's retry properties, comments that name the flags) must pass.
+#646's retry properties, comments that name the flags) must pass. The fixtures
+are small git checkouts; outside a checkout the guard must stop without opening
+a file.
 Run: python3 scripts/tests/check_dependency_verification_on_test.py
 """
 from __future__ import annotations
@@ -14,9 +16,18 @@ import contextlib
 import importlib.util
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+# Git tells its hooks which repository they run in with these variables. With
+# one of them set, the `git init` and `git add` below write into that repository
+# instead of the fixture. So they go before anything here, or the guard itself,
+# runs git.
+for _name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+    os.environ.pop(_name, None)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _spec = importlib.util.spec_from_file_location(
@@ -53,11 +64,24 @@ CLEAN = {
 }
 
 
+def git(folder: str, *args: str) -> str:
+    """git in a fixture, with the cleaned environment of the top of this file and no personal git settings."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    return subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, encoding="utf-8",
+                          env=env).stdout
+
+
 class GuardTest(unittest.TestCase):
+    def make_checkout(self, folder: str) -> None:
+        git(folder, "init", "-q")
+        top = git(folder, "rev-parse", "--show-toplevel").strip()
+        self.assertTrue(os.path.samefile(top, folder), f"git works on {top}, not on the fixture: stopped before git add")
+
     def run_guard(self, changes: dict[str, str | None]) -> tuple[int, str]:
         files = dict(CLEAN)
         files.update(changes)
         with tempfile.TemporaryDirectory() as tmp:
+            self.make_checkout(tmp)
             for path, content in files.items():
                 if content is None:
                     continue
@@ -65,6 +89,7 @@ class GuardTest(unittest.TestCase):
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "w", encoding="utf-8", newline="\n") as f:
                     f.write(content)
+            git(tmp, "-c", "core.autocrlf=false", "add", "--all", "--force")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = guard.main(["--root", tmp])
@@ -165,7 +190,7 @@ class GuardTest(unittest.TestCase):
             "step env, quoted": {".github/workflows/android-ci.yml": ci
                                  + "      - env:\n          VERIFY: \"-Foff\"\n        run: ./gradlew $VERIFY help\n"},
             "block scalar (RELEASE_FLAGS' shape)": {".github/workflows/android-ci.yml": ci.replace(
-                "jobs:\n", "env:\n  VERIFY: >-\n    -PallowMissingSentryDsn=true\n    -F off\njobs:\n", 1)
+                "jobs:\n", "env:\n  VERIFY: >-\n    -PbirdoSigningCertFingerprint=00:00\n    -F off\njobs:\n", 1)
                 + "      - run: ./gradlew assembleRelease $VERIFY\n"},
             "shell variable": {"scripts/build.sh": "#!/bin/bash\nVERIFY=\"lintDebug -F off\"\n./gradlew $VERIFY\n"},
             "exported elsewhere": {
@@ -231,7 +256,7 @@ class GuardTest(unittest.TestCase):
         # What the repository does today: RELEASE_FLAGS (a block scalar of -P
         # flags), a task array, a path variable; and -F kept for grep.
         ci = CLEAN[".github/workflows/android-ci.yml"].replace(
-            "jobs:\n", "env:\n  RELEASE_FLAGS: >-\n    -PallowMissingSentryDsn=true\n    -PplayBuild=true\n"
+            "jobs:\n", "env:\n  RELEASE_FLAGS: >-\n    -PbirdoSigningCertFingerprint=00:00\n    -PplayBuild=true\n"
             "  GREP_ARGS: -F -x\njobs:\n", 1)
         rc, out = self.run_guard({
             ".github/workflows/android-ci.yml": ci
@@ -645,6 +670,45 @@ class GuardTest(unittest.TestCase):
             "app/build.gradle.kts": "configurations.all { resolutionStrategy.disableDependencyVerification() }\n",
         })
         self.assertEqual(out.count("::error"), 3, out)
+
+    def test_outside_a_checkout_it_stops_and_opens_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "plain")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "gradle.properties"), "wb") as f:
+                f.write(b"org.gradle.dependency.verification=off\n")
+            out, err = io.StringIO(), io.StringIO()
+            # The ceiling: a checkout that happens to hold the temp folder does not count.
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": os.path.realpath(tmp)}), \
+                    mock.patch.object(guard, "open", create=True) as opened, \
+                    mock.patch.object(guard, "check") as checked, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = guard.main(["--root", folder])
+            self.assertEqual(rc, 2, out.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+            self.assertIn("is not in a git checkout, so no file was read", err.getvalue())
+            opened.assert_not_called()
+            checked.assert_not_called()
+
+    def test_from_a_folder_inside_the_checkout_only_its_tracked_files_are_read_and_all_of_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_checkout(tmp)
+            for path, content in (("gradle/verification-metadata.xml", "<verification-metadata/>\n"),
+                                  ("gradle.properties", "org.gradle.dependency.verification=off\n"),
+                                  ("docs/notes.txt", "nothing here\n")):
+                os.makedirs(os.path.dirname(os.path.join(tmp, path)), exist_ok=True)
+                with open(os.path.join(tmp, path), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(content)
+            git(tmp, "-c", "core.autocrlf=false", "add", "--all", "--force")
+            with open(os.path.join(tmp, "docs", "gradle.properties"), "wb") as f:
+                f.write(b"org.gradle.dependency.verification=off\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = guard.main(["--root", os.path.join(tmp, "docs")])
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertEqual(out.getvalue().count("::error"), 1, out.getvalue())
+            self.assertIn("gradle.properties:1 sets org.gradle.dependency.verification", out.getvalue())
 
     def test_this_repository_passes(self):
         # The real tree, read the way CI reads it.

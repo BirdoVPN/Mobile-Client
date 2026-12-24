@@ -232,7 +232,7 @@ final class InstallIdentityTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: InstallIdentity.sentinelKey))
     }
 
-    // MARK: - An unfinished clean-up survives the consent screen (vpn-d3 M1)
+    // MARK: - An unfinished clean-up survives the consent screen (review M1)
 
     func testAnUnfinishedCleanUpIsFinishedEvenAfterConsentIsGiven() {
         // The clean-up fails, the user answers the consent screen in that same

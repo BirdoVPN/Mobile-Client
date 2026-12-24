@@ -11,12 +11,20 @@ fails if any of these stops holding:
   * macos.yml's upload needs a unit-test job, as ios.yml's TestFlight upload
     needs test-ios, and both test jobs run the XCTest bundle and assert with
     scripts/check_xctest_suites_ran.sh that every suite in its sources ran;
+  * ios.yml uploads to TestFlight on a pushed android-v* tag only while the
+    repository variable TESTFLIGHT_ON_TAG is 'true', or on a dispatch that asks;
+    macos.yml uploads only on a pushed mac-v* tag or on a dispatch that asks;
   * a workflow that can read the App Store Connect key installs Python
     packages only with --require-hashes from a hashed requirements file;
   * fdroid.yml collects the same releases its guard admits: no drafts and no
     prereleases;
   * android.yml's draft release targets the built commit and is a prerelease
     on purpose (`prerelease: true`, not an expression);
+  * android.yml hands the release signing values to the one step that signs and
+    to no other, and no workflow or composite action writes them to $GITHUB_ENV
+    (MR-2951: that would put them in every later step's environment) or reads
+    them from Key Vault itself; its clean-up step always runs, removes the
+    keystore and the step output files, and comes before the next action;
   * apple-ci.yml and codeql-swift.yml have no workflow-level `paths:` filter (a
     required check that never starts blocks the merge); each job but `changes`
     needs `changes` and skips only when it positively said 'false';
@@ -29,6 +37,7 @@ Plain text, standard library only: the files are this repo's own, and a
 formatting change that breaks a pattern fails here loudly, not silently.
 
 Usage: scripts/check_release_workflow_gates.py [repo-root]
+Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values, the uploads to Apple)
 """
 import os
 import re
@@ -39,6 +48,16 @@ WF = os.path.join(ROOT, ".github", "workflows")
 APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
 GO_PIN = "iosApp/.go-version"
 ASC_KEY = "secrets.APPSTORE_API_KEY_BASE64"
+# The whole `if:` of a job that uploads to Apple: a second way in would show here.
+UPLOAD_IF = {
+    ("ios.yml", "release-ios"):
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')"
+        " && vars.TESTFLIGHT_ON_TAG == 'true')"
+        " || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight)",
+    ("macos.yml", "release-macos"):
+        "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mac-v'))"
+        " || (github.event_name == 'workflow_dispatch' && inputs.upload_appstore)",
+}
 PIN_SCRIPT = "scripts/check_pin_expiry.sh"
 PIN_RUN = f"run: bash {PIN_SCRIPT} app/src/main/res/xml/network_security_config.xml"
 
@@ -80,6 +99,20 @@ def needs_of(block):
     return [n.strip() for n in m.group(1).strip("[]").split(",") if n.strip()]
 
 
+def code(text):
+    """The text without its comment-only lines (YAML's and the run scripts')."""
+    return "".join(ln for ln in text.splitlines(True) if not ln.lstrip().startswith("#"))
+
+
+def steps_of(text):
+    """[(name, block)] for every step (any `- ` list item), comments dropped; "" when it has no name."""
+    out = []
+    for m in re.finditer(r"^( *)- [^\n]*\n(?:\1  [^\n]*\n|[ \t]*\n)*", code(text), re.M):
+        name = re.search(rf"^{m.group(1)}(?:- |  )name: *([^\n]*)$", m.group(0), re.M)
+        out.append((name.group(1).strip() if name else "", m.group(0)))
+    return out
+
+
 # -- Go pinned to one exact version --------------------------------------------
 pin = read(os.path.join(ROOT, GO_PIN)).strip()
 if not re.fullmatch(r"\d+\.\d+\.\d+", pin):
@@ -109,6 +142,14 @@ for name, upload, test in [("macos.yml", "release-macos", "unit-tests"), ("ios.y
         fail(f"{name}: {test} must not be continue-on-error")
     if "scripts/check_xctest_suites_ran.sh" not in block:
         fail(f"{name}: {test} must assert the suites ran (scripts/check_xctest_suites_ran.sh)")
+
+# -- Somebody chose the upload to Apple -----------------------------------------
+for (name, upload), wanted in UPLOAD_IF.items():
+    block = code(jobs_of(read(os.path.join(WF, name))).get(upload, ""))
+    m = re.search(r"^    if: >-\n((?:      [^\n]*\n)+)", block, re.M)
+    found = " ".join(m.group(1).split()) if m else ""
+    if found != wanted:
+        fail(f"{name}: {upload} must run only if `{wanted}`; found `{found}`")
 
 # -- No floating Python packages where the App Store Connect key is ------------
 for name in sorted(os.listdir(WF)):
@@ -144,6 +185,85 @@ if "target_commitish: ${{ github.sha }}" not in draft:
     fail("android.yml: draft-release must set target_commitish: ${{ github.sha }}")
 if not re.search(r"^\s+prerelease: true\s*$", draft, re.M):
     fail("android.yml: draft-release must say `prerelease: true` (owner decision 2026-10-01), not an expression")
+
+# -- The release signing values reach one step (MR-2951) -------------------------
+# They were written to $GITHUB_ENV, so cosign's installer, upload-artifact and
+# every check after the build had the keystore passwords in their environment.
+SIGNING = {"RELEASE_STORE_FILE": "store_file", "RELEASE_STORE_PASSWORD": "store_password",
+           "RELEASE_KEY_ALIAS": "key_alias", "RELEASE_KEY_PASSWORD": "key_password"}
+SIGNING_NAME = re.compile(r"\b(?:" + "|".join(SIGNING) + r")\b")
+VAULT_NAME = re.compile(r"\bandroid-(?:keystore-base64|store-password|key-alias|key-password)\b", re.I)
+# Every way an expression can reach the Key Vault step's outputs: contexts ignore
+# letter case, steps['x'] is steps.x, and steps.* and toJSON(steps) are all of them.
+KEYSTORE_OUTPUTS = re.compile(r"\bsteps\s*(?:\.\s*(?:keystore\b|\*)|\[)|\btojson\s*\(\s*steps\s*\)", re.I)
+# The file every later step's environment comes from: $GITHUB_ENV, the same path in
+# the github context, and the toolkit call that writes it.
+ENV_FILE = re.compile(r"GITHUB_ENV\b|\bgithub\s*(?:\.\s*env\b|\[\s*['\"]env['\"]\s*\])|\bexportVariable\b", re.I)
+OUTPUT_FILE = re.compile(r"GITHUB_OUTPUT\b|\bgithub\s*(?:\.\s*output\b|\[\s*['\"]output['\"]\s*\])|\bsetOutput\b", re.I)
+SIGN_STEP = "Build Release APK and AAB"
+VAULT_STEP = "Retrieve Android keystore from Azure Key Vault"
+CLEAN_STEP = "Clean up keystore"
+CLEAN_LINES = ("if: ${{ always() }}",
+               'run: rm -f "$RUNNER_TEMP/birdo-release.jks" "$(dirname "$GITHUB_OUTPUT")"/set_output_*')
+FINGERPRINT_LINE = 'echo "BIRDO_SIGNING_CERT_FINGERPRINT=$SIGNING_FP" >> "$GITHUB_ENV"'
+
+action_files = []
+for base, _, names in os.walk(os.path.join(ROOT, ".github", "actions")):
+    action_files += [os.path.join(base, n) for n in names if n in ("action.yml", "action.yaml")]
+for path in sorted(action_files) + [os.path.join(WF, n) for n in sorted(os.listdir(WF)) if n.endswith((".yml", ".yaml"))]:
+    rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
+    text = read(path)
+    for step, block in steps_of(text):
+        if SIGNING_NAME.search(block) and ENV_FILE.search(block):
+            fail(f"{rel}: step '{step}' names a RELEASE_* signing value and writes to GITHUB_ENV; "
+                 "use step outputs and a step-level env: (MR-2951)")
+    # android.yml's own Key Vault step is checked below.
+    if rel != ".github/workflows/android.yml" and VAULT_NAME.search(code(text)):
+        fail(f"{rel}: only android.yml's step '{VAULT_STEP}' may read the signing secrets from Key Vault (MR-2951)")
+
+android = read(os.path.join(WF, "android.yml"))
+release_steps = steps_of(jobs_of(android).get("release", ""))
+by_name = {}
+for step, block in release_steps:
+    by_name.setdefault(step, []).append(block)
+clean = by_name.get(CLEAN_STEP, [])
+if len(clean) != 1 or not all(want in [ln.strip() for ln in clean[0].splitlines()] for want in CLEAN_LINES):
+    fail(f"android.yml: the release job needs exactly one step '{CLEAN_STEP}' with `{'` and `'.join(CLEAN_LINES)}` (MR-2951)")
+if len(by_name.get(SIGN_STEP, [])) != 1 or len(by_name.get(VAULT_STEP, [])) != 1:
+    fail(f"android.yml: the release job needs exactly one step '{VAULT_STEP}' and one step '{SIGN_STEP}' (MR-2951)")
+else:
+    vault, sign = by_name[VAULT_STEP][0], by_name[SIGN_STEP][0]
+    if not re.search(r"^ +id: keystore\s*$", vault, re.M):
+        fail(f"android.yml: step '{VAULT_STEP}' must have id: keystore (MR-2951)")
+    for ln in vault.splitlines():
+        if ENV_FILE.search(ln) and ln.strip() != FINGERPRINT_LINE:
+            fail(f"android.yml: step '{VAULT_STEP}' may write only the certificate fingerprint to GITHUB_ENV (MR-2951)")
+    if ENV_FILE.search(sign) or OUTPUT_FILE.search(sign):
+        fail(f"android.yml: step '{SIGN_STEP}' holds the signing values, so it must not write to GITHUB_ENV or GITHUB_OUTPUT (MR-2951)")
+    # Until the clean-up the keystore and the output file are on the disk, so it must
+    # come before any action runs again; the signing step still needs the keystore.
+    order = [step for step, _ in release_steps]
+    start = order.index(VAULT_STEP)
+    action = next((i for i, (_, block) in enumerate(release_steps)
+                   if i > start and re.search(r"^ *(?:- )?uses:", block, re.M)), len(order))
+    if len(clean) == 1 and not start < order.index(SIGN_STEP) < order.index(CLEAN_STEP) < action:
+        fail(f"android.yml: step '{CLEAN_STEP}' must come after '{SIGN_STEP}' and before the first `uses:` "
+             f"after '{VAULT_STEP}' (MR-2951)")
+    env = re.search(r"^( +)env:\s*\n((?:\1 +\S[^\n]*\n)+)", sign, re.M)
+    rest = code(android)
+    for name, output in SIGNING.items():
+        line = f"{name}: ${{{{ steps.keystore.outputs.{output} }}}}"
+        if not env or line not in [ln.strip() for ln in env.group(2).splitlines()]:
+            fail(f"android.yml: step '{SIGN_STEP}' must set `{line}` in its own env: (MR-2951)")
+        rest = rest.replace(line, "", 1)
+    # With those four lines gone, nothing else may name the values, the step
+    # outputs they come from or, outside the Key Vault step, the vault secrets.
+    for hit in [*SIGNING_NAME.finditer(rest), *KEYSTORE_OUTPUTS.finditer(rest)]:
+        ln = rest[rest.rfind("\n", 0, hit.start()) + 1:].split("\n", 1)[0]
+        fail(f"android.yml: the signing values are for step '{SIGN_STEP}' only, but another line names one: "
+             f"`{ln.strip()[:120]}` (MR-2951)")
+    if VAULT_NAME.search(rest.replace(vault, "", 1)):
+        fail(f"android.yml: only step '{VAULT_STEP}' may read the signing secrets from Key Vault (MR-2951)")
 
 # -- One certificate pin expiry gate (MR-1669) -----------------------------------
 # Two copies once drifted: android-ci.yml's moved to the script while the release
@@ -209,5 +329,6 @@ if failures:
     sys.exit(1)
 print("check_release_workflow_gates: Go pinned to", pin, "in", ", ".join(APPLE_WORKFLOWS) + ";",
       "uploads gated on tests; hashed pip where the ASC key is; F-Droid and draft-release consistent;",
+      "the signing values in one step of android.yml;",
       "one pin expiry gate in", ", ".join(sorted(pin_gates)) + ";",
       "Apple CI and CodeQL Swift start on every pull request")

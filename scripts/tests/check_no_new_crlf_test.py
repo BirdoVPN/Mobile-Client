@@ -7,7 +7,8 @@ into a Swift or Kotlin file (*.swift, *.kt, or a Kotlin script such as
 build.gradle.kts) that is not on the allow-list and must fail; the fixture tree
 it starts from (LF Swift and Kotlin, CRLF in file types the guard does not
 cover, CRLF in allow-listed files) must pass. The fixtures are written
-here at run time, so no CRLF file is ever committed for them.
+here at run time, as small git checkouts, so no CRLF file is ever committed for
+them. Outside a checkout the guard must stop without opening a file.
 Run: python3 scripts/tests/check_no_new_crlf_test.py
 """
 from __future__ import annotations
@@ -17,9 +18,18 @@ import importlib.util
 import io
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+# Git tells its hooks which repository they run in with these variables. With
+# one of them set, the `git init` and `git add` below write into that repository
+# instead of the fixture. So they go before anything here, or the guard itself,
+# runs git.
+for _name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"):
+    os.environ.pop(_name, None)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _spec = importlib.util.spec_from_file_location(
@@ -59,11 +69,24 @@ def crlf(data: bytes) -> bytes:
     return data.replace(b"\n", b"\r\n")
 
 
+def git(folder: str, *args: str) -> str:
+    """git in a fixture, with the cleaned environment of the top of this file and no personal git settings."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    return subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, encoding="utf-8",
+                          env=env).stdout
+
+
 class GuardTest(unittest.TestCase):
+    def make_checkout(self, folder: str) -> None:
+        git(folder, "init", "-q")
+        top = git(folder, "rev-parse", "--show-toplevel").strip()
+        self.assertTrue(os.path.samefile(top, folder), f"git works on {top}, not on the fixture: stopped before git add")
+
     def run_guard(self, changes: dict[str, bytes | None]) -> tuple[int, str]:
         files = dict(CLEAN)
         files.update(changes)
         with tempfile.TemporaryDirectory() as tmp:
+            self.make_checkout(tmp)
             for path, content in files.items():
                 if content is None:
                     continue
@@ -71,6 +94,7 @@ class GuardTest(unittest.TestCase):
                 os.makedirs(os.path.dirname(full), exist_ok=True)
                 with open(full, "wb") as f:
                     f.write(content)
+            git(tmp, "-c", "core.autocrlf=false", "add", "--all", "--force")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = guard.main(["--root", tmp])
@@ -145,6 +169,43 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(guard.allowed(), set(guard.ALLOWED_UNTIL_PRS_LAND))
         for path in NORMALISED:
             self.assertNotIn(path, guard.allowed(), f"{path} was normalised by MR-2812 and must stay LF")
+
+    def test_outside_a_checkout_it_stops_and_opens_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "plain")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "Plain.swift"), "wb") as f:
+                f.write(crlf(SWIFT_LF))
+            out, err = io.StringIO(), io.StringIO()
+            # The ceiling: a checkout that happens to hold the temp folder does not count.
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": os.path.realpath(tmp)}), \
+                    mock.patch.object(guard, "open", create=True) as opened, \
+                    mock.patch.object(guard, "check") as checked, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = guard.main(["--root", folder])
+            self.assertEqual(rc, 2, out.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+            self.assertIn("is not in a git checkout, so no file was read", err.getvalue())
+            opened.assert_not_called()
+            checked.assert_not_called()
+
+    def test_from_a_folder_inside_the_checkout_only_its_tracked_files_are_read_and_all_of_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_checkout(tmp)
+            os.makedirs(os.path.join(tmp, "docs"))
+            for path, content in (("Top.swift", crlf(SWIFT_LF)), ("docs/notes.md", b"nothing here\n")):
+                with open(os.path.join(tmp, path), "wb") as f:
+                    f.write(content)
+            git(tmp, "-c", "core.autocrlf=false", "add", "--all", "--force")
+            with open(os.path.join(tmp, "docs", "Untracked.swift"), "wb") as f:
+                f.write(crlf(SWIFT_LF))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = guard.main(["--root", os.path.join(tmp, "docs")])
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertEqual(out.getvalue().count("::error"), 1, out.getvalue())
+            self.assertIn("file=Top.swift,line=1", out.getvalue())
 
     def test_this_repository_passes(self):
         # The real tree, read from git's index the way CI reads it.

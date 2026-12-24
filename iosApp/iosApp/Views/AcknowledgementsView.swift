@@ -20,6 +20,12 @@ import SwiftUI
 struct AcknowledgementsView: View {
     @Environment(\.dismiss) private var dismiss
 
+    /// How far the licence text grows: to more than twice its default size. Its
+    /// longest words have 16 characters ("acknowledgements", "MERCHANTABILITY,"),
+    /// and at this size they fit on the narrowest phone (320 pt). At AX5 they
+    /// broke inside the word (MR-3102).
+    static let largestText: CGFloat = 28
+
     /// Paragraphs rather than one Text, so the long licence texts render lazily.
     @State private var paragraphs: [String] = []
 
@@ -43,7 +49,7 @@ struct AcknowledgementsView: View {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         ForEach(paragraphs.indices, id: \.self) { index in
                             Text(paragraphs[index])
-                                .birdoFont(12, design: .monospaced)
+                                .birdoFont(12, design: .monospaced, max: Self.largestText)
                                 .foregroundStyle(BirdoTheme.onSurfaceMuted)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
@@ -85,7 +91,7 @@ struct AcknowledgementsView: View {
                 .buttonStyle(PressScaleButtonStyle())
                 .accessibilityLabel("Back")
 
-                Text("Acknowledgements")
+                WholeWordText("Acknowledgements")
                     .birdoFont(17, weight: .semibold)
                     .foregroundStyle(BirdoTheme.onSurface)
                     .accessibilityAddTraits(.isHeader)
@@ -94,6 +100,10 @@ struct AcknowledgementsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: Back clear of the iPad's window buttons, and the row in
+            // the text's column, as VPN Settings does.
+            .windowControlsClearance()
+            .adaptiveColumn()
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)

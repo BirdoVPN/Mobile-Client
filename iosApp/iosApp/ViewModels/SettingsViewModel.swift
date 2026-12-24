@@ -275,6 +275,9 @@ final class SettingsViewModel: ObservableObject {
     func confirmDisableKillSwitch() {
         showKillSwitchDisableConfirm = false
         commitKillSwitch(false)
+        // From now on nothing dials a dropped tunnel again. The notification
+        // that says so needs the user's permission.
+        TunnelEndNoticePermission.ask()
     }
 
     func cancelDisableKillSwitch() {

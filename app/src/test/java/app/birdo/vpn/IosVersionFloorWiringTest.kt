@@ -154,8 +154,26 @@ class IosVersionFloorWiringTest {
             "host == \"apps.apple.com\"" in advisory && "url.scheme?.lowercased() == \"https\"" in advisory,
         )
         assertTrue(
-            "storeURL may only open THIS app's App Store page (id6670361940)",
-            "Self.isOwnAppStorePage(url)" in advisory && "static let appStoreId = \"6670361940\"" in advisory,
+            "storeURL may only open THIS app's App Store page (id6762492199)",
+            "Self.isOwnAppStorePage(url)" in advisory && "static let appStoreId = \"6762492199\"" in advisory,
+        )
+    }
+
+    /**
+     * The number that stood here first belonged to no app. The tests held the same wrong number, so nothing
+     * failed. A test here cannot ask Apple; it holds the number in one place of the app and tells whoever
+     * changes it where the right one comes from.
+     */
+    @Test
+    fun `the App Store number stands in one place and is the one Apple gives for this app`() {
+        val code = source("iosApp/iosApp/Services/ClientUpdateAdvisory.swift").lineSequence()
+            .filterNot { it.trimStart().startsWith("//") }
+            .joinToString("\n")
+        assertEquals(
+            "take the number from trackId in Apple's public lookup for the bundle id app.birdo.vpn, " +
+                "not from memory",
+            listOf("6762492199"),
+            Regex("""\d{9,}""").findAll(code).map { it.value }.toList(),
         )
     }
 

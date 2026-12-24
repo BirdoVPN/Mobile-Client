@@ -278,11 +278,6 @@
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_system">System</string>
-    <!-- Crash reports: one short line under the Settings toggle, the owner's
-         wording (2026-11-07), the same on Desktop. The full opt-in disclosure
-         is on the consent screen: consent_crash_reports_desc. -->
-    <string name="settings_crash_reports">Crash Reports</string>
-    <string name="settings_crash_reports_desc">Sends crash and error reports to Sentry. Off by default.</string>
     <!-- Port forwarding -->
     <string name="port_forward_title">Port Forwarding</string>
     <string name="port_forward_info">Forward external ports on your VPN server to a local port on your device. Useful for hosting services behind the VPN.</string>
@@ -315,7 +310,7 @@
     <string name="subscription_badge_active">ACTIVE</string>
     <string name="subscription_badge_inactive">INACTIVE</string>
     <string name="subscription_metric_devices">Devices</string>
-    <string name="subscription_metric_bandwidth">Bandwidth</string>
+    <string name="subscription_metric_data">Data</string>
     <string name="subscription_metric_premium">Premium</string>
     <string name="subscription_unlimited">Unlimited</string>
     <string name="subscription_popular">POPULAR</string>
@@ -379,16 +374,6 @@
     <string name="consent_no_logs_desc">Our VPN servers don\'t record the sites you visit, your DNS queries or your traffic. While you\'re connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. We also count your data use per billing period.</string>
     <string name="consent_minimal_data_title">What Your Account Holds</string>
     <string name="consent_minimal_data_desc">Your email (or anonymous account number), plan, the devices you add, and your usage totals. Full list: birdo.app/privacy.</string>
-    <!-- OPT-IN, off by default: the switch next to this text starts unticked,
-         and BirdoApp starts Sentry only if the user ticks it here or in
-         Settings. Wording: REMEDIATION-DECISIONS §1.3 / §1.5 (audit
-         2026-09-29; second-pass #7, option A: FaultReporter's non-fatal
-         connect / kill-switch / stealth / PQ / DNS fault events are disclosed,
-         not dropped). Do not reintroduce "anonymous", "no personal data" or
-         "only" — a report carries device model and OS version, which are
-         personal data. -->
-    <string name="consent_crash_reports_title">Crash Reports (optional)</string>
-    <string name="consent_crash_reports_desc">Off by default. If you turn this on, the app sends crash and error reports to Sentry so we can fix bugs: crashes, and errors when an app feature such as connecting or the kill switch fails, with the app and OS version and device model. No account details, IP address or browsing data. Change it any time in Settings.</string>
     <string name="consent_no_data_sales_title">No Data Sales</string>
     <string name="consent_no_data_sales_desc">Your data is never sold, shared with advertisers, or used for profiling.</string>
     <string name="consent_read_privacy_policy">Read the full Privacy Policy</string>
@@ -533,7 +518,10 @@
          nothing else; never describe it as protection. -->
     <string name="settings_hide_app_contents">Hide App Contents</string>
     <string name="settings_dns_invalid">Enter a valid IP address</string>
-    <string name="settings_reset_notice">Your VPN settings were reset to safe defaults because they could not be verified. Check your kill switch, DNS and split tunneling choices.</string>
+    <!-- Shown once after a reset, wherever the app opens. It names every setting SettingsHmac.resetToSafeDefaults changes that a user can see (MR-1007). -->
+    <string name="settings_reset_title">Your VPN settings were reset</string>
+    <string name="settings_reset_notice">Your saved VPN settings could not be verified, so they are back to safe defaults. Kill Switch and Quantum Protection are on. Stealth Mode, Multi-Hop, Custom DNS Servers, Split Tunneling, Local Network Sharing and Hide App Contents are off, and the WireGuard MTU is automatic. Check your choices in Settings.</string>
+    <string name="settings_reset_ack">OK</string>
     <!-- A warning, so it stays when the other descriptions went (owner 2026-11-07). -->
     <string name="vpn_settings_local_network_desc">While on, devices on your local network can reach this device.</string>
     <string name="split_tunnel_no_match">No apps match \"%1$s\"</string>
@@ -627,6 +615,13 @@
     <string name="data_gb">%1$s GB</string>
     <string name="data_gb_per_month">%1$s GB / month</string>
     <string name="unlimited_data">Unlimited data</string>
+    <!-- MR-3029: no text says "unlimited" without its terms, in the website's
+         words (birdo-web lib/plans.ts, unlimitedQualifier). %d is the account's
+         own device limit. UnlimitedDataNoteTest holds this. -->
+    <plurals name="fair_use_note">
+        <item quantity="one">Fair use; up to %d device; some ports blocked (see Terms)</item>
+        <item quantity="other">Fair use; up to %d devices; some ports blocked (see Terms)</item>
+    </plurals>
     <!-- Plan titles in prose (Profile, Limit): the plan's name, never its slug. -->
     <string name="plan_title_free">Free plan</string>
     <string name="plan_title_operative">Operative plan</string>
@@ -656,12 +651,15 @@
         <item quantity="other">%d device connections</item>
     </plurals>
     <plurals name="subscription_feature_monthly_data">
-        <item quantity="one">%d GB monthly bandwidth</item>
-        <item quantity="other">%d GB monthly bandwidth</item>
+        <item quantity="one">%d GB of data a month</item>
+        <item quantity="other">%d GB of data a month</item>
     </plurals>
     <string name="subscription_feature_core_locations">Core server locations</string>
     <string name="subscription_feature_all_locations">All server locations</string>
-    <string name="subscription_feature_unlimited_bandwidth">Unlimited bandwidth</string>
+    <plurals name="subscription_feature_unlimited_data">
+        <item quantity="one">Unlimited data (fair use; up to %d device; some ports blocked, see Terms)</item>
+        <item quantity="other">Unlimited data (fair use; up to %d devices; some ports blocked, see Terms)</item>
+    </plurals>
     <string name="subscription_feature_wireguard">WireGuard® encryption</string>
     <string name="subscription_feature_post_quantum">Post-quantum key exchange</string>
     <string name="subscription_feature_kill_switch">Kill Switch</string>
@@ -686,6 +684,13 @@
     <string name="profile_renews">Renews %1$s</string>
     <!-- Cancelled or expiring: the date is when access ENDS, never "Renews". -->
     <string name="profile_access_until">Access until %1$s</string>
+    <!-- A plan from the website that neither renews nor was cancelled, such as one with a failed payment. -->
+    <string name="profile_expires">Expires %1$s</string>
+    <!-- The date is the next charge. The credit (vouchers, referral rewards, grants) runs after the paid period. -->
+    <plurals name="profile_renews_then_credit">
+        <item quantity="one">Renews %1$s, then %2$d day of credit</item>
+        <item quantity="other">Renews %1$s, then %2$d days of credit</item>
+    </plurals>
     <!-- Canonical vocabulary: the free plan, never "Free tier". -->
     <string name="profile_free_plan_upsell">Free plan — upgrade for premium</string>
     <plurals name="profile_devices">
@@ -725,10 +730,14 @@
     <string name="limit_counting_note">Counts uploads and downloads · Updates about every minute</string>
     <string name="limit_upsell_almost_out">You\'re almost out of data</string>
     <string name="limit_upsell_need_more">Need more data?</string>
-    <string name="limit_upsell_body">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server.</string>
-    <string name="limit_upsell_cta">Upgrade for unlimited</string>
+    <!-- %2$d is the device limit the Operative plan card sells. -->
+    <plurals name="limit_upsell_body">
+        <item quantity="one">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to %2$d device; some ports blocked, see Terms).</item>
+        <item quantity="other">Free accounts include %1$s GB per month. Upgrade to Operative for unlimited data on every server (fair use; up to %2$d devices; some ports blocked, see Terms).</item>
+    </plurals>
+    <string name="limit_upsell_cta">View plans</string>
     <string name="limit_gauge_of_used">of %1$s GB used</string>
-    <string name="limit_unlimited_body">Your plan has no data cap — use as much as you like.</string>
+    <string name="limit_unlimited_body">Your plan has no monthly data cap.</string>
 
     <!-- Login: the 2FA field's placeholder. -->
     <string name="login_2fa_placeholder">000000 or backup code</string>
