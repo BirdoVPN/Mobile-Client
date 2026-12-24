@@ -415,7 +415,8 @@ final class VpnViewModel: ObservableObject {
     /// deletion and (MR-2624) a live switch of the user's own.
     private var relayRetryGeneration = 0
     /// MR-2212: Home's "Trying another server…" / "Checking the connection…"
-    /// (`RelayRecovery`). Never a reason to dial or not; only what is shown.
+    /// (`RelayRecovery`). Never a reason to dial or not; only what is shown,
+    /// and how long iOS is asked to let the app run (`isRedialling`).
     @Published private(set) var relayRecovery: RelayRecovery?
     /// MR-2493 (design §3.2 step 4): the one tap Home offers beside `error`
     /// after a location the user picked did not answer and no relay in its
@@ -3093,6 +3094,7 @@ final class VpnViewModel: ObservableObject {
         relayRecovery = .reconnecting
         setActiveKeyId(nil)
         isTearingDownForRedial = true
+        keepRunningUntilRedialled()
         vpnManager.disconnect()
         Task { [weak self] in
             await self?.awaitTeardown()
@@ -3193,6 +3195,7 @@ final class VpnViewModel: ObservableObject {
         relayRecovery = .tryingAnotherServer
         setActiveKeyId(nil)
         isTearingDownForRedial = true
+        keepRunningUntilRedialled()
         vpnManager.disconnect()
         Task { [weak self] in
             await self?.awaitTeardown()
@@ -3209,6 +3212,24 @@ final class VpnViewModel: ObservableObject {
             self.selectionOrigin = origin
             self.connect(userInitiated: false)
         }
+    }
+
+    /// The two paths above stop the tunnel, and only this app dials it again.
+    /// iOS lets the app run on until that is done, should the user leave it
+    /// meanwhile (`BackgroundTime`). It covers this one dial, not a second one
+    /// on another server after it.
+    private func keepRunningUntilRedialled() {
+        let time = BackgroundTime(begin: SystemBackgroundTime.begin, end: SystemBackgroundTime.end)
+        Task { [weak self] in
+            await time.hold(while: { [weak self] in self?.isRedialling ?? false },
+                            pause: { try? await Task.sleep(for: .seconds(1)) })
+        }
+    }
+
+    /// From the stop to the new tunnel's first bytes, which arm the kill switch
+    /// in the same step, or to the dial's failure: `relayRecovery` ends with either.
+    private var isRedialling: Bool {
+        isTearingDownForRedial || isConnecting || relayRecovery != nil
     }
 
     // MARK: - MR-2525: the heartbeat's rebuild and move, in place
