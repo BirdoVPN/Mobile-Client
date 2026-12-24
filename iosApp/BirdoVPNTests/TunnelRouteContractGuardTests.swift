@@ -1,7 +1,7 @@
 import XCTest
 
-/// MR-953 F1 (MR-2339): the heartbeat's call sites, which this bundle cannot
-/// compile.
+/// MR-953 F1 (MR-2339) and F3: the heartbeat's call sites and the IPv6
+/// placeholder's, which this bundle cannot compile.
 ///
 /// The PacketTunnel extension (NetworkExtension) is not linked into this
 /// un-hosted bundle, so the heartbeat's helpers are tested directly
@@ -10,8 +10,9 @@ import XCTest
 /// of the provider that drops a call site fails here instead of shipping
 /// quietly.
 ///
-/// The F1 part of #621, recut on top of #605 (MR-1622/MR-1623). F2 and F3 are
-/// #658's and F4 is #707's; their guards travel with them.
+/// The F1 part of #621, recut on top of #605 (MR-1622/MR-1623), and its guard
+/// for F3 (MR-3019; the placeholder itself came with #658). F2 is in
+/// KillSwitchProfileTests and F4 in TunnelSettingsApplyWiringTests.
 final class TunnelRouteContractGuardTests: XCTestCase {
 
     /// iosApp/, from this file's own path (iosApp/BirdoVPNTests/...).
@@ -63,6 +64,18 @@ final class TunnelRouteContractGuardTests: XCTestCase {
         let rest = try after(label, in: text, file: file, line: line)
         guard let next = rest.range(of: "case .") else { return rest }
         return String(rest[..<next.lowerBound])
+    }
+
+    // MARK: F3, local patch 6
+
+    func testTheGeneratorGivesAV4OnlyTunnelThePlaceholder() throws {
+        let generator = try code("Vendor/wireguard-apple/Sources/WireGuardKit/PacketTunnelSettingsGenerator.swift")
+        XCTAssertTrue(generator.contains("TunnelIPv6Blackhole.addressesToAdd(tunnelHasIPv6Address: !ipv6Addresses.isEmpty"),
+                      "the placeholder decision must see the interface's own IPv6 addresses")
+        XCTAssertTrue(generator.contains("ipv6RoutedIntoTunnel: !ipv6IncludedRoutes.isEmpty"))
+        XCTAssertTrue(generator.contains("ipv6Addresses.append(NEIPv6Route(destinationAddress: placeholder.address"))
+        XCTAssertTrue(generator.contains("NEIPv6Settings(addresses: ipv6Addresses.map"),
+                      "the NEIPv6Settings must be built from the list the placeholder was added to")
     }
 
     // MARK: F1

@@ -44,7 +44,9 @@ reported. Nothing changed here.
 | AllowedIPs to `includedRoutes` | WireGuardKit `PacketTunnelSettingsGenerator.includedRoutes` (`PacketTunnelSettingsGenerator.swift:148-170`, vendored) | The interface addresses are masked (`maskedAddress()`, `:154`, `:158`), but each peer AllowedIP becomes a route exactly as written (`:164-170`). Until this PR, `10.0.0.1/8` reached `NEIPv4Route` with its host bits. Now `TunnelRoutes` clears them first. WireGuard masks AllowedIPs itself, so the tunnel carries the same prefix. | `TunnelRoutesTests.testHostBitsAreCleared`, `testEveryRouteIsANetworkAddress` |
 | Apply the settings | `WireGuardAdapter.setNetworkSettings` (vendored, local patch 5), on start, update and resume | An error from `setTunnelNetworkSettings` throws `.setNetworkSettings`. `adapter.start` then completes with that error and `PacketTunnelProvider` fails `startTunnel` with `TunnelError.adapterFailed`, so the system reports the start failed, not Connected. No answer at all is asked once more, then fails the same way (MR-953 F4, `TunnelSettingsApply`); a start that fails so is charged to the circuit breaker like a dead tunnel (MR-2829, `TunnelStartCharge`). A resume after a path change that cannot apply them is retried, then treated as a dead tunnel (`TunnelResumeWatchdog`). | `TunnelSettingsApplyTests`, `TunnelResumeWatchdogTests`, `TunnelStartChargeTests`, `TunnelSettingsApplyWiringTests`; guard: `MobileMiscRowsGuardTest` pins the provider's error completion |
 | "Protected" | MR-974: only after a handshake is proven on the session (`TunnelProof`) | — | `TunnelProofTests` |
-| Kill switch | `includeAllNetworks` + `enforceRoutes` (`KillSwitchProfile.swift`) | With the kill switch on, the system routes everything into the tunnel whatever `includedRoutes` says, and drops what cannot go through it. | `KillSwitchProfileTests` |
+| Kill switch | `includeAllNetworks` (`KillSwitchProfile.swift`) | With the kill switch on, the system routes everything into the tunnel whatever `includedRoutes` says, and drops what cannot go through it. | `KillSwitchProfileTests` |
+| Route precedence | `enforceRoutes`, always on (`KillSwitchProfile.swift`, MR-953 F2) | The tunnel's routes take precedence over a more specific local or DHCP-pushed route. It routes; it blocks nothing while the tunnel is down. | `KillSwitchProfileTests` (every combination of kill switch and Local Network Sharing) |
+| IPv6 on a v4-only node | WireGuardKit `PacketTunnelSettingsGenerator.generateNetworkSettings` (vendored, local patch 6, MR-953 F3) | With no IPv6 address from the node, the tunnel gets a placeholder address (`TunnelIPv6Blackhole`), so `::/0` goes into an addressed interface and IPv6 is dropped inside the tunnel. | `TunnelIPv6BlackholeTests`, `PacketTunnelSettingsGeneratorTests`; guard: `TunnelRouteContractGuardTests` |
 
 ### The settings timeout (MR-953 F4), fixed
 
@@ -75,6 +77,24 @@ still waiting out the settings. A re-dial that comes up and proves a handshake
 spends the trip: the extension clears it, so the app does not stop that working
 tunnel (`TunnelCircuitBreaker.handshakeSpendsTrip`). A trip whose cooldown has
 lapsed is spent too, and the next failure starts a fresh streak.
+
+### Route precedence (MR-953 F2) and IPv6 on a v4-only node (MR-953 F3), fixed
+
+`enforceRoutes` used to follow the kill switch. With the kill switch off, a
+route pushed by the local network (DHCP option 121) could win over the tunnel's
+default route, and Local Network Sharing OFF was not delivered: the system
+honours `excludeLocalNetworks` only next to `enforceRoutes` or
+`includeAllNetworks`. Now `enforceRoutes` is always on, and Local Network
+Sharing decides `excludeLocalNetworks` alone (`KillSwitchProfileFlags`).
+
+On a node that assigns no IPv6 address, the tunnel had no IPv6 address either
+while `::/0` was routed into it, and nothing showed that the system installs a
+route into such an interface. The placeholder address makes it explicit. A node
+that assigns IPv6 keeps exactly what it assigned.
+
+Both device checks are still owed: a network that pushes an option 121 route,
+and native IPv6 on a dual-stack network with a v4-only node, each with the kill
+switch off.
 
 ### Excluded routes
 

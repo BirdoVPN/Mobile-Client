@@ -10,10 +10,10 @@ import UIKit
 ///     `.preferredColorScheme(.dark)`), so its Light and System options
 ///     changed nothing. They are removed rather than kept as dead choices; a
 ///     theme control returns with a light palette, if one is ever built.
-///   - No Notifications toggle (MR-1615). The iOS app posts no notifications
-///     at all (it never imports UserNotifications), so the toggle switched
-///     nothing. Show IP Address and Show Server Location are absent for the
-///     same reason: they detail notifications that do not exist.
+///   - No Notifications toggle (MR-1615). The app has one notification, the
+///     VPN that ended by itself with nothing to dial it again
+///     (`TunnelEndNotice`), and iOS's own page for the app turns it on and off.
+///     Show IP Address and Show Server Location are absent: it names neither.
 ///   - "Notification Settings" deep-links to the app's page in the system
 ///     Settings app, which is a destination, not a display preference.
 ///   - Split Tunneling: per-app VPN is MDM-only on iOS, so the section is
@@ -123,7 +123,7 @@ struct SettingsView: View {
             // Android's copy minus its trailing "Always-on VPN" sentence
             // (Android-only system setting; an iOS-equivalent clause is
             // pending owner review — spec-secondary-screens warning 4).
-            message: "If the VPN drops while the kill switch is off, your apps fall back to your normal, unencrypted connection and can expose your real IP address and DNS queries until it reconnects. For the strongest protection, keep it on.",
+            message: "If the VPN drops while the kill switch is off, your apps fall back to your normal, unencrypted connection and can expose your real IP address and DNS queries until you connect again. For the strongest protection, keep it on.",
             confirmLabel: "Turn off anyway",
             onConfirm: { settingsVM.confirmDisableKillSwitch() },
             onCancel: { settingsVM.cancelDisableKillSwitch() }

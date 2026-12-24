@@ -90,7 +90,8 @@ final class VpnViewModel: ObservableObject {
     /// Review of #634: the "hasn't answered yet" the handshake arm put on the
     /// banner when an armed session stayed fail-closed. Cleared once a
     /// session proves a handshake (`noteHandshake`), so a session that
-    /// answers after the window does not sit under it while "Protected".
+    /// answers after the window does not sit under it while "Protected", and
+    /// when the session ends (`resetSessionState`).
     private var failClosedNotice: String?
 
     /// MR-1620 / MR-1621: the single named state behind the status pill and the
@@ -431,7 +432,8 @@ final class VpnViewModel: ObservableObject {
 
     /// REBUILD (#351): a live rebuild's revert has put the OLD peer back on the
     /// RUNNING session and the `.connected` that restore raises has not been
-    /// consumed yet.
+    /// consumed yet. Holds the session's on-demand rule as it was read before
+    /// the restore started; nil when no restored peer is awaited.
     ///
     /// Consumed by `handleStatusChange(.connected)` — the transition itself, so
     /// exactly one arm can inherit it — and dropped on `.disconnected` /
@@ -440,7 +442,12 @@ final class VpnViewModel: ObservableObject {
     /// arm treated a restored peer as a fresh dial and could tear down — and
     /// disarm — a session that had been protected the whole time. The decision
     /// itself is `HandshakeArm.noHandshakeOutcome`.
-    private var revertRestoredPeerAwaitingConnected = false
+    private var restoredRuleAwaitingConnected: OnDemandRuleReading?
+
+    /// The on-demand rule as the VPN profile holds it now.
+    private var onDemandRule: OnDemandRuleReading {
+        OnDemandRuleReading(redialsOnDrop: vpnManager.killSwitchState?.redialsOnDrop)
+    }
 
     /// MR-1948: the earliest the launch auto-connect may ask `/connect` again,
     /// after the server refused a dial with a RETRYABLE 503
@@ -1126,8 +1133,8 @@ final class VpnViewModel: ObservableObject {
     /// - Parameters:
     ///   - ruleAlreadyArmed: the session under this `.connected` already has
     ///     its on-demand rule armed (`HandshakeArm.ruleAlreadyArmed`): the OLD
-    ///     peer a live rebuild's revert put back on the RUNNING session (#351),
-    ///     the end of a reassert, or the system's re-dial of a drop. Not a fresh
+    ///     peer a live rebuild's revert put back on the RUNNING session (#351)
+    ///     under that rule, the end of a reassert, or the system's re-dial of a drop. Not a fresh
     ///     dial, so the no-handshake exit must fail CLOSED: the extension's
     ///     liveness check, the armed rule's re-dial and then the circuit breaker
     ///     are the recovery, exactly as for `LiveRebuildFollowUp.stayFailedClosed`.
@@ -1224,7 +1231,7 @@ final class VpnViewModel: ObservableObject {
 
         case .keepSessionFailClosed:
             // #351. This is the OLD peer a revert put back on a session that
-            // never dropped and whose on-demand rule is armed right now. The
+            // never dropped and whose on-demand rule counts as armed. The
             // teardown below would disarm that rule, stop the tunnel and DELETE
             // the key the user is still riding — a fail-OPEN at the end of the
             // one path that exists to fail closed. Keep everything and say so:
@@ -1237,11 +1244,9 @@ final class VpnViewModel: ObservableObject {
             // armed at this `.connected` (a reassert's end, the system's
             // re-dial of a drop), not only a restored peer.
             debugLog("[VpnViewModel] armed session has not handshaked — staying fail-closed under the armed rule")
-            let notice = peerWasRestoredInPlace
-                ? "Your previous location hasn't answered yet. Traffic stays blocked "
-                    + "until Birdo recovers the connection — or tap Disconnect."
-                : "This connection hasn't answered yet. Traffic stays blocked "
-                    + "until Birdo recovers it — or tap Disconnect."
+            // The words follow the rule as it stands now, not as the window began.
+            let notice = HandshakeArm.unansweredNotice(peerWasRestoredInPlace: peerWasRestoredInPlace,
+                                                       rule: onDemandRule)
             error = notice
             // Review of #634: recorded, as the drop's error is, so the session
             // answering after the window clears it (`noteHandshake`).
@@ -1688,18 +1693,18 @@ final class VpnViewModel: ObservableObject {
             // arm — the arm runs in its own Task and a second `.connected` for
             // the same session would otherwise inherit the same marker. Read
             // and cleared in one main-actor step, so exactly one arm can see it.
-            let peerWasRestoredInPlace = revertRestoredPeerAwaitingConnected
-            revertRestoredPeerAwaitingConnected = false
+            let restoredRule = restoredRuleAwaitingConnected
+            restoredRuleAwaitingConnected = nil
             // Review of #634: a session whose on-demand rule is ALREADY armed
-            // here (a reassert's end, the system's re-dial of a drop, a restored
-            // peer) must never reach the fresh-dial fail-open. `redialsOnDrop`
+            // here (a reassert's end, the system's re-dial of a drop, a peer
+            // restored under it) must never reach the fresh-dial fail-open. `redialsOnDrop`
             // is the profile as it stood at this transition: the app's own
             // connect saved it with on-demand OFF.
-            let ruleAlreadyArmed = HandshakeArm.ruleAlreadyArmed(peerWasRestoredInPlace: peerWasRestoredInPlace,
+            let ruleAlreadyArmed = HandshakeArm.ruleAlreadyArmed(restoredRule: restoredRule,
                                                                  onDemandRuleArmed: redialsOnDrop)
             Task { [weak self] in
                 await self?.armKillSwitchAfterHandshake(ruleAlreadyArmed: ruleAlreadyArmed,
-                                                        peerWasRestoredInPlace: peerWasRestoredInPlace)
+                                                        peerWasRestoredInPlace: restoredRule != nil)
             }
             startStatsTimer()
             startHeartbeat()
@@ -1757,7 +1762,7 @@ final class VpnViewModel: ObservableObject {
             // ever suppresses a fail-OPEN — but it would leave a genuinely dead
             // fresh tunnel blocking until the breaker trips, and a flag that
             // outlives the thing it describes is how these fixes rot.
-            revertRestoredPeerAwaitingConnected = false
+            restoredRuleAwaitingConnected = nil
             // `activeKeyId` deliberately survives here: a transient OS drop
             // (network change with the kill switch re-dialling) resumes the
             // SAME server-side session, and a settings blip passes through
@@ -1788,7 +1793,7 @@ final class VpnViewModel: ObservableObject {
         // `isTearingDownForRedial` is deliberately NOT cleared here — this runs
         // from `disconnect()`, which a user can tap INSIDE the teardown window,
         // and clearing it there would re-open the double-dial gap it closes.
-        revertRestoredPeerAwaitingConnected = false
+        restoredRuleAwaitingConnected = nil
         deviceNotice = nil
         isConnected = false
         isConnecting = false
@@ -1797,7 +1802,12 @@ final class VpnViewModel: ObservableObject {
         // and a kept settings change is the next dial's to read.
         updateReconnect { $0.stop() }
         reapplyQueued = false
-        failClosedNotice = nil
+        // The notice spoke of this session. Only the notice itself goes, never
+        // a later message.
+        if let notice = failClosedNotice {
+            failClosedNotice = nil
+            if error == notice { error = nil }
+        }
         resetHandshakeProof()
         quantumActive = false
         connectedSince = nil
@@ -2135,12 +2145,16 @@ final class VpnViewModel: ObservableObject {
             // `restoreProfile` can have the `.reasserting -> .connected` it
             // provokes delivered while it is still awaiting: handleStatusChange
             // has to already know that peer was PUT BACK, not freshly dialled.
-            // Monotonic (`if`, never `=`): `.revertToOld` recurses into
+            // Monotonic (`if`, never a plain `=`): `.revertToOld` recurses into
             // `.revertFailed` -> `.stayFailedClosed`, and a failed restore must
             // not clear a marker the attempt earned. Only the end of the
             // session clears it (handleStatusChange, resetSessionState).
+            //
+            // The marker is the session's on-demand rule, read HERE for the
+            // same reason: before the restore starts. A rebuild never changes
+            // the rule, so it is what the session had.
             if HandshakeArm.restoresPeerInPlace(followUp) {
-                revertRestoredPeerAwaitingConnected = true
+                restoredRuleAwaitingConnected = onDemandRule
             }
             // MR-2373 (review of #674, L2): DERIVED from the table as well.
             // Every ending that leaves the NEW peer as the session (a commit,
@@ -2173,6 +2187,9 @@ final class VpnViewModel: ObservableObject {
                 case .single(let server):
                     activeMultiHop = nil
                     connectedServerId = server.id
+                    // MR-2212: where the probe goes should this peer fall
+                    // silent later, as in `commitRedial`.
+                    lastDialRelayHost = ctx.newConfig?.serverAddress
                 case .multiHop(let entry, let exit):
                     activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: ctx.confirmedRoute ?? "")
                     connectedServerId = entry.id
@@ -2232,8 +2249,8 @@ final class VpnViewModel: ObservableObject {
                 // `.reasserting → .connected` the extension's `adapter.update`
                 // raises can be delivered while `restoreProfile` is still
                 // awaiting, and `handleStatusChange` has to already know that
-                // the peer under that `.connected` is one this client PUT BACK
-                // on a session whose rule has been armed throughout — not a
+                // the peer under that `.connected` is one this client PUT BACK,
+                // and what the session's rule was — not a
                 // fresh dial. Without it the generic arm probed the restored
                 // OLD peer for 15 s and, if it had not re-handshaked (old node
                 // down, or the server sweeper's retire-old race), called
@@ -2294,6 +2311,12 @@ final class VpnViewModel: ObservableObject {
                 return false
 
             case .handOffToOnDemandRedial:
+                // Only an armed rule dials the session back. Without one it has
+                // ended: so do the flags, and a drop that gave no reason gets one.
+                guard onDemandRule.countsAsArmed else {
+                    if error == nil { error = HandshakeArm.connectionEndedNotice }
+                    return false
+                }
                 // The OS is re-dialling the persisted NEW profile under the
                 // still-armed rule; `.connected` (or the watchdog) owns the flags.
                 Task { [weak self] in await self?.clearRebuildFlagsIfStalled() }
@@ -2306,8 +2329,8 @@ final class VpnViewModel: ObservableObject {
                 // profile, and if that never comes up the breaker trips and
                 // `checkCircuitBreaker` performs the user-visible fail-open —
                 // the same recovery every dead tunnel already has.
-                // MR-974: nothing here is proven any more — the message says
-                // traffic is blocked. If a peer under the session does still
+                // MR-974: nothing here is proven any more, and the message says
+                // what holds. If a peer under the session does still
                 // answer, its next inbound bytes prove it again.
                 resetHandshakeProof()
                 if persistedProfileIsOld {
@@ -2319,8 +2342,11 @@ final class VpnViewModel: ObservableObject {
                 } else if let newId = ctx.newConfig?.keyId {
                     setActiveKeyId(newId)
                 }
-                error = "That server didn't answer and the tunnel couldn't be switched back. "
-                    + "Traffic stays blocked until Birdo recovers the connection — or tap Disconnect."
+                // Recorded, as the arm's own notice is: the session answering
+                // (`noteHandshake`) or ending (`resetSessionState`) clears it.
+                let notice = HandshakeArm.revertFailedNotice(rule: onDemandRule, sessionUp: isConnected || isConnecting)
+                error = notice
+                failClosedNotice = notice
                 return false
             }
         }
@@ -3353,6 +3379,8 @@ final class VpnViewModel: ObservableObject {
     private func noteHandshake(rx: Int64, sampledIn session: Int) {
         if handshakeLatch.observe(rx: rx, sampledIn: session) {
             handshakeProven = true
+            // The kill switch may have been off before this version could ask.
+            if UserDefaults.standard.object(forKey: "kill_switch") as? Bool == false { TunnelEndNoticePermission.ask() }
             // MR-2212: a relay answered, so "Trying another server…" is over.
             relayRecovery = nil
             // MR-2371: the session that was being brought back is up again.
