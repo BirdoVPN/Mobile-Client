@@ -38,7 +38,7 @@
     -->
     <domain-config>
         <domain includeSubdomains="true">birdo.app</domain>
-        <pin-set expiration="2027-06-01">
+        <pin-set expiration="2028-06-01">
             <!-- ============ live in the presented chain ============ -->
             <!-- WE1 — Google Trust Services intermediate -->
             <pin digest="SHA-256">kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=</pin>

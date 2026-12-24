@@ -113,5 +113,5 @@ tagging (or wire an auto-increment later). Play rejects a re-used `versionCode`.
   — the build fails before signing if any shipped `.so` is not 16 KB-aligned, as
   Google Play requires for API-35 targets. The Rust JNI lib sets the alignment
   linker flag in `native/rosenpass-jni/.cargo/config.toml`.
-- Cert pins (`network_security_config.xml`) expire **2027-06-01** — the `lint`
+- Cert pins (`network_security_config.xml`) expire **2028-06-01** — the `lint`
   job already warns as that approaches.

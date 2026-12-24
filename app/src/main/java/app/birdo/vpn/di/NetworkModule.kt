@@ -126,7 +126,7 @@ object NetworkModule {
         // Chain: birdo.app → WE1 (Google Trust Services) → GTS Root R4 (see the
         // measured chain below; GlobalSign ECC Root CA - R4 is a dormant pin).
         // Pins regenerated 2026-02-22 from live birdo.app certificate chain.
-        // Kept in sync with network_security_config.xml (pin-set expiration 2027-06-01).
+        // Kept in sync with network_security_config.xml (pin-set expiration 2028-06-01).
         // OkHttp validates SPKI pins against ALL certs in the chain (including trust anchor).
         // If birdo.app changes TLS provider, update these pins AND the XML config.
         // SEC: At least one pin from a different CA family ensures a provider
