@@ -106,8 +106,11 @@ class StorePurchaseGateTest {
             .find(strings)?.groupValues?.get(1).orEmpty()
         assertTrue(android.contains("If you bought it outside Google Play"))
         assertFalse(android.contains("and was bought outside"))
-        val ios = File(dir, "iosApp/iosApp/Views/SubscriptionView.swift").readText()
+        // The card and the answer to the server's refusal share the sentence.
+        val ios = File(dir, "iosApp/iosApp/Services/StoreCatalog.swift").readText()
         assertTrue(ios.contains("If you bought it outside the App Store"))
+        val card = File(dir, "iosApp/iosApp/Views/SubscriptionView.swift").readText()
+        assertTrue(card.contains("Text(StorePurchaseGate.managedElsewhereText)"))
         assertFalse(ios.contains("and was bought outside"))
     }
 }

@@ -117,23 +117,79 @@ enum StorePurchaseGate {
         }
         return !thisStoreOwnsSubscription
     }
+
+    /// Why nothing can be bought here. Android: `subscription_managed_elsewhere`.
+    ///
+    /// Worded conditionally (second-pass #8): until `/vpn/stats` reports
+    /// `source` / `liveSources`, the gate falls back to "this device's App
+    /// Store account owns no Birdo subscription", which is also true of a
+    /// genuine App Store subscriber in billing retry (empty
+    /// `currentEntitlements`). The copy must not tell them otherwise.
+    static let managedElsewhereText =
+        "Your plan is already active on this account. If you bought it outside the App Store, "
+        + "manage it where you bought it: subscribing here would bill you twice."
+
+    /// What to say when the server refuses the purchase token because the
+    /// account already pays (409, `details.code`; store-entitlement.writer.ts).
+    /// For a website subscription its own sentence sends the user to the
+    /// website, so the app says it in its own words. Any other 409 keeps the
+    /// server's words, also one with a code this version does not know. Not a
+    /// 409: nil.
+    static func refusalNotice(status: Int?, code: String?, message: String?) -> String? {
+        guard status == 409 else { return nil }
+        if code != "WEB_SUBSCRIPTION_ACTIVE", let message, !message.isEmpty {
+            return "\(message) Nothing was charged."
+        }
+        return managedElsewhereText
+    }
 }
 
-/// What to do with the purchase a guest started before signing in, once the
+/// What the paid plans' cards may offer this account (MR-3363).
+///
+/// Nothing is sold before the account's plan is known. While `/vpn/stats` was
+/// loading, and after it had failed, the gate above had no plan to judge and
+/// said "not paid elsewhere", so an account that pays on the website or in
+/// Google Play was shown Subscribe. Android follows the same rule.
+enum PurchaseOffer: Equatable, Sendable {
+    /// Subscribe; for a guest "Sign in to subscribe", and the plan is asked
+    /// for once there is an account.
+    case offer
+    /// The plan is being read.
+    case checkingPlan
+    /// The plan could not be read: no button, a sentence and "Try again".
+    case planUnreadable
+    /// `StorePurchaseGate.paidElsewhere`.
+    case paidElsewhere
+
+    static let checkingText = "Checking your plan…"
+    static let unreadableText =
+        "Birdo could not read your plan, so nothing can be bought here right now."
+
+    /// - Parameters:
+    ///   - planRead: there is an answer, also one that a later refresh failed
+    ///     to renew. `StoreKitService.purchase` asks again at the tap.
+    ///   - isReading: a read is under way. Without one and without an answer
+    ///     the plan counts as unreadable, so the wait always ends.
+    static func decide(isGuest: Bool,
+                       planRead: Bool,
+                       isReading: Bool,
+                       paidElsewhere: Bool) -> PurchaseOffer {
+        if isGuest { return .offer }
+        if planRead { return paidElsewhere ? .paidElsewhere : .offer }
+        return isReading ? .checkingPlan : .planUnreadable
+    }
+}
+
+/// The last question before the App Store payment sheet: a tap on Subscribe
+/// (MR-3363), and the purchase a guest started before signing in, once the
 /// session exists (MR-2120).
 ///
 /// `StoreKitService.resumePendingPurchase()` runs straight after sign-in, while
-/// the plan refresh is still in flight. It used to ask StoreKit only whether
-/// THIS Apple ID already owned the product, so the `StorePurchaseGate` above,
-/// applied only by the subscription screen, never ran: a guest who tapped
-/// "Sign in to subscribe" and signed into an account already paid on the web,
-/// on Google Play or by a voucher was shown the App Store payment sheet for a
-/// second subscription. The resume now waits for a forced plan refresh and
-/// asks the same gate, here, where it can be tested.
-///
-/// Android has no twin to fix: a signed-out tap there only opens sign-in, and
-/// a purchase starts only from `startPlayPurchase`, which applies the gate to
-/// the plan the screen holds at that moment.
+/// the plan refresh is still in flight, and a tap can come long after the plan
+/// on screen was read. Both wait for a forced plan refresh and ask the
+/// `StorePurchaseGate` above, here, where it can be tested. Without it a guest
+/// who signed into an account already paid on the web, on Google Play or by a
+/// voucher was shown the payment sheet for a second subscription.
 enum PendingPurchaseResume: Equatable {
     /// Open the App Store payment sheet.
     case purchase
@@ -141,7 +197,7 @@ enum PendingPurchaseResume: Equatable {
     /// nothing to buy, nothing to say.
     case alreadyOwned
     /// The plan could not be fetched. A payment sheet is not opened blind; the
-    /// user is told to tap Subscribe again.
+    /// user is told to try again.
     case planUnknown
     /// The account's paid plan was bought elsewhere: cancelled, with a notice
     /// naming where it is managed.
@@ -171,8 +227,8 @@ enum PendingPurchaseResume: Equatable {
         return .purchase
     }
 
-    /// The banner for a resume that did not open the sheet; nil when there is
-    /// nothing to say.
+    /// The banner when the sheet was not opened; nil when there is nothing to
+    /// say.
     static func notice(for decision: PendingPurchaseResume,
                        source: String?,
                        liveSources: [String]?) -> String? {
@@ -180,8 +236,8 @@ enum PendingPurchaseResume: Equatable {
         case .purchase, .alreadyOwned:
             return nil
         case .planUnknown:
-            return "Birdo could not confirm this account's plan, so the App Store purchase was not "
-                + "started. Open Subscription and tap Subscribe again."
+            return "Birdo could not read your plan, so the App Store purchase was not started. "
+                + "Nothing was charged. Check your connection and try again."
         case .paidElsewhere:
             return "Your plan is already active on this account and is managed "
                 + managedWhere(source: source, liveSources: liveSources)
