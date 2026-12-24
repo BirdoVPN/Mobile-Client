@@ -109,18 +109,25 @@ screen. `BaselineProfileGenerator.signedInStartup` records that start as well,
 and needs a test account for it. Without one it skips itself, and the committed
 recording has only the fresh install so far.
 
-- **In CI:** the repository secret `BIRDO_PROFILE_ACCOUNT_NUMBER` holds the
-  account's 24 digits. The monthly run passes them on when the secret is set.
-- **By hand:** `BIRDO_PROFILE_ACCOUNT_NUMBER=<24 digits> scripts/generate-baseline-profile.sh`.
+- **In CI:** the repository secrets `BIRDO_PROFILE_EMAIL` and
+  `BIRDO_PROFILE_PASSWORD` hold the account's sign-in. The monthly run passes
+  them on when both are set.
+- **By hand:** set the same two names in the environment of
+  `scripts/generate-baseline-profile.sh`.
 
-Use an anonymous account on the free plan, made for this and used for nothing
-else: whoever has the number can sign in with it. Never write the number into a
-file, a commit, an issue or a log. If the account stops working, the run fails
-with "The Connect screen did not open". Run it once more first, because a slow
-network gives the same message. If it fails again, make a new account and
-replace the secret.
+Use an e-mail account on the free plan, made for this and used for nothing else,
+with its address confirmed and without two-step sign-in. Its password has at
+least 16 characters, only letters, digits, dots, hyphens and underscores. Never
+write it into a file, a commit, an issue or a log; if it gets out, change it and
+the secret. Every recording is a new device for the account, so its login alerts
+are best switched off.
 
-The first run with the secret is expected to fail at the comparison, because
+If the account stops working, the run fails with "The Connect screen did not
+open". Run it once more first, because a slow network gives the same message. If
+it fails again, sign in with the account once by hand, and repair it or replace
+it and the secrets.
+
+The first run with the secrets is expected to fail at the comparison, because
 the signed-in start is new to the profile. Commit the recording it uploads, and
 the next run compares against that.
 
