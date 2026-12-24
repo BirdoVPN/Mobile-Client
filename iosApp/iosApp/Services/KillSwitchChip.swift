@@ -52,6 +52,32 @@ struct KillSwitchSystemState: Equatable, Sendable {
     }
 }
 
+/// The mark that tells the tunnel extension "iOS dials again after a cancel"
+/// (`TunnelBreakerStore.onDemandArmed`). The extension holds a dead tunnel, or
+/// ends the VPN without a second try and without a word, on this mark alone.
+///
+/// The app writes it when it arms or disarms its rule. That is its own edit,
+/// not what the system holds: a save can fail, and "Connect On Demand" can be
+/// switched off in iOS Settings. So every fresh reading of the system's copy
+/// (`VPNManager.refreshKillSwitchState`) corrects it.
+enum OnDemandMark {
+    /// What to write after a reading, nil to leave the mark alone.
+    ///
+    /// - Parameters:
+    ///   - mark: the mark as it stands.
+    ///   - system: the system's copy. nil when it could not be read: that says
+    ///     nothing about the rule.
+    static func correction(of mark: Bool, by system: KillSwitchSystemState?) -> Bool? {
+        guard let system else { return nil }
+        // `configurationEnabled` does not count: a profile that is not the
+        // chosen one at the moment keeps its rule.
+        let dialsAgain = system.onDemandEnabled && system.hasConnectRule
+        // The same mark is not written again: the store deletes it first, and
+        // the extension could read it in between.
+        return dialsAgain == mark ? nil : dialsAgain
+    }
+}
+
 /// What the Home chip says.
 enum KillSwitchChip: Equatable, Sendable {
     /// Nothing to say.
@@ -80,4 +106,17 @@ enum KillSwitchChip: Equatable, Sendable {
         if tunnelUp { return .hidden }
         return preferenceOn ? .armsOnConnect : .hidden
     }
+}
+
+/// MR-1072: what the Kill Switch does not do, shown under its row in Settings
+/// (owner, 2026-12-22). A short exposure during a restart of the VPN and the
+/// release of the block when the VPN cannot come back are known limits. The
+/// app restarts the VPN on its own too, not only after a change the user
+/// makes, so the text says "for example" and names no number.
+/// KillSwitchLimitsTests holds the text and where it is shown.
+enum KillSwitchLimits {
+    static let note = "The app sometimes has to restart the VPN, for example when you change Local Network Sharing or Multi-Hop while connected. Traffic can then go outside the VPN for a moment, even with the kill switch on. If the VPN cannot reconnect, the app stops blocking, and you are online without the VPN until you connect again."
+
+    /// Under Local Network Sharing: the one row whose change always restarts it.
+    static let localNetworkSharingNote = "While on, devices on your local network can reach this device. Changing this while connected restarts the VPN, and traffic can go outside it for a moment, even with the kill switch on."
 }

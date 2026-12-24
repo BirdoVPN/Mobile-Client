@@ -244,11 +244,9 @@ object NativeLibraryVerifier {
                     // Reported even though it is ACCEPTED: this is the branch
                     // that means our own build pipeline injected a stale or
                     // empty NATIVE_HASH_*, and it is designed to be invisible
-                    // to the user. Nothing else would ever tell us the pin
-                    // stopped pinning. Hash values are not sent — they are
-                    // 64-hex and the Sentry scrubber rewrites them to [KEY]
-                    // anyway; the ABI is the part that identifies the bad
-                    // build.
+                    // to the user. Only the log of a debug build says so; a
+                    // release build says nothing. The ABI is the part that
+                    // identifies the bad build.
                     FaultReporter.report(
                         FaultReporter.PATH_INTEGRITY,
                         "integrity_hash_stale_accepted_by_signature",

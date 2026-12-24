@@ -22,6 +22,8 @@ struct BirdoVPNApp: App {
         // No UIApplication exists yet when the App is initialised, so this
         // styles the bar with the default traits; `.onAppear` below restyles
         // it for the text size the application reports (MR-1796).
+        // Nothing here may touch the settings or the keychain: iOS can run this
+        // before the first unlock (prewarming). See AuthViewModel.init.
         Self.styleTabBar()
     }
 

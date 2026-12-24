@@ -57,8 +57,10 @@ class PublicClaimsGuardTest {
         // Second-pass #2: the daily physical backup (7 days) can hold the live
         // record and usage totals (REMEDIATION-DECISIONS §1.2a).
         "never included in backups", "never in backups", "not in any backup",
-        // Second-pass #7: FaultReporter sends error events, not only crashes.
-        "crash details only", "device model only",
+        // The app sends no crash or error reports since the reporter left, so
+        // no text offers them, and none of its old descriptions comes back.
+        "crash details only", "device model only", "optional crash report", "opted-in crash report",
+        "crash and error reports:", "Sentry crash-reporting SDK",
         // LIVE-PORT53: the relays accept WireGuard on 51820 only; the port is
         // not a setting any more.
         "custom WireGuard port",
@@ -133,7 +135,7 @@ class PublicClaimsGuardTest {
         listOf(
             "Source-available apps (CC BY-NC 4.0)",
             "Not yet independently audited",
-            "No advertising or analytics SDKs. Optional crash reporting (off unless you turn it on).",
+            "No advertising or analytics SDKs. The app sends us no crash reports.",
             "If the tunnel drops unexpectedly, the app blocks traffic until it reconnects.",
             // Second-pass #5: the corrected REMEDIATION-DECISIONS §2 Android caveat.
             "Protection applies while BirdoVPN's VPN service is running.",
@@ -157,7 +159,9 @@ class PublicClaimsGuardTest {
      *
      * The Settings rows carry no description since the owner's decision of
      * 2026-11-07, so the caveat is pinned on the listings, and the in-app
-     * rows are pinned to make no claim at all.
+     * rows are pinned to make no claim at all. One exception (MR-1072, owner
+     * 2026-12-22): on iOS the kill switch's limits stand under its row, and
+     * KillSwitchLimitsTests (iosApp) pins them.
      */
     @Test
     fun `kill switch copy carries each platform caveat`() {
@@ -181,7 +185,7 @@ class PublicClaimsGuardTest {
     }
 
     @Test
-    fun `F-Droid declares the crash reporter and the Play libraries`() {
+    fun `F-Droid declares the crash reporter's library, as long as the APK has it, and the Play libraries`() {
         val yml = text("fdroid/metadata/app.birdo.vpn.yml")
         val anti = Regex("""AntiFeatures:\s*\n((?:\s+-\s+\w+\s*\n)+)""").find(yml)?.groupValues?.get(1).orEmpty()
         listOf("NonFreeNet", "NonFreeDep", "Tracking").forEach {

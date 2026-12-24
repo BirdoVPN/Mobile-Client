@@ -107,13 +107,13 @@ final class VersionFloorAdvisoryTests: XCTestCase {
     }
 
     func testAnAppStoreUpdateUrlFromTheServerIsUsed() throws {
-        let link = "https://apps.apple.com/app/birdovpn/id6670361940"
+        let link = "https://apps.apple.com/app/birdovpn/id6762492199"
         let advisory = try decode(#"{"updateUrl": "\#(link)", "message": "Update."}"#)
         XCTAssertEqual(advisory.storeURL?.absoluteString, link)
     }
 
     func testAServerLinkOffTheAppStoreIsNeverOpened() throws {
-        for link in ["http://apps.apple.com/app/id6670361940",
+        for link in ["http://apps.apple.com/app/id6762492199",
                      "https://apps.apple.com.example.net/app",
                      "https://example.com/apps.apple.com",
                      "not a url"] {
@@ -127,13 +127,13 @@ final class VersionFloorAdvisoryTests: XCTestCase {
     /// THIS app's page, or the server (or a typo) could send the user to
     /// another app's listing to "update".
     func testOnlyThisAppsOwnAppStorePageIsAccepted() {
-        for link in ["https://apps.apple.com/app/id6670361940",
-                     "https://apps.apple.com/id6670361940",
-                     "https://apps.apple.com/gb/app/id6670361940",
-                     "https://apps.apple.com/app/birdovpn/id6670361940",
-                     "https://apps.apple.com/us/app/birdo-vpn/id6670361940",
-                     "https://APPS.apple.com/gb/app/birdovpn/id6670361940",
-                     "https://apps.apple.com/gb/app/birdovpn/id6670361940?mt=12"] {
+        for link in ["https://apps.apple.com/app/id6762492199",
+                     "https://apps.apple.com/id6762492199",
+                     "https://apps.apple.com/gb/app/id6762492199",
+                     "https://apps.apple.com/app/birdovpn/id6762492199",
+                     "https://apps.apple.com/us/app/birdo-vpn/id6762492199",
+                     "https://APPS.apple.com/gb/app/birdovpn/id6762492199",
+                     "https://apps.apple.com/gb/app/birdovpn/id6762492199?mt=12"] {
             let advisory = ClientUpdateAdvisory(required: true, minVersion: "1.4.40",
                                                 currentVersion: "1.4.33", updateUrl: link, message: "m")
             XCTAssertEqual(advisory.storeURL?.absoluteString, link, link)
@@ -143,14 +143,14 @@ final class VersionFloorAdvisoryTests: XCTestCase {
     func testAnotherAppsOrAnOddlyShapedAppStoreLinkFallsBack() {
         for link in ["https://apps.apple.com/app/id1234567890",
                      "https://apps.apple.com/gb/app/other-app/id1234567890",
-                     "https://apps.apple.com/app/id66703619400",
-                     "https://apps.apple.com/app/id6670361940/",
-                     "https://apps.apple.com/app/id6670361940#x",
-                     "https://apps.apple.com/developer/birdo/id6670361940",
-                     "https://apps.apple.com/gb/app/birdovpn/extra/id6670361940",
-                     "https://apps.apple.com/GB/app/id6670361940",
-                     "https://apps.apple.com:8443/app/id6670361940",
-                     "https://user@apps.apple.com/app/id6670361940",
+                     "https://apps.apple.com/app/id67624921990",
+                     "https://apps.apple.com/app/id6762492199/",
+                     "https://apps.apple.com/app/id6762492199#x",
+                     "https://apps.apple.com/developer/birdo/id6762492199",
+                     "https://apps.apple.com/gb/app/birdovpn/extra/id6762492199",
+                     "https://apps.apple.com/GB/app/id6762492199",
+                     "https://apps.apple.com:8443/app/id6762492199",
+                     "https://user@apps.apple.com/app/id6762492199",
                      "https://apps.apple.com/",
                      "https://apps.apple.com"] {
             let advisory = ClientUpdateAdvisory(required: true, minVersion: "1.4.40",
@@ -162,7 +162,7 @@ final class VersionFloorAdvisoryTests: XCTestCase {
     func testTheFallbackIsItselfThisAppsPage() throws {
         let url = try XCTUnwrap(ClientUpdateAdvisory.appStoreURL)
         XCTAssertTrue(ClientUpdateAdvisory.isOwnAppStorePage(url))
-        XCTAssertEqual(url.absoluteString, "https://apps.apple.com/app/id6670361940")
+        XCTAssertEqual(url.absoluteString, "https://apps.apple.com/app/id6762492199")
     }
 
     // MARK: - MR-1661: the 426 refusal (the hard floor)

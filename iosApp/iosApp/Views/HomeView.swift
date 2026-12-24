@@ -38,6 +38,9 @@ struct HomeView: View {
     // bumped counter plays exactly one tap's worth of feedback.
     @State private var connectHapticTick = 0
     @State private var disconnectHapticTick = 0
+    /// MR-3213: how far the iPad's window buttons reach into Home's top
+    /// corners, read outside the ScrollView of the accessibility sizes.
+    @State private var windowCorner = WindowCorner()
 
     /// No account on this device. Home stays fully rendered — globe, status,
     /// location browser, every setting one tab away — and only the actions
@@ -183,7 +186,12 @@ struct HomeView: View {
                         .frame(minHeight: proxy.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                // MR-3102: scrolled, the app's name ran over the clock.
+                .topEdgeScrim()
             }
+            // MR-3213: inside the ScrollView the top bar's rows have no corner
+            // insets, so the window buttons' corner is read here, outside it.
+            .readsWindowCorner(into: $windowCorner)
         } else {
             stackedContent
         }
@@ -210,19 +218,42 @@ struct HomeView: View {
 
     // MARK: - Top Bar (Android §3.2)
 
+    @ViewBuilder
+    private var brandLockup: some View {
+        // Multi-Hop chip is the FIRST top-bar element (spec §3.2 item 1).
+        multiHopChip
+
+        // Real brand asset — the SF-symbol bird placeholder is dead.
+        BirdoLogo.topBar
+
+        WholeWordText("BirdoVPN", lines: 1)
+            .birdoFont(16, weight: .semibold)
+            .foregroundStyle(BirdoTheme.onBackground)
+    }
+
     private var topBar: some View {
-        VStack(spacing: 0) {
+        // MR-2486: at the accessibility text sizes the name gets its own line.
+        // Beside "Sign in" it was cut to "Bir…".
+        let twoLines = dynamicTypeSize.isAccessibilitySize
+        return VStack(spacing: 0) {
+            if twoLines {
+                HStack(spacing: 10) {
+                    brandLockup
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                // MR-3213: keeps the chip and the name clear of the iPad's
+                // window buttons. This row only exists at the accessibility
+                // sizes, where it scrolls, so it is padded by the corner read
+                // outside the ScrollView (homeContent).
+                .windowControlsClearance(windowCorner)
+            }
+
             HStack(spacing: 10) {
-                // Multi-Hop chip is the FIRST top-bar element (spec §3.2 item 1).
-                multiHopChip
-
-                // Real brand asset — the SF-symbol bird placeholder is dead.
-                BirdoLogo.topBar
-
-                Text("BirdoVPN")
-                    .birdoFont(16, weight: .semibold)
-                    .foregroundStyle(BirdoTheme.onBackground)
-                    .lineLimit(1)
+                if !twoLines {
+                    brandLockup
+                }
 
                 Spacer(minLength: BirdoTheme.Spacing.md)
 
@@ -285,6 +316,10 @@ struct HomeView: View {
             // minHeight, not height: a hard 48pt clipped the row once Dynamic
             // Type went above the default sizes.
             .frame(minHeight: 48)
+            // MR-3213: keeps the Multi-Hop chip clear of the iPad's window buttons.
+            // At the accessibility sizes the chip is on the name's row and this
+            // row starts below the buttons; it has no corner insets there.
+            .windowControlsClearance()
 
             Rectangle()
                 .fill(BirdoTheme.hairlineSoft)
@@ -843,7 +878,7 @@ struct HomeView: View {
             ServerListView()
         } label: {
             BirdoCard(horizontalPadding: 14, verticalPadding: 14) {
-                HStack(spacing: 14) {
+                IconRow(spacing: 14) {
                     ZStack {
                         RoundedRectangle(cornerRadius: BirdoTheme.Radius.sub,
                                          style: .continuous)
@@ -856,50 +891,44 @@ struct HomeView: View {
                             .birdoFont(22, max: 28)
                     }
                     .frame(width: 44, height: 44)
-
+                } words: {
                     VStack(alignment: .leading, spacing: 2) {
                         if let mh = vpnVM.activeMultiHop {
                             // A live Multi-Hop session shows the SERVER-CONFIRMED
                             // route — `selectedServer` is whatever single node the
                             // user last browsed to and can be entirely unrelated.
-                            Text("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)")
+                            WholeWordText("\(mh.entry.flag) \(mh.entry.name) → \(mh.exit.flag) \(mh.exit.name)", lines: 1)
                                 .birdoFont(15, weight: .semibold)
                                 .foregroundStyle(BirdoTheme.onSurface)
-                                .lineLimit(1)
-                            Text("Multi-Hop  ·  \(mh.route)")
+                            WholeWordText("Multi-Hop  ·  \(mh.route)", lines: 1)
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
-                                .lineLimit(1)
                         } else if isGuest {
                             // Guests have no per-account server list; what they
                             // browse is the public location list, and the row
                             // must not pretend otherwise.
-                            Text("Browse locations")
+                            WholeWordText("Browse locations", lines: 1)
                                 .birdoFont(15, weight: .semibold)
                                 .foregroundStyle(BirdoTheme.onSurface)
-                                .lineLimit(1)
-                            Text(guestLocationsSubtitle)
+                            WholeWordText(guestLocationsSubtitle, lines: 1)
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
-                                .lineLimit(1)
                         } else {
-                            Text(vpnVM.selectedServer?.name ?? "Select Server")
+                            WholeWordText(vpnVM.selectedServer?.name ?? "Select Server", lines: 1)
                                 .birdoFont(15, weight: .semibold)
                                 .foregroundStyle(BirdoTheme.onSurface)
-                                .lineLimit(1)
                             if let server = vpnVM.selectedServer {
                                 // Server load is never shown to users — it
                                 // still drives selection, so the subtitle is
                                 // the city alone, without a dangling separator.
-                                Text(server.city.isEmpty ? server.country : server.city)
+                                WholeWordText(server.city.isEmpty ? server.country : server.city, lines: 1)
                                     .font(BirdoTheme.Fonts.bodySmall)
                                     .foregroundStyle(BirdoTheme.white60)
-                                    .lineLimit(1)
                             }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-
+                } control: {
                     Image(systemName: "chevron.right")
                         .birdoFont(17, weight: .medium)
                         .foregroundStyle(BirdoTheme.white40)
@@ -1056,7 +1085,8 @@ struct HomeView: View {
     }
 
     private func handleConnectTap() {
-        if isGuest {
+        // The VPN can be on after the app has signed out: Disconnect needs no account.
+        if isGuest && ctaAction != .disconnect {
             // Connecting does need an account server-side (per-account
             // WireGuard peer + connection slot), but it does NOT need one the
             // user has to fill in a form for. Mint an anonymous account on the

@@ -49,7 +49,7 @@ settings:
 # extension (to actually carry packets).
 packages:
   WireGuardKit:
-    # VENDORED at iosApp/Vendor/wireguard-apple (tag 1.0.15-26 + 5 local patches).
+    # VENDORED at iosApp/Vendor/wireguard-apple (tag 1.0.15-26 + 7 local patches).
     # Upstream git.zx2c4.com/wireguard-apple is DORMANT (last commit 2023-02-15) and
     # its master (= tag 1.0.16-27) has an INVALID manifest: swift-tools-version:5.3
     # while using .macOS(.v12)/.iOS(.v15), which require 5.5 — SwiftPM under Xcode 16
@@ -72,14 +72,24 @@ packages:
     #      "private" key. No Birdo code calls WireGuardKit's PrivateKey() today
     #      (APIClient uses CryptoKit); android-ci.yml's lint job fails if the
     #      patch is lost in a re-vendor.
-    # And one for the route contract (MR-953 F4, MR-2342): Foundation-only files
-    # in Sources/WireGuardKit plus marked call sites, pinned by BirdoVPNTests
+    # And two for the route contract (MR-953 F4, MR-2342, and F3): Foundation-only
+    # files in Sources/WireGuardKit plus marked call sites, pinned by BirdoVPNTests
     # (which compiles those files directly and reads the call sites):
     #   5. WireGuardAdapter.setNetworkSettings FAILS CLOSED: upstream logged
     #      "proceeding anyway" after a 5 s settings timeout. Now one re-ask, then
     #      the start/update/resume fails (TunnelSettingsApply.swift). A failed
     #      resume is retried on a timer and then reported to the provider
     #      through onResumeExhausted (TunnelResumeWatchdog.swift).
+    #      TunnelSettingsApplyTimedOut is public (MR-2829), so the provider can
+    #      tell a start the system never answered from one it refused.
+    #   6. PacketTunnelSettingsGenerator gives a tunnel with no IPv6 address a
+    #      placeholder ULA when IPv6 is routed into it, so ::/0 is installed into
+    #      the tunnel instead of being left to the OS (TunnelIPv6Blackhole.swift).
+    #      The generator itself is tested by the package's own test target
+    #      (Tests/WireGuardKitTests, `swift test` in apple-ci.yml's macOS job).
+    # And one for a tunnel that nothing dials again (no on-demand rule):
+    #   7. WireGuardAdapter.redialPeers sets the same peers anew on the running
+    #      tunnel: a fresh handshake, a new socket, settings untouched.
     path: Vendor/wireguard-apple
 
 targets:
@@ -363,6 +373,10 @@ targets:
       # fallback. Pinned by AccountIdentityTests; UserProfile, its caller, moved
       # from APIClient.swift into AuthWire.swift (MR-1949) and needs it here.
       - path: iosApp/Services/AccountIdentity.swift
+      # MR-3031: the website subscription's dates from /auth/me and the plan
+      # card's date line. Foundation-only by design, pinned by PlanDatesTests;
+      # ProfileView (its caller) cannot be compiled into this bundle.
+      - path: iosApp/Services/PlanDates.swift
       # Owner items 43 / 85 / 97: account deletion's pure decisions — which
       # failures leave the outcome unknown (a deletion's answer dies in the
       # tunnel it just revoked), and the two-factor refusal classification.
@@ -383,6 +397,14 @@ targets:
       # buttons). SwiftUI + BirdoTheme only, pinned by DialogLayoutTests at
       # the accessibility sizes on an iPhone SE-sized space.
       - path: iosApp/Views/Components/BirdoDialogCard.swift
+      # MR-2486: the texts, rows and links that are neither cut nor broken
+      # inside a word at the accessibility sizes. SwiftUI only, pinned by
+      # LargeTextLayoutTests, which also lays out PrimaryButton.
+      - path: iosApp/Views/Components/LargeTextLayout.swift
+      # The text field, whose label and help line are never cut. It needs the
+      # Mac's stand-ins for the keyboard types. Both use system frameworks only.
+      - path: iosApp/Views/Components/BirdoTextField.swift
+      - path: iosApp/Platform/PlatformCompat.swift
       # MR-2383: the segmented control's row and label (every segment as tall
       # as the tallest). SwiftUI + BirdoTheme only, pinned by SegmentRowTests
       # at XXL/XXXL; SegmentedTabs itself (haptics) stays out of this bundle.
@@ -391,6 +413,14 @@ targets:
       # price never cut at AX5). SwiftUI + BirdoTheme + StoreCatalog only,
       # pinned by PricedTitleTests at AX3/AX5.
       - path: iosApp/Views/Components/PrimaryButton.swift
+      # MR-2917: the top of a paywall plan card (name, chips, price: no word or
+      # amount ever broken). SwiftUI + BirdoTheme + StoreCatalog only, laid out
+      # by UnbrokenAmountTests.
+      - path: iosApp/Views/Components/PlanCardHeader.swift
+      # MR-3213: the top bars' clearance of the iPad's window buttons. SwiftUI
+      # only, laid out by WindowControlsClearanceLayoutTests, where no window
+      # buttons are near: there it must change nothing.
+      - path: iosApp/Views/Components/WindowControlsClearance.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift
@@ -477,6 +507,10 @@ targets:
       # (inbound bytes), as on Android. Foundation-only by design, pinned by
       # TunnelProofTests; VpnViewModel and the views cannot be compiled here.
       - path: iosApp/Services/TunnelProof.swift
+      # MR-1041: what a web sign-in keeps while its browser is open, removed at
+      # the app's start. Foundation-only, pinned by PendingSignInTests;
+      # SSOService and BirdoVPNApp cannot be compiled into this bundle.
+      - path: iosApp/Services/PendingSignIn.swift
       # MR-1618: the Forgot-password destination (Foundation-only).
       - path: iosApp/Services/AuthLinks.swift
       # MR-1620/1621: the status label and VoiceOver announcement mapping
@@ -484,6 +518,14 @@ targets:
       - path: iosApp/Services/ConnectionPhase.swift
       # MR-1622/1623: dead-tunnel detector + old-key probe classification.
       - path: iosApp/Services/DeadTunnelDetector.swift
+      # Asking a silent server again when nothing else would, and the
+      # notification when the VPN ends all the same. Foundation-only.
+      - path: iosApp/Services/TunnelRetry.swift
+      - path: iosApp/Services/TunnelEndNotice.swift
+      # The time iOS lends the app while it stops the tunnel and dials again.
+      # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
+      # in PlatformCompat.swift (above).
+      - path: iosApp/Services/BackgroundTime.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled
@@ -504,6 +546,8 @@ targets:
       # package; WireGuardKit itself is not linked into this bundle.
       - path: Vendor/wireguard-apple/Sources/WireGuardKit/TunnelSettingsApply.swift
       - path: Vendor/wireguard-apple/Sources/WireGuardKit/TunnelResumeWatchdog.swift
+      # MR-953 F3: the same for local patch 6, pinned by TunnelIPv6BlackholeTests.
+      - path: Vendor/wireguard-apple/Sources/WireGuardKit/TunnelIPv6Blackhole.swift
       # Guideline 4: the arithmetic that keeps a Mac window below the menu bar.
       # Compiled on every platform, though only the macOS app calls it, because
       # this bundle's CI run is on the iOS Simulator. CoreGraphics geometry
@@ -611,6 +655,10 @@ targets:
       # backstop) and the old-key probe's classification. The extension runs
       # them; Foundation-only so DeadTunnelDetectorTests pins them on CI.
       - path: iosApp/Services/DeadTunnelDetector.swift
+      # What it does about a dead tunnel that nothing would dial again, and what
+      # the user is told when that tunnel ends. Foundation-only.
+      - path: iosApp/Services/TunnelRetry.swift
+      - path: iosApp/Services/TunnelEndNotice.swift
       # Owner item 96: the heartbeat sends the SAME User-Agent and
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on
       # both. Foundation-only, so it adds nothing to the extension's footprint.

@@ -72,6 +72,33 @@ final class TunnelBreakerStore: @unchecked Sendable {
         delete(account: Self.recordAccount)
     }
 
+    /// MR-2829 review: the extension's one conditional reset. A session that
+    /// has proven a handshake clears the record when
+    /// `TunnelCircuitBreaker.handshakeSpendsTrip` says the record's trip is
+    /// spent (a start-trip on-demand outlived). Read and deleted under the lock,
+    /// so a failure this process records in between is not lost. Returns
+    /// whether it cleared.
+    @discardableResult
+    func clearTripSpent(sessionStartedAt: Date) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard TunnelCircuitBreaker.handshakeSpendsTrip(record, sessionStartedAt: sessionStartedAt) else { return false }
+        delete(account: Self.recordAccount)
+        return true
+    }
+
+    /// The other conditional reset of the extension: the tunnel it held for
+    /// `trip` carries traffic again (`HeldTunnel`). Deletes that trip only, so
+    /// a record written since is kept. Returns whether it cleared.
+    @discardableResult
+    func clearHeldTrip(_ trip: TunnelBreakerRecord) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard record == trip else { return false }
+        delete(account: Self.recordAccount)
+        return true
+    }
+
     // MARK: - On-demand arming mirror
 
     /// Whether the host app currently has an on-demand rule armed.
@@ -79,7 +106,8 @@ final class TunnelBreakerStore: @unchecked Sendable {
     /// The extension cannot read `NETunnelProviderManager.isOnDemandEnabled`
     /// (host-app API), yet that flag decides whether an extension-side teardown
     /// is a RECOVERY or a RE-DIAL. So the host mirrors it here on every
-    /// arm/disarm and the extension reads the mirror.
+    /// arm/disarm, corrects it from every fresh reading of the system's copy
+    /// (`OnDemandMark`), and the extension reads the mirror.
     ///
     /// FAIL OPEN: absent/unreadable reads as `false`, i.e. "cancelling is safe",
     /// which preserves the pre-existing behaviour rather than inventing a new

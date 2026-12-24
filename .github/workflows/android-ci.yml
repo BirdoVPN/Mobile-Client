@@ -388,6 +388,8 @@ jobs:
       # App Store and Apple CI (MR-2102, MR-1802), and the reading of
       # `am instrument` output that decides the emulator job (MR-1410), and
       # the R8 job's worker check, which passes on every real build (MR-2129),
+      # and its check that every class the app names exists, which does too
+      # (MR-3281), and the emulator job's second try at a download (MR-3142),
       # and the APK/AAB check that Play Billing's log uploader stays removed
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
@@ -405,6 +407,7 @@ jobs:
           bash scripts/tests/check_xctest_suites_ran_test.sh
           bash scripts/tests/check_instrumentation_result_test.sh
           python3 scripts/tests/check_r8_keeps_test.py
+          python3 scripts/tests/check_r8_nowhere_test.py
           python3 scripts/tests/verify_android_release_apk_test.py
           python3 scripts/tests/asc_create_version_test.py
           python3 scripts/tests/check_release_workflow_gates_test.py
@@ -413,6 +416,7 @@ jobs:
           bash scripts/tests/self_tests_keep_to_their_own_repo_test.sh
           bash .github/scripts/gradlew-offline-first-test.sh
           bash .github/scripts/gradlew-retry-transient-test.sh
+          bash .github/scripts/sdk-install-test.sh
           python3 scripts/tests/play_listing_test.py
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
@@ -437,8 +441,8 @@ jobs:
       # build is CLEAN-only (PQ-DOCS-OK: named, not claimed), that the
       # C/asm path is "removed entirely", or that the crash class is
       # "structurally impossible" (PQ-DOCS-OK: named, not claimed). The 1.4.25
-      # SIGILL was attributed by a human reading docs/SENTRY-SETUP.md; wrong
-      # docs mis-attribute the next incident.
+      # SIGILL was attributed by a human reading what is now docs/CRASH-RUNBOOK.md;
+      # wrong docs mis-attribute the next incident.
       - name: Assert no falsified PQ claims survive in the tree
         run: bash scripts/check_pq_docs.sh
 
@@ -1051,14 +1055,9 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libpulse0
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          # `yes` answers the licence prompts; `|| true` keeps its SIGPIPE out
-          # of the pipeline's status, which is then sdkmanager's own.
-          if ! { yes || true; } | "$tools/sdkmanager" --install emulator platform-tools "$SYSTEM_IMAGE" \
-               > "$RUNNER_TEMP/sdkmanager.log" 2>&1; then
-            tail -40 "$RUNNER_TEMP/sdkmanager.log"
-            echo "::error::sdkmanager could not install the emulator or $SYSTEM_IMAGE"
-            exit 1
-          fi
+          # One more try after a broken download, with the partial files
+          # removed first; a second failure ends the job here (MR-3142).
+          bash .github/scripts/sdk-install.sh emulator platform-tools "$SYSTEM_IMAGE"
           # avdmanager and the emulator need not default to the same AVD
           # directory: in run 38859303616 the emulator searched only
           # ~/.android/avd and found no ci.ini there. Both are told where it is.
@@ -1248,9 +1247,9 @@ jobs:
   # We run the R8 TASK, not assembleRelease: packageRelease needs the Azure
   # keystore, which a fork or dependabot PR does not have, whereas
   # minifyReleaseWithR8 produces the shrunk DEX plus
-  # mapping/seeds/usage/configuration with no signing material at all. The two
-  # -P flags exist only to get past validateReleaseSecurityConfig and
-  # validateSentryDsn; nothing is packaged, so neither value ships.
+  # mapping/seeds/usage/configuration with no signing material at all. The -P
+  # flag exists only to get past validateReleaseSecurityConfig; nothing is
+  # packaged, so its value does not ship.
   r8:
     name: R8 (minified release)
     needs: changes
@@ -1314,8 +1313,7 @@ jobs:
       - name: Run R8 (minified release) - proves shrinker changes on the PR
         run: |
           bash .github/scripts/gradlew-offline-first.sh :app:minifyReleaseWithR8 \
-            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00 \
-            -PallowMissingSentryDsn=true
+            -PbirdoSigningCertFingerprint=00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
 
       # Asserts against the shrunk DEX that R8 did not silently delete the
       # WireGuard/Rosenpass JNI bindings or a kotlinx.serialization serializer.
@@ -1329,6 +1327,15 @@ jobs:
       - name: Verify R8 keeps
         run: python3 scripts/check_r8_keeps.py
 
+      # R8 is silent about a class that only an older library version on the
+      # release compile list still has: the plugin hands R8 that list as
+      # "provided". The app then dies on a phone with NoClassDefFoundError.
+      # Every class the finished DEX names must be in it, in Android, under a
+      # -dontwarn rule that fits no class of the app, or one of the
+      # androidx.window classes that the phone's maker ships (MR-3281).
+      - name: Verify every class the DEX names exists
+        run: python3 scripts/check_r8_nowhere.py
+
       # Asserts the baked NATIVE_HASH_* constants equal the SHA-256 of the .so
       # files that actually ship, so NativeLibraryVerifier can match them on a
       # device instead of silently degrading to the signature-only check. Two
@@ -1340,7 +1347,7 @@ jobs:
         run: python3 scripts/check_native_hashes.py
 
       # MR-2359: the REFERENCE lines a third-party rebuild is compared with.
-      # Nothing here is secret (no signing material, no Sentry DSN reaches the
+      # Nothing here is secret (no signing material reaches the
       # native code), so these .so files are what a rebuild of native/build.sh
       # and provision_xray_engines.sh (jniLibs/) and AGP's strip (stripped/)
       # produce from the same commit (label reference-android). android.yml

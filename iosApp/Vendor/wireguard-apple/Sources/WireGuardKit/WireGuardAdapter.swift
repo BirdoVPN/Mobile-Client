@@ -304,6 +304,30 @@ public class WireGuardAdapter {
         }
     }
 
+    /// BIRDO LOCAL PATCH 7: dial the same peers again on the running tunnel. The peers are set anew,
+    /// so WireGuard starts a fresh handshake at once, from a new socket. The network settings and
+    /// `reasserting` are not touched: the interface stays up and keeps the traffic. The byte
+    /// counters and the last handshake start again from zero.
+    /// - Parameter completionHandler: false when no backend is running (stopped, or paused while
+    ///   the device is offline; the resume then dials by itself).
+    public func redialPeers(completionHandler: @escaping (Bool) -> Void) {
+        workQueue.async {
+            guard case .started(let handle, let settingsGenerator) = self.state else {
+                completionHandler(false)
+                return
+            }
+            let (wgConfig, resolutionResults) = settingsGenerator.uapiConfiguration()
+            self.logEndpointResolutionResults(resolutionResults)
+
+            wgSetConfig(handle, wgConfig)
+            #if os(iOS)
+            wgDisableSomeRoamingForBrokenMobileSemantics(handle)
+            #endif
+            wgBumpSockets(handle)
+            completionHandler(true)
+        }
+    }
+
     // MARK: - Private methods
 
     /// Setup WireGuard log handler.

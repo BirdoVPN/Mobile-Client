@@ -3,10 +3,11 @@
 
 On a pull request that adds no internal handle the guard has nothing to find,
 so a guard that could never fail would look the same. Each fixture puts a
-handle into a tracked text file and must fail; the fixture tree it starts from
-(text that comes close without being one, and a binary file) must pass. The
-handles are put together here at run time from made-up hex digits, so this
-file never holds one itself.
+handle into a tracked text file and must fail; the fixture checkout it starts
+from (text that comes close without being one, and a binary file) must pass.
+Outside a checkout the guard must stop without opening a file. The handles are
+put together here at run time from made-up hex digits, so this file never
+holds one itself.
 Run: python3 scripts/tests/check_no_internal_ids_test.py
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 # Git tells its hooks which repository they run in with these variables. With
 # one of them set, the `git init` and `git add` below write into that repository
@@ -50,16 +52,32 @@ CLEAN = {
 }
 
 
+def git(folder: str, *args: str) -> str:
+    """git in a fixture, with the cleaned environment of the top of this file and no personal git settings."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
+    return subprocess.run(["git", "-C", folder, *args], check=True, capture_output=True, encoding="utf-8",
+                          env=env).stdout
+
+
+def write(folder: str, files: dict[str, bytes]) -> None:
+    for path, content in files.items():
+        full = os.path.join(folder, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "wb") as f:
+            f.write(content)
+
+
 class GuardTest(unittest.TestCase):
+    def make_checkout(self, folder: str) -> None:
+        git(folder, "init", "-q")
+        top = git(folder, "rev-parse", "--show-toplevel").strip()
+        self.assertTrue(os.path.samefile(top, folder), f"git works on {top}, not on the fixture: stopped before git add")
+
     def run_guard(self, changes: dict[str, bytes]) -> tuple[int, str]:
-        files = dict(CLEAN)
-        files.update(changes)
         with tempfile.TemporaryDirectory() as tmp:
-            for path, content in files.items():
-                full = os.path.join(tmp, path)
-                os.makedirs(os.path.dirname(full), exist_ok=True)
-                with open(full, "wb") as f:
-                    f.write(content)
+            self.make_checkout(tmp)
+            write(tmp, {**CLEAN, **changes})
+            git(tmp, "add", "--all", "--force")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = guard.main(["--root", tmp])
@@ -113,28 +131,43 @@ class GuardTest(unittest.TestCase):
 
     def test_the_git_index_is_read_not_the_working_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # The cleaned environment of the top of this file, and no personal git settings.
-            env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}
-
-            def git(*args: str) -> str:
-                return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True, encoding="utf-8",
-                                      env=env).stdout
-
-            def write(path: str, data: bytes) -> None:
-                with open(os.path.join(tmp, path), "wb") as f:
-                    f.write(data)
-
-            git("init", "-q")
-            top = git("rev-parse", "--show-toplevel").strip()
-            self.assertTrue(os.path.samefile(top, tmp), f"git works on {top}, not on the fixture: stopped before git add")
-            write("staged.md", f"({HANDLE})\n".encode())
-            git("add", "staged.md")
-            write("staged.md", b"clean in the working tree only\n")
-            write("untracked.md", f"({OTHER})\n".encode())
+            self.make_checkout(tmp)
+            write(tmp, {"staged.md": f"({HANDLE})\n".encode()})
+            git(tmp, "add", "staged.md")
+            write(tmp, {"staged.md": b"clean in the working tree only\n", "untracked.md": f"({OTHER})\n".encode()})
             errors, read, _skipped = guard.check(tmp)
             self.assertEqual(read, 1)
             self.assertEqual(len(errors), 1, errors)
             self.assertIn("file=staged.md,line=1", errors[0])
+
+    def test_outside_a_checkout_it_stops_and_opens_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "plain")
+            write(folder, {"notes.md": f"({HANDLE})\n".encode()})
+            out, err = io.StringIO(), io.StringIO()
+            # The ceiling: a checkout that happens to hold the temp folder does not count.
+            with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": os.path.realpath(tmp)}), \
+                    mock.patch.object(guard, "open", create=True) as opened, \
+                    mock.patch.object(guard, "check") as checked, \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = guard.main(["--root", folder])
+            self.assertEqual(rc, 2, out.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+            self.assertIn("is not in a git checkout, so no file was read", err.getvalue())
+            opened.assert_not_called()
+            checked.assert_not_called()
+
+    def test_from_a_folder_inside_the_checkout_the_whole_checkout_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make_checkout(tmp)
+            write(tmp, {"top.md": f"({HANDLE})\n".encode(), "docs/clean.md": b"nothing here\n"})
+            git(tmp, "add", "--all", "--force")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = guard.main(["--root", os.path.join(tmp, "docs")])
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("::error file=top.md,line=1::", out.getvalue())
 
     def test_this_repository_passes(self):
         # The real tree, read from git's index the way CI reads it.
