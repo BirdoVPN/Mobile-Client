@@ -104,8 +104,8 @@ final class DeadTunnelWiringTests: XCTestCase {
     /// `DeadTunnelProbe.decision` is built on the probe going OUTSIDE the
     /// tunnel (`deadKeyProbeSession`: NetworkExtension routes a packet tunnel
     /// provider's own connections outside its tunnel; the owner's decision of
-    /// 2026-12-05 keeps it there, MR-2339 option (a), while the 30 s beat goes
-    /// through the tunnel). There it is answered on a dead tunnel (a revoked or
+    /// 2026-12-05 keeps it there, MR-2339 option (a), whichever way the 30 s
+    /// beat goes). There it is answered on a dead tunnel (a revoked or
     /// reaped key is found), and a live key proves nothing about the data
     /// plane, so the verdict stands. A probe moved through the tunnel is always
     /// unanswered on a dead tunnel, and a live key there proves the data plane

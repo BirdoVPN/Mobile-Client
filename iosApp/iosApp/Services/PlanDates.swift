@@ -20,17 +20,41 @@ struct BillingDates: Sendable, Equatable, Decodable {
     let creditDays: Int?
     /// Only while it renews with credit: when access ends if nothing is paid again.
     let accessUntil: String?
+    /// MR-3089: false when nothing is charged on that day (a voucher, a referral
+    /// reward, a grant, crypto). Nil from a backend before this field: it renews.
+    var renews: Bool? = nil
+}
+
+/// MR-3088, MR-3089: what happens at the end of the plan, from `GET /vpn/stats`. A
+/// store plan with auto-renew off, and a plan that nobody is charged for, are ACTIVE
+/// there like a renewing one. It counts for every plan, the App Store's too.
+struct PlanRenewal: Sendable, Equatable {
+    /// The plan is set to end. Nil from a backend before these fields.
+    let cancelAtPeriodEnd: Bool?
+    /// It is charged again then. The backend leaves it out when it could not read it.
+    let renews: Bool?
+}
+
+extension PlanRenewal: Decodable {
+    private enum CodingKeys: String, CodingKey { case cancelAtPeriodEnd, renews }
+
+    /// `try?`: a shape this build does not know must never cost the plan itself.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cancelAtPeriodEnd = (try? c.decodeIfPresent(Bool.self, forKey: .cancelAtPeriodEnd)) ?? nil
+        renews = (try? c.decodeIfPresent(Bool.self, forKey: .renews)) ?? nil
+    }
 }
 
 /// Foundation-only and compiled into BirdoVPNTests, which cannot host ProfileView.
 enum PlanDateLine {
     /// The line under the plan's name.
-    ///   - plan, status, source, endsAt: from `/vpn/stats`, which names the plan and
-    ///     who sold it.
+    ///   - plan, status, source, endsAt, renewal: from `/vpn/stats`, which names the
+    ///     plan and who sold it.
     ///   - web: from `/auth/me`. It counts only for a plan sold on the website: an
     ///     App Store or Google Play plan has its date in `endsAt` alone.
     static func text(plan: String, status: String?, source: String?, endsAt: String?,
-                     web: BillingDates?, now: Date = Date()) -> String {
+                     renewal: PlanRenewal?, web: BillingDates?, now: Date = Date()) -> String {
         let isFree = plan.uppercased() == "RECON"
         let status = (status ?? "INACTIVE").uppercased()
         if !isFree, source == StorePurchaseGate.sourceWeb, let web,
@@ -39,9 +63,14 @@ enum PlanDateLine {
         }
         // MR-2260: a free plan never shows a date, and a past date is never shown.
         if !isFree, let date = dateToShow(endsAt, now: now) {
-            // Canceled or expiring: the date is when access ENDS. Calling that
-            // "Renews" would be a lie.
-            return status == "ACTIVE" ? "Renews \(date)" : "Access until \(date)"
+            // Canceled or expiring, set to end, or nothing is charged then: the date
+            // is when access ENDS. Calling that "Renews" would be a lie.
+            if status != "ACTIVE" || renewal?.cancelAtPeriodEnd == true || renewal?.renews == false {
+                return "Access until \(date)"
+            }
+            // Not set to end, but the backend could not read whether it renews: no
+            // word about the date is known to be true. (An older backend sends neither.)
+            if renewal?.cancelAtPeriodEnd == nil || renewal?.renews != nil { return "Renews \(date)" }
         }
         return status == "ACTIVE" && !isFree ? "Active subscription" : "Free tier — upgrade for premium"
     }
@@ -54,6 +83,7 @@ enum PlanDateLine {
         if web.cancelAtPeriodEnd { return "Access until \(date)" }
         // PAST_DUE and anything else that does not renew, as on the website.
         guard status == "ACTIVE" || status == "TRIALING" else { return "Expires \(date)" }
+        if web.renews == false { return "Access until \(date)" }
         guard let days = web.creditDays, days > 0 else { return "Renews \(date)" }
         return "Renews \(date), then \(days) \(days == 1 ? "day" : "days") of credit"
     }

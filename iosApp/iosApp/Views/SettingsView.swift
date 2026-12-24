@@ -203,6 +203,8 @@ struct SettingsView: View {
 
     // MARK: - Port Forwarding (plan-gated) — promoted from VPN Settings
 
+    /// Not shown: Birdo does not offer port forwarding (owner, 2026-12-24). The
+    /// row, its screen and its plan gate stay for a later version.
     /// MR-1517: the plan table (the server's, else SOVEREIGN only); locked
     /// while the plan is not loaded, as before.
     @ViewBuilder
@@ -312,8 +314,8 @@ struct SettingsView: View {
 
     // MARK: - VPN
 
-    /// The sub-page link plus the two rows promoted out of it: Custom DNS
-    /// Servers (every plan, owner item 40) and Port Forwarding (SOVEREIGN).
+    /// The sub-page link plus the row promoted out of it: Custom DNS Servers
+    /// (every plan, owner item 40).
     @ViewBuilder
     private var vpnSection: some View {
         SectionHeader("VPN")
@@ -330,7 +332,6 @@ struct SettingsView: View {
         if customDnsAvailable && settingsVM.customDnsEnabled {
             dnsFields
         }
-        portForwardingRow
     }
 
     // MARK: - Diagnostics (MR-2287, owner decisions 2026-11-19)

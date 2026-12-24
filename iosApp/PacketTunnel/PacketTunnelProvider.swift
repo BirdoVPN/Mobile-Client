@@ -46,10 +46,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// so a host-app timer stops and the backend reaps the peer after 5 min —
     /// with the kill switch ON (includeAllNetworks) that blackholes ALL device
     /// traffic. The extension lives exactly as long as the tunnel, so it can
-    /// keep the peer alive as long as the tunnel is up. Its request goes
-    /// THROUGH the tunnel (`heartbeatTransport`, MR-953 F1): a URLSession here
-    /// does not, because NetworkExtension routes the provider's own
-    /// connections outside its own tunnel.
+    /// keep the peer alive as long as the tunnel is up. Its request leaves
+    /// OUTSIDE the tunnel, as in 1.4.40 (`sendHeartbeat`): NetworkExtension
+    /// routes the provider's own connections outside its own tunnel.
     private static let heartbeatInterval: TimeInterval = 30
     /// Base URL of the API — same host the host app's APIClient targets.
     private static let apiBaseURL = URL(string: "https://api.birdo.app")!
@@ -115,26 +114,24 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// `TunnelChargeLatch`.
     private let chargeLatch = TunnelChargeLatch()
 
-    /// The heartbeat's connection, THROUGH this tunnel or not at all (MR-953
-    /// F1, TunnelHeartbeatTransport). It was a URLSession, which
-    /// NetworkExtension routes outside the provider's own tunnel: the bearer
-    /// token, the key id and a lookup of api.birdo.app left from the user's
-    /// real IP every 30 s. Still no cookie, cache or disk (a raw TLS
-    /// connection keeps nothing), and still SPKI-PINNED like the host
-    /// APIClient (`HeartbeatPins`): this connection carries the account's
-    /// bearer token every 30 s for the tunnel's whole life.
+    /// The heartbeat's way THROUGH this tunnel or not at all (MR-953 F1,
+    /// TunnelHeartbeatTransport). NOT USED yet: it has not run on a device, and
+    /// a beat that never arrives costs a working tunnel its key after 12
+    /// minutes. Until it has, `sendHeartbeat` goes out as in 1.4.40. Going back
+    /// is that one send (TunnelRouteContractGuardTests).
     private lazy var heartbeatTransport = TunnelHeartbeatTransport(provider: self)
 
-    /// The ONE request this extension sends OUTSIDE its tunnel: the MR-1623
-    /// dead-key probe (`probeDeadKey`), by the owner's decision of 2026-12-05
-    /// (MR-2339, option (a)). It is asked only right after the tunnel was
-    /// judged dead, and it must be answered then, which only a connection
-    /// outside the tunnel can be: that is how a revoked or reaped key is found
-    /// on a dead tunnel, instead of minutes later. NetworkExtension routes a
-    /// URLSession here outside the tunnel. Ephemeral, no cookie or cache, and
-    /// SPKI-PINNED with the beat's own pin set and decision
-    /// (`DeadKeyProbePinningDelegate`, `HeartbeatPins`). Nothing else may use
-    /// it (TunnelRouteContractGuardTests).
+    /// What this extension sends OUTSIDE its tunnel: the 30 s beat for now
+    /// (`sendHeartbeat`), and the MR-1623 dead-key probe (`probeDeadKey`), by
+    /// the owner's decision of 2026-12-05 (MR-2339, option (a)). The probe is
+    /// asked only right after the tunnel was judged dead, and it must be
+    /// answered then, which only a connection outside the tunnel can be: that
+    /// is how a revoked or reaped key is found on a dead tunnel, instead of
+    /// minutes later. NetworkExtension routes a URLSession here outside the
+    /// tunnel. Ephemeral, no cookie or cache, and SPKI-PINNED
+    /// (`DeadKeyProbePinningDelegate`, `HeartbeatPins`): both requests carry
+    /// the account's bearer token. Nothing else may use it
+    /// (TunnelRouteContractGuardTests).
     private lazy var deadKeyProbeSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 20
@@ -669,12 +666,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// suspended. Transport failures and a stale-token 401 are IGNORED — a
     /// missed heartbeat or an expired token must never kill a live tunnel.
     ///
-    /// MR-953 F1 limit: the beat goes THROUGH the tunnel, so `{valid:false}`
-    /// arrives only while the node still carries this peer (a revoked key on a
-    /// live node). A node that has already dropped the peer carries nothing.
-    /// That is found by the dead-tunnel check below (MR-1622) and its dead-key
-    /// probe (MR-1623), the one request sent outside the tunnel (owner
-    /// decision, MR-2339 option (a); `deadKeyProbeSession`).
+    /// The beat goes outside the tunnel, so it is answered on a dead tunnel
+    /// too: its answer proves the key, never the data plane. A tunnel that
+    /// carries nothing is found by the dead-tunnel check below (MR-1622), with
+    /// its dead-key probe (MR-1623).
     private func startHeartbeat(keyId: String, token: String, clientVersion: String) {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
@@ -687,8 +682,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let beatEvery = max(1, Int((Self.heartbeatInterval / tick).rounded()))
         heartbeatTask = Task { [weak self] in
             // MR-2831 (#710's review, LOW-3): the beat runs beside this loop, never
-            // awaited by it, one at a time (`HeartbeatSingleFlight`). Through
-            // the tunnel, a beat on a dead tunnel runs to its 20 s deadline,
+            // awaited by it, one at a time (`HeartbeatSingleFlight`). On a
+            // network that does not answer, a beat runs to its 20 s timeout,
             // and awaiting it held the liveness sample below back by those
             // 20 s. A beat still running when the next is due is skipped. The
             // loop's cancellation cancels the beat in flight at once, so a
@@ -707,8 +702,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     ticks += 1
                     // Data-plane liveness FIRST, and independently of the network
                     // heartbeat below. The heartbeat cannot detect a dead tunnel: its
-                    // request goes through the tunnel (MR-953 F1), so the one condition
-                    // worth detecting is exactly the condition that disables the detector.
+                    // request goes outside the tunnel, so a dead one answers it as well.
                     // Battery: while the tunnel is idle one read every third tick
                     // (30 s) is enough; traffic flowing keeps the 10 s cadence,
                     // and so does the wait for a handshake after a return.
@@ -763,14 +757,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         let result: Result<(Data, URLResponse), Error>
         do {
-            result = .success(try await heartbeatTransport.send(request))
+            // As in 1.4.40, outside the tunnel. The way through it
+            // (`heartbeatTransport`, MR-953 F1) waits for its device run.
+            result = .success(try await deadKeyProbeSession.data(for: request))
         } catch {
             result = .failure(error)
         }
-        // Any answer came through the tunnel, one that refuses too. Noted after
-        // the reply is judged, so an ending is never taken for a tunnel that
-        // is back.
-        defer { if case .success = result { noteCheckInAnswered() } }
         // MR-2832 (#710's review, LOW-4): what the result means is
         // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
         // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
@@ -782,8 +774,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             // an additive field never fails the reply.
             actOnHeartbeat(reply, keyId: keyId)
         case .skipped:
-            // MR-953 F1: no way into the tunnel, so the beat is skipped. It is
-            // never sent around the tunnel instead.
+            // MR-953 F1: only the way through the tunnel ends like this: no way
+            // in, and nothing is sent around the tunnel instead.
             os_log("Heartbeat skipped: no route into the tunnel", log: log, type: .info)
         case .transportFailed(let cause):
             // Transient transport failure — NEVER tear down over a missed beat.
@@ -831,9 +823,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// reads its own (review MEDIUM-2): the host's `HeartbeatResult` and decoder.
     ///
     /// It goes OUTSIDE the tunnel, on purpose: the owner's decision of
-    /// 2026-12-05 (MR-2339, option (a)) keeps it on `deadKeyProbeSession`, the
-    /// one request this extension sends outside its tunnel, while the 30 s beat
-    /// goes through it (`heartbeatTransport`, MR-953 F1). NetworkExtension
+    /// 2026-12-05 (MR-2339, option (a)) keeps it on `deadKeyProbeSession`,
+    /// whichever way the 30 s beat goes (`sendHeartbeat`). NetworkExtension
     /// routes a packet tunnel provider's own connections outside its tunnel
     /// (that is how wg-go's UDP socket here reaches the relay at all). So it is
     /// answered on a dead tunnel too, and its answer proves the key, never the
@@ -1003,12 +994,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         heartbeatLock.lock()
         defer { heartbeatLock.unlock() }
         return _heldTunnel?.look(uapi, keyIsSettled: _heartbeatState.settled && _heartbeatState.keyId == keyId) ?? .over
-    }
-
-    private func noteCheckInAnswered() {
-        heartbeatLock.lock()
-        defer { heartbeatLock.unlock() }
-        _heldTunnel?.noteCheckIn()
     }
 
     /// The held tunnel carries traffic again: the trip is over, the session
@@ -1561,10 +1546,9 @@ enum TunnelError: Error, LocalizedError {
 
 // MARK: - Certificate Pinning (extension copy)
 
-/// SPKI pinning for the heartbeat's TLS connection (TunnelHeartbeatTransport)
-/// and for the dead-key probe's session (`DeadKeyProbePinningDelegate`). It
-/// was the heartbeat URLSession's delegate until the heartbeat moved into the
-/// tunnel (MR-953 F1); the pin set and the check are unchanged.
+/// SPKI pinning for the session of the heartbeat and the dead-key probe
+/// (`DeadKeyProbePinningDelegate`) and for the heartbeat's way through the
+/// tunnel (TunnelHeartbeatTransport): one pin set, one check.
 ///
 /// The appex and the host app do not share source files, so — exactly like
 /// `sharedAccessGroup` above — this is a deliberate per-target copy of the
@@ -1637,9 +1621,9 @@ enum HeartbeatPins {
     }
 }
 
-/// The dead-key probe's URLSession delegate (`deadKeyProbeSession`, owner
-/// decision MR-2339 option (a)). The one request outside the tunnel is pinned
-/// exactly as the beat is: the same pin set and the same decision
+/// The delegate of `deadKeyProbeSession`, which carries the heartbeat and the
+/// dead-key probe (owner decision MR-2339 option (a)) outside the tunnel. Both
+/// are pinned with the one pin set and the one decision
 /// (`HeartbeatPins.isTrusted`, `PinnedTrust`). Fails CLOSED: a server-trust
 /// challenge that does not pass is cancelled.
 private final class DeadKeyProbePinningDelegate: NSObject, URLSessionDelegate {

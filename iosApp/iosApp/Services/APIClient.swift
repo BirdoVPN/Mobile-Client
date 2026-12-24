@@ -2086,6 +2086,8 @@ struct VpnStats: Sendable, Equatable {
     let bandwidthIsFresh: Bool?
     let hasPremiumServers: Bool
     let subscriptionEndsAt: String?
+    /// MR-3088: whether the plan ends or renews on that day.
+    let renewal: PlanRenewal?
     /// Where the plan was bought — the backend resolver's EntitlementSource
     /// ("WEB", "APPLE_APP_STORE", "GOOGLE_PLAY", "FREE_FLOOR"). NOT sent by
     /// `/vpn/stats` today; read when it is, so the paywall can tell a web or
@@ -2123,6 +2125,7 @@ extension VpnStats: Decodable {
         subscriptionEndsAt = try c.decodeIfPresent(String.self, forKey: .subscriptionEndsAt)
         // `try?`: optional, informational fields must never fail the plan
         // snapshot every gate in the app reads.
+        renewal = try? PlanRenewal(from: decoder)
         source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? nil
         liveSources = (try? c.decodeIfPresent([String].self, forKey: .liveSources)) ?? nil
     }

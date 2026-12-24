@@ -114,28 +114,43 @@ cannot compile.
 
 The extension's 30 s heartbeat used a URLSession, which NetworkExtension routes
 outside the provider's own tunnel: the bearer token, the key id and a lookup of
-api.birdo.app left from the user's real IP every 30 s. It now goes THROUGH the
-tunnel (`TunnelHeartbeatTransport`): Network.framework on `virtualInterface`
+api.birdo.app left from the user's real IP every 30 s.
+
+**In use: still that way, as in 1.4.40.** The beat goes out on
+`deadKeyProbeSession`, pinned (`HeartbeatPins`, `PinnedTrust`). The way through
+the tunnel is in the tree with its tests, and nothing uses it: it has not run on
+a device yet, and a beat that never arrives costs a working tunnel its key after
+12 minutes. When it has run, one line goes back
+(`PacketTunnelProvider.sendHeartbeat`), and
+`TunnelRouteContractGuardTests.testTheHeartbeatGoesOutAsIn1440` with it. Until
+then an answered beat proves the key and never the tunnel, so it does not take
+back a tunnel the breaker holds (`HeldTunnel`): only data that arrived does.
+
+The way THROUGH the tunnel, not in use yet (`TunnelHeartbeatTransport`):
+Network.framework on `virtualInterface`
 (iOS 18 / macOS 15), `createTCPConnectionThroughTunnel` before that, TLS 1.2 or
 newer, SPKI-pinned (`HeartbeatPins`, `PinnedTrust`). With no way into the
 tunnel the beat is skipped; it is never sent around the tunnel. Tests:
 `HeartbeatHTTPTests`, `HeartbeatExchangeTests`, `HeartbeatTrustTests`,
 `TunnelRouteContractGuardTests`.
 
-One request stays outside, by the owner's decision of 2026-12-05 (option (a)):
-the MR-1623 dead-key probe (`deadKeyProbeSession`, pinned with the same pins
-and decision). It is sent only right after the tunnel was judged dead, when
-only an answer from outside the tunnel can arrive; that is how a revoked or
-reaped key is found on a dead tunnel. The probe's send is its one switch point,
-and `TunnelRouteContractGuardTests` fails if any other URLSession request
-appears in the provider.
+One request stays outside whichever way the beat goes, by the owner's decision
+of 2026-12-05 (option (a)): the MR-1623 dead-key probe (`deadKeyProbeSession`,
+pinned with the same pins and decision). It is sent only right after the tunnel
+was judged dead, when only an answer from outside the tunnel can arrive; that
+is how a revoked or reaped key is found on a dead tunnel. The probe's send is
+its one switch point, and `TunnelRouteContractGuardTests` fails if a URLSession
+request other than the beat's and the probe's appears in the provider.
 
-The cost of the beat going through the tunnel: its `{valid:false}` answer
+The cost of a beat that goes through the tunnel: its `{valid:false}` answer
 arrives only while the node still carries the peer. A node that has already
 dropped the peer carries nothing; the dead-tunnel check (MR-1622) and the
 dead-key probe find that instead.
 
 #### Bounds and accepted costs (MR-2833, from #710's review)
+
+The first point is about the probe and holds now. The others are about the way
+through the tunnel.
 
 - **How often the probe leaves the tunnel.** Only after a dead-tunnel verdict.
   When the answer hands the session to the host and the verdict was the fast

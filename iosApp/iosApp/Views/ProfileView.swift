@@ -426,6 +426,7 @@ struct ProfileView: View {
         let dateLine = PlanDateLine.text(plan: plan, status: subscription?.status,
                                          source: subscription?.source,
                                          endsAt: subscription?.subscriptionEndsAt,
+                                         renewal: subscription?.renewal,
                                          web: authVM.user?.billing)
 
         return BirdoCard(cornerRadius: 20, horizontalPadding: 18, verticalPadding: 18) {
