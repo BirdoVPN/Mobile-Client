@@ -23,6 +23,7 @@ import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
 import io.mockk.verifyOrder
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -460,6 +461,8 @@ class BirdoVpnServiceLifecycleTest {
         field.setBoolean(null, enabled)
     }
 
+    private fun handshakeNow() = "last_handshake_time_sec=${System.currentTimeMillis() / 1_000}\n"
+
     /** Arrange a plain WireGuard setup that reaches wgTurnOn; returns the call order. */
     private fun arrangeTunnelStart(protectSucceeds: Boolean): MutableList<String> {
         val order = mutableListOf<String>()
@@ -471,6 +474,9 @@ class BirdoVpnServiceLifecycleTest {
         every { WgNative.turnOn(any(), any(), any()) } answers { order += "turnOn"; 7 }
         every { WgNative.getSocketV4(7) } returns 41
         every { WgNative.getSocketV6(7) } returns 42
+        // The first probe read finds a handshake, unless a test says otherwise.
+        every { WgNative.canReadConfig() } returns true
+        every { WgNative.getConfig(any()) } answers { handshakeNow() }
         every { service.protect(any<Int>()) } answers { order += "protect:${firstArg<Int>()}"; protectSucceeds }
         mockkObject(WireGuardConfigBuilder)
         every { WireGuardConfigBuilder.build(any(), any()) } returns mockk(relaxed = true)
@@ -535,6 +541,125 @@ class BirdoVpnServiceLifecycleTest {
         handshook.set(true)
         waitFor("Protected after the handshake") { BirdoVpnService.currentState == VpnState.Connected }
         assertTrue(BirdoVpnService.connectedSince > 0L)
+    }
+
+    // ── MR-980: a probe that cannot look is not a handshake ──────────────
+
+    /** How often [block] asked VpnManager to try the Stealth transport. */
+    private fun stealthFallbacksDuring(block: () -> Unit): Int {
+        val asked = AtomicInteger(0)
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined)
+        val watching = scope.launch { BirdoVpnService.transportBlockedFlow.collect { asked.incrementAndGet() } }
+        try { block() } finally { watching.cancel() }
+        return asked.get()
+    }
+
+    /** Starts the tunnel and waits for the Error its probe ends in; the order says what came down after what. */
+    private fun failsUnverified(order: MutableList<String>): VpnState.Error {
+        every { WgNative.turnOff(any()) } answers { order += "turnOff:${firstArg<Int>()}" }
+        every { anyConstructed<VpnService.Builder>().establish() } answers {
+            order += "establish"
+            mockk<ParcelFileDescriptor>(relaxed = true)
+        }
+        startTunnel()
+        waitFor("the probe's verdict") { BirdoVpnService.currentState is VpnState.Error }
+        assertEquals("nothing was ever Protected", 0L, BirdoVpnService.connectedSince)
+        return BirdoVpnService.currentState as VpnState.Error
+    }
+
+    /** wgTurnOn refusing the config ends in the same Error, so nothing on screen tells the two apart. */
+    private val failedSetup = VpnState.Error(SessionCopy.ENGINE_FAILED, FailureKind.NEVER_ESTABLISHED)
+
+    @Test
+    fun `a build that cannot read wg-go's config fails the connect, block first, and does not try Stealth`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        every { WgNative.canReadConfig() } returns false
+
+        val asked = stealthFallbacksDuring { assertEquals(failedSetup, failsUnverified(order)) }
+
+        assertEquals("a probe that cannot look says nothing about the network", 0, asked)
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertEquals(listOf("establish", "turnOn", "protect:41", "protect:42", "establish", "turnOff:7"), order)
+    }
+
+    @Test
+    fun `with the kill switch off the same failure takes the tunnel down and blocks nothing`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        setKillSwitchEnabled(false)
+        every { WgNative.canReadConfig() } returns false
+
+        assertEquals(failedSetup, failsUnverified(order))
+
+        assertFalse(BirdoVpnService.killSwitchActive)
+        assertEquals(listOf("establish", "turnOn", "protect:41", "protect:42", "turnOff:7"), order)
+    }
+
+    @Test
+    fun `a probe that throws once is tried again, and the second look decides`() {
+        arrangeTunnelStart(protectSucceeds = true)
+        val handshook = AtomicBoolean(false)
+        val reads = AtomicInteger(0)
+        every { WgNative.getConfig(7) } answers {
+            check(reads.incrementAndGet() > 1) { "the first read fails" }
+            if (handshook.get()) handshakeNow() else "last_handshake_time_sec=0\n"
+        }
+
+        startTunnel()
+
+        // The failed look alone decides nothing, either way.
+        waitFor("two reads after the failed one") { reads.get() >= 3 }
+        assertEquals(VpnState.Connecting, BirdoVpnService.currentState)
+
+        handshook.set(true)
+        waitFor("Protected after the handshake") { BirdoVpnService.currentState == VpnState.Connected }
+    }
+
+    @Test
+    fun `a probe that throws twice fails the connect and does not try Stealth`() {
+        val order = arrangeTunnelStart(protectSucceeds = true)
+        val reads = AtomicInteger(0)
+        every { WgNative.getConfig(7) } answers { reads.incrementAndGet(); error("wg-go read failed") }
+
+        val asked = stealthFallbacksDuring { assertEquals(failedSetup, failsUnverified(order)) }
+
+        assertEquals(0, asked)
+        assertEquals("one more try, not a loop", 2, reads.get())
+        assertTrue(BirdoVpnService.killSwitchActive)
+    }
+
+    /** Without this, a fallback that nobody can see would make the two zeros above worthless. */
+    @Test
+    fun `a transport without a handshake does ask for Stealth`() {
+        setField("tunnelHandle", 7)
+        assertEquals(1, stealthFallbacksDuring { probeVerdict(TransportProbe.Result.BLOCKED, onStealthTransport = false) })
+    }
+
+    @Test
+    fun `a live rebuild whose probe cannot look fails closed after the swap, not before`() {
+        val order = mutableListOf<String>()
+        val gen = arrangeLiveSession(order)
+        every { WgNative.getConfig(8) } answers { error("wg-go read failed") }
+        every { anyConstructed<VpnService.Builder>().establish() } answers {
+            order += "establish"
+            mockk<ParcelFileDescriptor>(relaxed = true)
+        }
+        val outcome = BirdoVpnService.expectLiveRebuild(43L)
+
+        val asked = stealthFallbacksDuring {
+            liveRebuild(gen, 43L)
+            waitFor("the rebuild verdict") { outcome.isCompleted }
+        }
+
+        assertEquals(LiveRebuildPolicy.Event.FAILED_AFTER_SWAP, kotlinx.coroutines.runBlocking { outcome.await() })
+        // The old tunnel goes only once the new one is up, the new one only once the block is.
+        assertEquals(listOf("establish", "turnOff:7", "turnOn", "protect:51", "establish", "turnOff:8"), order)
+        // As the swap's own failures: closed, and not "the server did not answer".
+        assertEquals(
+            VpnState.Error(SessionCopy.switchFailedClosed(true), FailureKind.NEVER_ESTABLISHED),
+            BirdoVpnService.currentState,
+        )
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertEquals(0, asked)
     }
 
     // ── A1-034: the live rebuild, on the running service ─────────────────
@@ -685,8 +810,7 @@ class BirdoVpnServiceLifecycleTest {
 
         assertEquals(listOf("establish", "turnOff:7", "turnOn", "protect:51"), order)
         assertEquals(8, field("tunnelHandle"))
-        // The probe's verdict (this build cannot read wg-go's config, so it
-        // reports HANDSHAKE_OK) commits it.
+        // The probe sees the new peer's handshake, and that commits it.
         waitFor("the rebuild verdict") { outcome.isCompleted }
         assertEquals(LiveRebuildPolicy.Event.NEW_PEER_HANDSHAKED, kotlinx.coroutines.runBlocking { outcome.await() })
         waitFor("Connected") { BirdoVpnService.currentState == VpnState.Connected }
@@ -1463,6 +1587,191 @@ class BirdoVpnServiceLifecycleTest {
         assertFalse("the transport probe outlived the service", probe.isAlive)
     }
 
+    // ── MR-1003: a setup step that hangs does not hold the tunnel thread ─
+
+    /** A mocked step that ends at [release], or after 5 s: waiting for it fails a test, it does not hang the suite. */
+    private class HungStep {
+        private val gate = java.util.concurrent.CountDownLatch(1)
+        @Volatile var reached = false
+        fun hang() { reached = true; gate.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        fun release() = gate.countDown()
+    }
+
+    /** Runs [block] on this thread, as the tunnel executor would, and fails when it waited for the [HungStep]. */
+    private fun withoutWaitingForTheStep(block: () -> Unit) {
+        val started = System.nanoTime()
+        block()
+        val waitedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("the tunnel thread waited $waitedMs ms for a hung step", waitedMs < 3_000)
+    }
+
+    /** A Stealth config whose Xray start is [hung]. Gives the number of times Xray was stopped so far. */
+    private fun arrangeHungStealth(hung: HungStep): AtomicInteger {
+        arrangeTunnelStart(protectSucceeds = true)
+        setField("stealthRequested", true)
+        service.setupStepLimitMs = 100
+        mockkObject(XrayManager)
+        val stops = AtomicInteger(0)
+        every { XrayManager.isAvailable(any()) } returns true
+        every { XrayManager.stop() } answers { stops.incrementAndGet(); Unit }
+        coEvery { XrayManager.start(any(), any(), any(), any()) } answers { hung.hang(); true }
+        BirdoVpnService.setConfig(stealthGrantWithoutEndpoint().copy(xrayEndpoint = "203.0.113.7:443"))
+        return stops
+    }
+
+    /** [arrangeHungStealth], and the START that runs into it. */
+    private fun startTunnelWithHungStealth(hung: HungStep): AtomicInteger {
+        val stops = arrangeHungStealth(hung)
+        withoutWaitingForTheStep { startTunnel() }
+        return stops
+    }
+
+    /** A START as the app sends it: through onStartCommand, onto the service's one tunnel thread. */
+    private fun sendStart(stealth: Boolean) {
+        val start = mockk<Intent>(relaxed = true) {
+            every { this@mockk.action } returns BirdoVpnService.ACTION_START
+            every { getStringExtra(any()) } returns null
+            every { getStringArrayExtra(any()) } returns null
+            every { getBooleanExtra(BirdoVpnService.EXTRA_KILL_SWITCH, any()) } returns true
+            every { getBooleanExtra(BirdoVpnService.EXTRA_STEALTH_REQUESTED, any()) } returns stealth
+        }
+        service.onStartCommand(start, 0, 1)
+    }
+
+    @Test
+    fun `the next connect, without Stealth, comes up while the Stealth start before it still hangs`() {
+        val hung = HungStep()
+        val stops = arrangeHungStealth(hung)
+        sendStart(stealth = true)
+        waitFor("the Stealth start to hang") { hung.reached }
+
+        BirdoVpnService.setConfig(stealthGrantWithoutEndpoint().copy(stealthEnabled = false))
+        sendStart(stealth = false)
+
+        // waitFor gives up after 3 s, the hung step after 5: this cannot pass by waiting for it.
+        waitFor("the next connect to come up") { BirdoVpnService.currentState == VpnState.Connected }
+        verify(exactly = 1) { WgNative.turnOn(any(), any(), any()) }
+        assertFalse(BirdoVpnService.stealthActive)
+
+        // The first one's late end takes its own Xray down, and nothing of the session that runs now.
+        val before = stops.get()
+        hung.release()
+        waitFor("the late Xray to be stopped") { stops.get() > before }
+        assertEquals(VpnState.Connected, BirdoVpnService.currentState)
+        assertEquals(7, field("tunnelHandle"))
+    }
+
+    @Test
+    fun `a Stealth start that hangs fails the setup with the block up, and is stopped when it ends after all`() {
+        mockkObject(FaultReporter)
+        every { FaultReporter.report(any(), any(), any(), any()) } just Runs
+        val hung = HungStep()
+
+        val stops = startTunnelWithHungStealth(hung)
+
+        // The same end as any other Stealth that does not start.
+        val error = BirdoVpnService.currentState as VpnState.Error
+        assertEquals(SessionCopy.STEALTH_FAILED, error.message)
+        assertEquals(FailureKind.STEALTH_FAILED, error.kind)
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertFalse(BirdoVpnService.stealthActive)
+        verify(exactly = 0) { WgNative.turnOn(any(), any(), any()) }
+        verify(exactly = 1) {
+            FaultReporter.report(FaultReporter.PATH_CONNECT, "setup_step_timed_out", any(), any())
+        }
+
+        // It ends late: an Xray nobody uses any more must not stay up.
+        val before = stops.get()
+        hung.release()
+        waitFor("the late Xray to be stopped") { stops.get() > before }
+    }
+
+    @Test
+    fun `a Stealth start that ends after the service is gone is stopped as well`() {
+        val hung = HungStep()
+        val stops = startTunnelWithHungStealth(hung)
+        service.onDestroy()
+
+        val before = stops.get()
+        hung.release()
+
+        // The tunnel executor takes nothing any more by now.
+        waitFor("the late Xray to be stopped") { stops.get() > before }
+    }
+
+    @Test
+    fun `a Stealth start that ends late does not stop the Stealth of a newer session`() {
+        val hung = HungStep()
+        val stops = startTunnelWithHungStealth(hung)
+        @Suppress("UNCHECKED_CAST")
+        (field("_stealthActiveFlow") as kotlinx.coroutines.flow.MutableStateFlow<Boolean>).value = true
+
+        val before = stops.get()
+        hung.release()
+
+        // The end is acted on at once, so this is long enough to see it.
+        Thread.sleep(300)
+        assertEquals("the late end stopped the newer session's Xray", before, stops.get())
+    }
+
+    /** Every key exchange is [hung]; when it ends, it has derived a PSK. Gives whether a PSK was taken back. */
+    private fun arrangeHungKeyExchange(hung: HungStep): AtomicBoolean {
+        every { prefs.quantumProtectionEnabled } returns true
+        recordPq()
+        service.setupStepLimitMs = 100
+        coEvery { BirdoPqManager.performKeyExchange(any(), any(), any()) } answers {
+            hung.hang()
+            PqExchange.Derived("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=")
+        }
+        // Without a key: every other stop names the pair of its session.
+        val takenBack = AtomicBoolean(false)
+        every { BirdoPqManager.stop(null) } answers { takenBack.set(true) }
+        return takenBack
+    }
+
+    @Test
+    fun `a key exchange that hangs fails the setup with no tunnel, and leaves no PSK when it ends after all`() {
+        arrangeTunnelStart(protectSucceeds = true)
+        val hung = HungStep()
+        val takenBack = arrangeHungKeyExchange(hung)
+        setField("sessionPqKey", "pq-key-A")
+        BirdoVpnService.setConfig(quantumGrant("203.0.113.7:51820"))
+
+        withoutWaitingForTheStep { startTunnel() }
+
+        val error = BirdoVpnService.currentState as VpnState.Error
+        assertEquals(SessionCopy.QUANTUM_FAILED, error.message)
+        assertEquals(FailureKind.QUANTUM_FAILED, error.kind)
+        assertTrue(BirdoVpnService.killSwitchActive)
+        assertFalse(BirdoVpnService.quantumActive)
+        verify(exactly = 0) { WgNative.turnOn(any(), any(), any()) }
+
+        assertFalse(takenBack.get())
+        hung.release()
+        waitFor("the late PSK to be wiped") { takenBack.get() }
+    }
+
+    @Test
+    fun `a live rebuild whose key exchange hangs keeps the old session`() {
+        val order = mutableListOf<String>()
+        val gen = arrangeLiveSession(order)
+        val hung = HungStep()
+        arrangeHungKeyExchange(hung)
+        setField("sessionPqKey", "pq-key-A")
+        BirdoVpnService.setRebuildConfig(quantumGrant("198.51.100.9:51820", keyId = "key-456"))
+        val outcome = BirdoVpnService.expectLiveRebuild(47L)
+
+        withoutWaitingForTheStep { liveRebuild(gen, 47L, pqKey = "pq-key-B") }
+        hung.release()
+
+        assertTrue(outcome.isCompleted)
+        assertEquals(LiveRebuildPolicy.Event.FAILED_BEFORE_SWAP, kotlinx.coroutines.runBlocking { outcome.await() })
+        assertFalse(order.any { it.startsWith("turnOff") || it == "turnOn" })
+        assertEquals(VpnState.Connected, BirdoVpnService.currentState)
+        assertEquals(7, field("tunnelHandle"))
+        assertEquals("pq-key-A", field("sessionPqKey"))
+    }
+
     // ── P1-dk-probe-skip-on-unstarted-stealth ────────────────────────────
 
     private fun stealthGrantWithoutEndpoint() = ConnectResponse(
@@ -1600,10 +1909,254 @@ class BirdoVpnServiceLifecycleTest {
         startTunnel()
 
         // An Adaptive Transport fallback, say: nothing on screen claims
-        // Stealth, and the probe's verdict decides (this build cannot read
-        // wg-go's config, so it reports HANDSHAKE_OK).
+        // Stealth, and the probe's verdict decides.
         assertEquals("turnOn", order.first())
         assertFalse(BirdoVpnService.stealthActive)
         waitFor("the probe verdict") { BirdoVpnService.currentState == VpnState.Connected }
+    }
+
+    // ── MR-953 F5 (review of #622): every way out of Stealth ends it ─────
+    //
+    // The Stealth flag outlived failed and abandoned setups: only stopTunnel
+    // and switchTeardown reset it. A Stealth connect that timed out on a
+    // network blocking DoH left it true with no Xray running, and DohResolver
+    // then failed closed for the life of the process, sign-in included. Each
+    // test below starts from a running Stealth session and takes one exit.
+
+    private fun stealthFlag(): kotlinx.coroutines.flow.MutableStateFlow<Boolean> {
+        val f = BirdoVpnService::class.java.getDeclaredField("_stealthActiveFlow")
+        f.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        return f.get(null) as kotlinx.coroutines.flow.MutableStateFlow<Boolean>
+    }
+
+    private fun invokePrivate(name: String, types: Array<Class<*>>, vararg args: Any?): Any? =
+        BirdoVpnService::class.java.getDeclaredMethod(name, *types).apply { isAccessible = true }.invoke(service, *args)
+
+    private fun publish(state: VpnState) {
+        BirdoVpnService.Companion::class.java.getDeclaredMethod("updateState", VpnState::class.java)
+            .apply { isAccessible = true }
+            .invoke(BirdoVpnService.Companion, state)
+    }
+
+    private fun currentGen(): Long = (field("transitionGen") as AtomicLong).get()
+
+    /** Xray is up and Stealth is on when [exit] runs; Stealth must be over after it. */
+    private fun assertExitEndsStealth(exit: String, run: () -> Unit) {
+        mockkObject(XrayManager)
+        every { XrayManager.stop() } just Runs
+        stealthFlag().value = true
+        run()
+        waitFor("$exit to end Stealth") { !BirdoVpnService.stealthActive }
+        verify(atLeast = 1) { XrayManager.stop() }
+    }
+
+    @Test
+    fun `a stealth connect that times out ends stealth`() {
+        assertExitEndsStealth("the connect timeout") {
+            publish(VpnState.StealthConnecting)
+            invokePrivate("onConnectTimeout", emptyArray())
+        }
+    }
+
+    @Test
+    fun `a failed stealth setup ends stealth`() {
+        assertExitEndsStealth("failSetup") {
+            invokePrivate(
+                "failSetup",
+                arrayOf(Long::class.javaPrimitiveType!!, String::class.java, FailureKind::class.java),
+                currentGen(),
+                SessionCopy.STEALTH_FAILED,
+                FailureKind.STEALTH_FAILED,
+            )
+        }
+    }
+
+    @Test
+    fun `a stealth setup a newer transition superseded ends stealth`() {
+        assertExitEndsStealth("supersededAt") {
+            val stale = currentGen()
+            (field("transitionGen") as AtomicLong).incrementAndGet()
+            val abandoned = invokePrivate(
+                "supersededAt",
+                arrayOf(Long::class.javaPrimitiveType!!, String::class.java),
+                stale,
+                "test",
+            )
+            assertEquals(true, abandoned)
+        }
+    }
+
+    @Test
+    fun `xray exiting on its own ends stealth`() {
+        assertExitEndsStealth("onXrayExited") {
+            setField("tunnelHandle", 7)
+            invokePrivate("onXrayExited", arrayOf(Long::class.javaPrimitiveType!!), currentGen())
+        }
+    }
+
+    @Test
+    fun `releasing a give-up's block ends stealth`() {
+        assertExitEndsStealth("handleReleaseBlock") {
+            invokePrivate("handleReleaseBlock", emptyArray())
+        }
+    }
+
+    @Test
+    fun `onDestroy ends stealth`() {
+        assertExitEndsStealth("onDestroy") { service.onDestroy() }
+    }
+
+    @Test
+    fun `a stop ends stealth`() {
+        assertExitEndsStealth("stopTunnel") {
+            invokePrivate(
+                "stopTunnel",
+                arrayOf(VpnState.Error::class.java, Boolean::class.javaPrimitiveType!!),
+                null,
+                false,
+            )
+        }
+    }
+
+    @Test
+    fun `a switch teardown ends stealth`() {
+        assertExitEndsStealth("switchTeardown") {
+            invokePrivate("switchTeardown", arrayOf(Intent::class.java), intentWith(BirdoVpnService.ACTION_SWITCH_TEARDOWN))
+        }
+    }
+
+    /**
+     * Review of #622, item 2. A server switch or a re-dial is the same
+     * Stealth session the user started, and the re-dial's /connect usually
+     * reuses the bypass client's pooled connection, so it makes no lookup of
+     * its own. The system answer from before Stealth must survive it, or the
+     * next network change leaves every heartbeat without an address: reaped
+     * after five minutes, then a cycle. An error stop keeps it too. Only a
+     * stop the user asked for forgets it.
+     */
+    @Test
+    fun `a switch, a re-dial and an error stop keep the pre-stealth answer, a user stop forgets it`() {
+        val cacheField = app.birdo.vpn.data.network.DohResolver::class.java.getDeclaredField("remembered")
+        cacheField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val live = cacheField.get(app.birdo.vpn.data.network.DohResolver)
+            as MutableMap<String, app.birdo.vpn.data.network.DohResolver.Remembered>
+        val answer = listOf(java.net.InetAddress.getByAddress("api.birdo.app", byteArrayOf(198.toByte(), 51, 100, 7)))
+        var systemCalls = 0
+        // The heartbeat's lookup once the pooled connection is gone: DoH blocked.
+        val beat = {
+            app.birdo.vpn.data.network.DohResolver.resolveWith(
+                "api.birdo.app",
+                { throw java.io.IOException("DoH blocked") },
+                { systemCalls++; answer },
+                { BirdoVpnService.stealthActive },
+                live,
+                { 2_000L },
+            )
+        }
+        val stop = { userInitiated: Boolean ->
+            invokePrivate(
+                "stopTunnel",
+                arrayOf(VpnState.Error::class.java, Boolean::class.javaPrimitiveType!!),
+                null,
+                userInitiated,
+            )
+        }
+        mockkObject(XrayManager)
+        every { XrayManager.stop() } just Runs
+        try {
+            // The connect-time lookup, before Stealth began.
+            live["api.birdo.app"] = app.birdo.vpn.data.network.DohResolver.Remembered(answer, 1_000L, fromSystem = true)
+
+            stealthFlag().value = true
+            invokePrivate("switchTeardown", arrayOf(Intent::class.java), intentWith(BirdoVpnService.ACTION_SWITCH_TEARDOWN))
+            assertFalse(BirdoVpnService.stealthActive)
+            // The re-dial is Stealth again and made no lookup.
+            stealthFlag().value = true
+            assertEquals(answer, beat())
+
+            stop(false)
+            stealthFlag().value = true
+            assertEquals("an error stop forgot the answer", answer, beat())
+
+            stop(true)
+            stealthFlag().value = true
+            try {
+                beat()
+                org.junit.Assert.fail("a user stop must forget the system answer")
+            } catch (_: java.net.UnknownHostException) {
+            }
+            assertEquals("a NEW system-resolver query was made during Stealth", 0, systemCalls)
+        } finally {
+            live.clear()
+        }
+    }
+
+    /**
+     * Review of #622: the Stealth flag is written only by setStealthActive, so
+     * one place says when a Stealth session starts and ends. Every use of `_stealthActiveFlow` is accounted for by name: its
+     * declaration, the public getter, and the function each other use is in.
+     */
+    @Test
+    fun `the stealth flag is written only inside setStealthActive`() {
+        var dir = java.io.File("").absoluteFile
+        while (!java.io.File(dir, "settings.gradle.kts").isFile) dir = dir.parentFile ?: error("repo root not found")
+        // Code only: KDoc and comment lines are dropped, so a comment naming
+        // the flow is not taken for a use.
+        val code = java.io.File(dir, "app/src/main/java/app/birdo/vpn/service/BirdoVpnService.kt").readText()
+            .replace("\r\n", "\n")
+            .lines()
+            .filterNot { line -> line.trimStart().let { it.startsWith("//") || it.startsWith("/*") || it.startsWith("*") } }
+            .joinToString("\n")
+        val uses = Regex("""\b_stealthActiveFlow\b""").findAll(code).map { m ->
+            val lineStart = code.lastIndexOf('\n', m.range.first) + 1
+            val lineEnd = code.indexOf('\n', m.range.first).let { if (it < 0) code.length else it }
+            when (code.substring(lineStart, lineEnd).trim()) {
+                "private val _stealthActiveFlow = MutableStateFlow(false)" -> "declaration"
+                "val stealthActive: Boolean get() = _stealthActiveFlow.value" -> "getter"
+                else -> "inside " + (
+                    Regex("""\bfun\s+(\w+)\s*\(""").findAll(code.substring(0, m.range.first)).lastOrNull()
+                        ?.groupValues?.get(1) ?: "?"
+                    )
+            }
+        }.toList()
+        assertEquals(listOf("declaration", "getter", "inside setStealthActive"), uses)
+    }
+
+    /**
+     * The rest of the exits (the transport probe's no-handshake failure, an
+     * interrupted setup) reach the reset the same way. A stop of Xray that is
+     * not on the list below would be a way out that skips the reset.
+     */
+    @Test
+    fun `stopping xray ends stealth, and only the two callers on the list stop it`() {
+        assertExitEndsStealth("cleanupStealthAndQuantum") {
+            invokePrivate("cleanupStealthAndQuantum", emptyArray())
+        }
+        var dir = java.io.File("").absoluteFile
+        while (!java.io.File(dir, "settings.gradle.kts").isFile) dir = dir.parentFile ?: error("repo root not found")
+        val main = java.io.File(dir, "app/src/main/java")
+        val stops = main.walkTopDown().filter { it.isFile && it.extension == "kt" }.flatMap { file ->
+            val text = file.readText().replace("\r\n", "\n")
+            Regex("""XrayManager\.stop\(""").findAll(text).map { m ->
+                val fn = text.substring(0, m.range.first).substringAfterLast("private fun ").substringBefore("(")
+                "${file.name}:$fn"
+            }
+        }.toList()
+        // Who may stop Xray, and why that leaves no Stealth session without Xray.
+        val allowed = mapOf(
+            "BirdoVpnService.kt:startTunnel" to
+                "takes back a start of Xray that hung and came up after its setup had failed (MR-1003). It runs " +
+                "only while Stealth is off, so it stops no running session and there is no flag to reset.",
+            "BirdoVpnService.kt:cleanupStealthAndQuantum" to
+                "the end of every session and of every failed or abandoned setup. It ends Stealth itself, as shown above.",
+        )
+        assertEquals("the callers that stop Xray are not the ones on the list: $allowed", allowed.keys.toList(), stops)
+        val service = java.io.File(main, "app/birdo/vpn/service/BirdoVpnService.kt").readText()
+        assertTrue(
+            "the first caller must ask whether Stealth is off, or a late start could stop the Xray of a newer session",
+            "undo = { if (!stealthActive) XrayManager.stop() }" in service,
+        )
     }
 }

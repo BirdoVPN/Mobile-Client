@@ -9,8 +9,8 @@ WHY THIS IS NOT `git diff --exit-code`.
 
 Two back-to-back recordings on the SAME emulator are not identical. Measured on
 this app, run 2 against run 1: 28 rules added, 9 removed, 22,687 unchanged --
-0.163% churn, every one of it in timing-dependent background work (Sentry queue
-draining, a Compose paint helper). An exact-match gate would fail every single
+0.163% churn, every one of it in timing-dependent background work (the former crash
+reporter's queue, a Compose paint helper). An exact-match gate would fail every single
 month, and a check that always fails is a check nobody reads: it would be
 switched off, and then the profile would go stale silently, which is the failure
 this whole mechanism exists to prevent.

@@ -48,7 +48,7 @@ struct SettingsView: View {
     @State private var diagnosticsNotice: String?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        ClientIdentity.displayVersion(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)
     }
 
     var body: some View {
@@ -401,6 +401,9 @@ struct SettingsView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .frame(minHeight: 56)
+            // MR-3213: the title clear of the iPad's window buttons; before the
+            // column, where the row still reaches their corner.
+            .windowControlsClearance()
             .adaptiveColumn()
 
             Rectangle()

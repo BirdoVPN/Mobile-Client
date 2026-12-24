@@ -45,16 +45,9 @@ Google Play"; the release workflow uploads DIRECTLY to production — see
 
 ### GitHub secrets (Settings -> Secrets and variables -> Actions)
 
-| Secret        | Required | Source                                                                 |
-| ------------- | -------- | ---------------------------------------------------------------------- |
-| `SENTRY_DSN`  | **Yes**  | Sentry -> Settings -> Projects -> *project* -> Client Keys (DSN).      |
-
-> **The release job FAILS without `SENTRY_DSN`.** `:app:validateSentryDsn`
-> refuses to build a release artifact whose crash reporter would be inert
-> (issue #357) — previously this produced a green build and a silent app.
-> Consumed by the `release` job's job-level `env:` in `android.yml`; both
-> `assembleRelease` and `bundleRelease` inherit it. Debug builds do not need it.
-> Full click path: [`docs/SENTRY-SETUP.md`](./SENTRY-SETUP.md).
+The `secrets.` lines of each workflow name what it reads. `SENTRY_DSN` is not one of
+them any more: it was the address of the Android crash reporter, which a release needed
+up to 1.4.41. The app sends no crash reports now.
 
 ---
 

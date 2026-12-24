@@ -172,6 +172,18 @@ class AuthViewModelTest {
         coVerify(exactly = 4) { repository.retryHeldRefresh() }
     }
 
+    /** MR-1013: nobody else asks for the pair of a sign-in that never came back. */
+    @Test
+    fun `the foreground drops an abandoned sign-in, signed in or not`() = runTest {
+        createLoggedOutViewModel().onAppForeground()
+        io.mockk.verify(exactly = 1) { oauthStore.dropExpired() }
+
+        createLoggedInViewModel().onAppForeground()
+        io.mockk.verify(exactly = 2) { oauthStore.dropExpired() }
+        // Never all of it: the app also comes to the foreground with the answer of a sign-in.
+        io.mockk.verify(exactly = 0) { oauthStore.clear() }
+    }
+
     @Test
     fun `init with network error keeps token-based session and does not crash`() = runTest {
         // Non-401 errors (e.g. network) should not log the user out if a token is stored;

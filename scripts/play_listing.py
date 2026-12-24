@@ -62,7 +62,7 @@ ASSETS = REPO_ROOT / "store-assets"
 LISTING_DIR = ASSETS / "listing" / LANG
 
 CONTACT = {
-    "contactEmail": "support@birdo.app",
+    "contactEmail": "admin@birdo.app",
     "contactWebsite": "https://birdo.app",
     "defaultLanguage": LANG,
 }

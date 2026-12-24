@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/check_r8_keeps.py's worker check (MR-2129).
+"""Self-test for scripts/check_r8_keeps.py's worker check (MR-2129) and its
+WireGuard methods (MR-980).
 
 The R8 job runs the script against the real minified DEX, where today every
 check passes, so a check that could never fail would look the same. These
-fixtures prove each failure the worker check exists to catch: a synthetic DEX
+fixtures prove each failure the two checks exist to catch: a synthetic DEX
 built here, no Android tooling needed. Run: python3 scripts/tests/check_r8_keeps_test.py
 """
 from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import struct
 import sys
 import unittest
@@ -161,6 +163,33 @@ class WorkerCheckTest(unittest.TestCase):
         # Otherwise the check above would pass vacuously on the real build.
         roots = [os.path.join(ROOT, root) for root in r8.DEFAULT_SOURCE_ROOTS]
         self.assertIn(WORKER, r8.find_worker_classes(roots))
+
+
+class WireGuardCheckTest(unittest.TestCase):
+    # Written out, not read from the script: a method dropped there must fail here.
+    METHODS = ("wgTurnOn", "wgTurnOff", "wgGetSocketV4", "wgGetSocketV6", "wgGetConfig")
+
+    def failures_without(self, missing: str | None) -> list[str]:
+        spec = {r8.WIREGUARD_CLASS: [(name, ("I",), PRIVATE) for name in self.METHODS if name != missing]}
+        failures: list[str] = []
+        r8.check_wireguard_methods(classes_of(spec)[r8.WIREGUARD_CLASS], failures)
+        return failures
+
+    def test_a_build_with_every_method_passes(self):
+        self.assertEqual([], self.failures_without(None))
+
+    def test_each_missing_method_fails_by_name(self):
+        for method in self.METHODS:
+            with self.subTest(method):
+                failures = self.failures_without(method)
+                self.assertEqual(1, len(failures))
+                self.assertIn(f"no method named '{method}'", failures[0])
+
+    def test_the_app_looks_up_exactly_these_methods(self):
+        path = os.path.join(ROOT, "app/src/main/java/app/birdo/vpn/service/WgNative.kt")
+        with open(path, encoding="utf-8") as handle:
+            looked_up = re.findall(r'getDeclaredMethod\(\s*"(wg\w+)"', handle.read())
+        self.assertEqual(sorted(self.METHODS), sorted(looked_up))
 
 
 if __name__ == "__main__":

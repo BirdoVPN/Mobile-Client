@@ -7,13 +7,12 @@ import org.junit.Test
 /**
  * Guards the HMAC key-set migration invariant.
  *
- * The real sign/verify path needs AndroidKeyStore and cannot run as a plain unit
- * test, but the migration hazard is not in the crypto — it is in the key LISTS,
- * and that part is pure data.
+ * The real sign/verify path is in SettingsSignatureTest. The migration hazard is
+ * not in the crypto — it is in the key LISTS, and that part is pure data.
  *
  * The hazard: adding a key to `PROTECTED_KEYS` changes the canonical string, so
- * every installed app fails `verify` once and `resetToSafeDefaults` wipes the
- * user's kill switch, DNS and split tunnel. That is indistinguishable from the
+ * every installed app fails `verify` once and `resetToSafeDefaults` takes the
+ * user's Multi-Hop, DNS and split tunnel away. That is indistinguishable from the
  * tamper response it is not, it happens to EVERY user at once, and it only shows
  * up after release. These assertions fail in CI instead.
  */

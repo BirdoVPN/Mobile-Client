@@ -3122,13 +3122,12 @@ class VpnManagerTest {
         }
     }
 
-    // ── MR-2595 review of #675, L3: the counts survive a release build ────
+    // ── MR-2595 review of #675, L3: the counts of the retry ───────────────
 
     @Test
-    fun `MR-2595 the retry's counts also reach the crash-report trail, never a server`() = runTest {
+    fun `MR-2595 the retry's counts also reach the trail, never a server`() = runTest {
         vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
-        // Release builds strip android.util.Log (proguard-rules.pro); the
-        // breadcrumb trail is what an opted-in report carries.
+        // The trail is a debug build's log line; release builds strip it.
         val trails = recordPublishedErrors()
         keepLastServer()
         coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())

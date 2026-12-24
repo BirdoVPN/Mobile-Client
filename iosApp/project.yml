@@ -80,6 +80,8 @@ packages:
     #      the start/update/resume fails (TunnelSettingsApply.swift). A failed
     #      resume is retried on a timer and then reported to the provider
     #      through onResumeExhausted (TunnelResumeWatchdog.swift).
+    #      TunnelSettingsApplyTimedOut is public (MR-2829), so the provider can
+    #      tell a start the system never answered from one it refused.
     #   6. PacketTunnelSettingsGenerator gives a tunnel with no IPv6 address a
     #      placeholder ULA when IPv6 is routed into it, so ::/0 is installed into
     #      the tunnel instead of being left to the OS (TunnelIPv6Blackhole.swift).
@@ -368,6 +370,10 @@ targets:
       # fallback. Pinned by AccountIdentityTests; UserProfile, its caller, moved
       # from APIClient.swift into AuthWire.swift (MR-1949) and needs it here.
       - path: iosApp/Services/AccountIdentity.swift
+      # MR-3031: the website subscription's dates from /auth/me and the plan
+      # card's date line. Foundation-only by design, pinned by PlanDatesTests;
+      # ProfileView (its caller) cannot be compiled into this bundle.
+      - path: iosApp/Services/PlanDates.swift
       # Owner items 43 / 85 / 97: account deletion's pure decisions — which
       # failures leave the outcome unknown (a deletion's answer dies in the
       # tunnel it just revoked), and the two-factor refusal classification.
@@ -404,6 +410,14 @@ targets:
       # price never cut at AX5). SwiftUI + BirdoTheme + StoreCatalog only,
       # pinned by PricedTitleTests at AX3/AX5.
       - path: iosApp/Views/Components/PrimaryButton.swift
+      # MR-2917: the top of a paywall plan card (name, chips, price: no word or
+      # amount ever broken). SwiftUI + BirdoTheme + StoreCatalog only, laid out
+      # by UnbrokenAmountTests.
+      - path: iosApp/Views/Components/PlanCardHeader.swift
+      # MR-3213: the top bars' clearance of the iPad's window buttons. SwiftUI
+      # only, laid out by WindowControlsClearanceLayoutTests, where no window
+      # buttons are near: there it must change nothing.
+      - path: iosApp/Views/Components/WindowControlsClearance.swift
       # A-L24 / MR-2241: the keychain write's single retry for a freshly minted
       # session. Foundation-only, pinned by SessionPersistenceTests.
       - path: iosApp/Services/SessionPersistence.swift
@@ -490,6 +504,10 @@ targets:
       # (inbound bytes), as on Android. Foundation-only by design, pinned by
       # TunnelProofTests; VpnViewModel and the views cannot be compiled here.
       - path: iosApp/Services/TunnelProof.swift
+      # MR-1041: what a web sign-in keeps while its browser is open, removed at
+      # the app's start. Foundation-only, pinned by PendingSignInTests;
+      # SSOService and BirdoVPNApp cannot be compiled into this bundle.
+      - path: iosApp/Services/PendingSignIn.swift
       # MR-1618: the Forgot-password destination (Foundation-only).
       - path: iosApp/Services/AuthLinks.swift
       # MR-1620/1621: the status label and VoiceOver announcement mapping
