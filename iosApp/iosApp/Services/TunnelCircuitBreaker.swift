@@ -58,7 +58,7 @@ enum TunnelFailureKind: String, Codable, Equatable, Sendable {
     case neverEstablished
 
     /// A handshake DID complete, and later went stale past
-    /// `PacketTunnelProvider.maxHandshakeAge`.
+    /// `DeadTunnelDetector.stallThreshold`.
     ///
     /// Recovery: a re-dial is genuinely likely to work — this is what a NAT
     /// rebind, a node restart or a roaming path change looks like, and the peer

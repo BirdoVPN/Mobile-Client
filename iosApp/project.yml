@@ -49,7 +49,7 @@ settings:
 # extension (to actually carry packets).
 packages:
   WireGuardKit:
-    # VENDORED at iosApp/Vendor/wireguard-apple (tag 1.0.15-26 + 6 local patches).
+    # VENDORED at iosApp/Vendor/wireguard-apple (tag 1.0.15-26 + 7 local patches).
     # Upstream git.zx2c4.com/wireguard-apple is DORMANT (last commit 2023-02-15) and
     # its master (= tag 1.0.16-27) has an INVALID manifest: swift-tools-version:5.3
     # while using .macOS(.v12)/.iOS(.v15), which require 5.5 — SwiftPM under Xcode 16
@@ -87,6 +87,9 @@ packages:
     #      the tunnel instead of being left to the OS (TunnelIPv6Blackhole.swift).
     #      The generator itself is tested by the package's own test target
     #      (Tests/WireGuardKitTests, `swift test` in apple-ci.yml's macOS job).
+    # And one for a tunnel that nothing dials again (no on-demand rule):
+    #   7. WireGuardAdapter.redialPeers sets the same peers anew on the running
+    #      tunnel: a fresh handshake, a new socket, settings untouched.
     path: Vendor/wireguard-apple
 
 targets:
@@ -515,6 +518,10 @@ targets:
       - path: iosApp/Services/ConnectionPhase.swift
       # MR-1622/1623: dead-tunnel detector + old-key probe classification.
       - path: iosApp/Services/DeadTunnelDetector.swift
+      # Asking a silent server again when nothing else would, and the
+      # notification when the VPN ends all the same. Foundation-only.
+      - path: iosApp/Services/TunnelRetry.swift
+      - path: iosApp/Services/TunnelEndNotice.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled
@@ -644,6 +651,10 @@ targets:
       # backstop) and the old-key probe's classification. The extension runs
       # them; Foundation-only so DeadTunnelDetectorTests pins them on CI.
       - path: iosApp/Services/DeadTunnelDetector.swift
+      # What it does about a dead tunnel that nothing would dial again, and what
+      # the user is told when that tunnel ends. Foundation-only.
+      - path: iosApp/Services/TunnelRetry.swift
+      - path: iosApp/Services/TunnelEndNotice.swift
       # Owner item 96: the heartbeat sends the SAME User-Agent and
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on
       # both. Foundation-only, so it adds nothing to the extension's footprint.

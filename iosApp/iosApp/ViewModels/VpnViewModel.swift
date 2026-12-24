@@ -3379,6 +3379,8 @@ final class VpnViewModel: ObservableObject {
     private func noteHandshake(rx: Int64, sampledIn session: Int) {
         if handshakeLatch.observe(rx: rx, sampledIn: session) {
             handshakeProven = true
+            // The kill switch may have been off before this version could ask.
+            if UserDefaults.standard.object(forKey: "kill_switch") as? Bool == false { TunnelEndNoticePermission.ask() }
             // MR-2212: a relay answered, so "Trying another server…" is over.
             relayRecovery = nil
             // MR-2371: the session that was being brought back is up again.
