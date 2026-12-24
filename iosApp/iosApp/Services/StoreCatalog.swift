@@ -475,8 +475,8 @@ enum StoreRestoreOutcome: Equatable, Sendable {
     case failed(String)
 
     static let nothingToRestoreMessage =
-        "No Birdo subscription was found for this Apple ID. If you bought one with a different "
-        + "Apple ID, sign in to that one in the App Store and try again."
+        "No Birdo subscription was found for this Apple Account. If you bought one with a different "
+        + "Apple Account, sign in to that one in the App Store and try again."
 
     var message: String {
         switch self {

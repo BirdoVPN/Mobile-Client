@@ -186,6 +186,8 @@ struct HomeView: View {
                         .frame(minHeight: proxy.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+                // MR-3102: scrolled, the app's name ran over the clock.
+                .topEdgeScrim()
             }
             // MR-3213: inside the ScrollView the top bar's rows have no corner
             // insets, so the window buttons' corner is read here, outside it.
