@@ -427,7 +427,9 @@ struct ProfileView: View {
                                          source: subscription?.source,
                                          endsAt: subscription?.subscriptionEndsAt,
                                          renewal: subscription?.renewal,
-                                         web: authVM.user?.billing)
+                                         web: authVM.user?.billing,
+                                         // Only a plan that was read can show that the profile is old.
+                                         webIsOld: authVM.userIsOld && vpnVM.subscriptionError == nil)
 
         return BirdoCard(cornerRadius: 20, horizontalPadding: 18, verticalPadding: 18) {
             VStack(spacing: 14) {
