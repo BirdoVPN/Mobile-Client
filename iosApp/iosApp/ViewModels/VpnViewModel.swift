@@ -1178,8 +1178,10 @@ final class VpnViewModel: ObservableObject {
                 // data plane works right now, so whatever streak the extension
                 // had recorded against it is spent history. Cleared BEFORE the
                 // kill switch is armed, so the arm can never happen on top of a
-                // stale trip.
-                clearCircuitBreaker()
+                // stale trip. Not a trip itself: these bytes can be older than
+                // it, and the app's own dials have cleared theirs. The
+                // extension clears that one once the tunnel has proven itself.
+                if TunnelBreakerStore.shared.record?.trippedAt == nil { clearCircuitBreaker() }
                 relayRetryBudget.refill()
                 // Review of #634: never re-arm a session the app has started
                 // to stop while the sample above was in flight. Its
@@ -1397,7 +1399,8 @@ final class VpnViewModel: ObservableObject {
     /// | Dialling a DIFFERENT node | YES — the record is keyed by node, so the streak restarts at 1 |
     /// | Sign-out | YES — `resetForLogout` |
     /// | App foreground | NO — foreground is the trigger to ACT on a trip, not to forget it |
-    /// | Network / interface change | NO — a new SSID does not revive a revoked peer; the cooldown covers the case where it would have helped |
+    /// | Network / interface change | NO — a new SSID does not revive a revoked peer |
+    /// | A tunnel the extension holds carries traffic again | YES — by the extension, `HeldTunnel` |
     func checkCircuitBreaker() {
         actOnTunnelHeartbeat()
         let store = TunnelBreakerStore.shared
@@ -1406,19 +1409,32 @@ final class VpnViewModel: ObservableObject {
             failOpenAppliedFor = nil
             return
         }
+        // A trip is what the extension knew then. While a tunnel runs, ask it
+        // now; its no comes back here (`silentTrip`).
+        if TunnelQuestion.isDue(record, tunnelIsUp: vpnManager.tunnelIsUp,
+                                silent: silentTrip, actedOn: failOpenAppliedFor) {
+            askTunnel(about: record)
+            return
+        }
         guard TunnelCircuitBreaker.isTripped(record, now: Date()) else {
             // Either still under budget (leave the streak alone — it is how the
             // next failure knows it is the third, not the first) or a trip whose
             // cooldown has lapsed, which is spent state: drop it so the next
             // failure starts a clean streak.
             if record.trippedAt != nil {
+                // On a cold start the profile is not loaded yet. Keep the trip
+                // until it is known whether a tunnel runs.
+                guard let isUp = vpnManager.tunnelIsUp else {
+                    breakerTrip = nil
+                    return
+                }
                 // The extension stopped its liveness loop when it tripped and
                 // holds the dead tunnel in place. If the cooldown lapses while
                 // that tunnel is still up and no fail-open ran, clearing the
                 // record alone leaves the device blocked while Home says
                 // Protected -- so finish the fail-open first. Not clearing on a
                 // failed attempt keeps it retried next tick.
-                if isConnected, failOpenAppliedFor != record {
+                if isUp || isConnected, failOpenAppliedFor != record {
                     // #605 review LOW-3: while the host's own rebuild, switch or
                     // disconnect owns the session (the hand-off gate's `.wait`,
                     // same `busy`), failing open would stop it mid-swap and
@@ -1428,6 +1444,8 @@ final class VpnViewModel: ObservableObject {
                     guard vpnManager.failOpenAndStop() else { return }
                     releaseServerSlot()
                     resetSessionState()
+                    // The record goes now, so the banner cannot say it.
+                    error = TunnelCircuitBreaker.userMessage(for: record)
                 }
                 store.clear()
             }
@@ -1469,6 +1487,32 @@ final class VpnViewModel: ObservableObject {
         releaseServerSlot()
         resetSessionState()
     }
+
+    /// Ask the extension whether the tunnel answers before stopping it for
+    /// `record`. Yes: the tunnel is left as it is, and the extension clears the
+    /// trip once the tunnel has proven itself; until then every pass asks
+    /// again. No, or no reply: this pass goes on as it would without asking.
+    private func askTunnel(about record: TunnelBreakerRecord) {
+        guard !isAskingTunnel else { return }
+        isAskingTunnel = true
+        Task { [weak self] in
+            let answers = await self?.vpnManager.tunnelAnswers() ?? false
+            guard let self else { return }
+            self.isAskingTunnel = false
+            guard !answers else {
+                self.breakerTrip = nil
+                return
+            }
+            self.silentTrip = record
+            self.checkCircuitBreaker()
+            self.silentTrip = nil
+        }
+    }
+
+    /// The trip the extension has just said no about: set for the one pass that
+    /// acts on it.
+    private var silentTrip: TunnelBreakerRecord?
+    private var isAskingTunnel = false
 
     /// Forget the breaker entirely. See the reset table on
     /// `checkCircuitBreaker()` for who calls this and why.

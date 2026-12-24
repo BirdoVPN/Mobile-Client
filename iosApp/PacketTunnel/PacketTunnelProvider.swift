@@ -91,6 +91,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _heartbeatKeyIdInUse = newValue }
     }
 
+    /// What the running heartbeat sends with, for a held tunnel's check-ins
+    /// (`watchHeldTunnel`). Gone with the heartbeat (`stopHeartbeat`).
+    private var _heartbeatCredentials: HeartbeatCredentials?
+    /// The tunnel the breaker holds, nil while it holds none.
+    private var _heldTunnel: HeldTunnel?
+
     /// Identity the circuit breaker attributes failures to: the endpoint host
     /// this tunnel dials (`NEVPNProtocol.serverAddress` — the ENTRY node for a
     /// Multi-Hop session, the only peer this device handshakes with). Keying by
@@ -105,7 +111,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     /// MR-2342: one dead tunnel is charged to the breaker once. Claimed at the
     /// top of `handleDataPlaneFailure`, reset at each session start (the start
-    /// and a reconfigure to a new peer). See `TunnelChargeLatch`.
+    /// and a reconfigure to a new peer) and when a held tunnel is back. See
+    /// `TunnelChargeLatch`.
     private let chargeLatch = TunnelChargeLatch()
 
     /// The heartbeat's connection, THROUGH this tunnel or not at all (MR-953
@@ -417,6 +424,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// IPC from the host app. Supported commands:
     ///   "stats" → JSON `{ "rx": <bytes>, "tx": <bytes> }`
     ///   "ping"  → JSON `{ "ok": true }`
+    ///   "answers" → JSON `{ "answers": Bool }` (`TunnelQuestion`)
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard let command = String(data: messageData, encoding: .utf8) else {
             completionHandler?(nil)
@@ -440,6 +448,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
         case "ping":
             completionHandler?(#"{"ok":true}"#.data(using: .utf8))
+        case TunnelQuestion.message:
+            adapter.getRuntimeConfiguration { [weak self] uapi in
+                completionHandler?(TunnelQuestion.reply(self?.tunnelAnswers(uapi) ?? false))
+            }
         default:
             completionHandler?(nil)
         }
@@ -666,6 +678,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private func startHeartbeat(keyId: String, token: String, clientVersion: String) {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
+        _heldTunnel = nil
+        _heartbeatCredentials = HeartbeatCredentials(keyId: keyId, token: token, clientVersion: clientVersion)
         // MR-1622: the loop ticks at the liveness cadence (10 s, Android's
         // `TunnelMonitor.CHECK_INTERVAL_MS`); the network heartbeat still goes
         // out every `heartbeatInterval` (30 s), i.e. every third tick.
@@ -733,6 +747,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         heartbeatLock.lock()
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        _heartbeatCredentials = nil
+        _heldTunnel = nil
         heartbeatLock.unlock()
     }
 
@@ -751,6 +767,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         } catch {
             result = .failure(error)
         }
+        // Any answer came through the tunnel, one that refuses too. Noted after
+        // the reply is judged, so an ending is never taken for a tunnel that
+        // is back.
+        defer { if case .success = result { noteCheckInAnswered() } }
         // MR-2832 (#710's review, LOW-4): what the result means is
         // HeartbeatBeatOutcome's (HeartbeatBeat.swift, Foundation-only), run
         // once per class by HeartbeatBeatTests. Only a 2xx HeartbeatResult is
@@ -873,7 +893,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     ///     its server again first (`TunnelRetry`).
     ///   * **armed** → do NOT cancel. Cancelling is precisely what feeds the
     ///     loop. Hold the (dead) tunnel in place, stop the heartbeat/liveness
-    ///     loop, and leave the tripped record for the host. Holding is not
+    ///     loop, and leave the tripped record for the host. The held tunnel is
+    ///     still watched, and taken back once it has carried traffic again
+    ///     (`watchHeldTunnel`). Holding is not
     ///     "worse than cancelling": under `includeAllNetworks` both states drop
     ///     every packet, but holding stops the thrash, stops the server-side
     ///     peer churn, and — crucially — leaves `NEVPNStatus == .connected` so
@@ -885,7 +907,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// The escape hatch never depends on this code being right: the host clears
     /// the breaker on every user-initiated connect, and the trip lapses after
     /// `TunnelCircuitBreaker.tripCooldown` on its own.
-    private func handleDataPlaneFailure(_ kind: TunnelFailureKind, error: Error) {
+    ///
+    /// - Parameter handshake: WireGuard's last handshake when the tunnel was
+    ///   judged dead (`HeldTunnel.handshake`), nil without one.
+    private func handleDataPlaneFailure(_ kind: TunnelFailureKind, error: Error, handshake: String? = nil) {
         // MR-2342: the first charge of this session decided (a cancel, or a
         // hold with the heartbeat stopped). A later one is the same dead tunnel
         // reported again, e.g. a held tunnel whose resume then ran out of
@@ -906,17 +931,104 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         // Stop probing: the verdict is in, and further polls would only append
         // failures to a record that is already tripped.
+        let credentials = heartbeatCredentials()
         stopHeartbeat()
 
         if store.onDemandArmed {
             os_log("Circuit breaker tripped with on-demand armed — holding the tunnel instead of re-dialling. Open Birdo to restore traffic.",
                    log: log, type: .error)
             // Deliberately NO cancelTunnelWithError here. See the doc comment.
+            // A session the server ended has no key to come back with.
+            // The trip as it is stored: that is what clears it again.
+            watchHeldTunnel(after: store.record ?? record, handshake: handshake,
+                            with: kind == .revoked ? nil : credentials)
         } else {
             os_log("Circuit breaker tripped; no on-demand rule armed — stopping for good, traffic falls back to the physical interface",
                    log: log, type: .error)
             endTunnel(TunnelError.circuitBreakerTripped)
         }
+    }
+
+    // MARK: - A tunnel the breaker holds
+
+    private func heartbeatCredentials() -> HeartbeatCredentials? {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        return _heartbeatCredentials
+    }
+
+    /// Look at the held tunnel every 10 s until it is back (`HeldTunnel`), or
+    /// the session stops, or a reconfigure starts a new one. It takes the
+    /// heartbeat's place (`heartbeatTask`), so whatever stops the one stops the
+    /// other. Nothing here cancels the tunnel, dials it or touches its routes:
+    /// the kill switch stays as it is. Without credentials nobody could ask
+    /// the server, so the tunnel is held and not watched.
+    private func watchHeldTunnel(after trip: TunnelBreakerRecord, handshake: String?,
+                                 with credentials: HeartbeatCredentials?) {
+        guard let sessionStartedAt = tunnelStartedAt else { return }
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        _heldTunnel = HeldTunnel(handshake: handshake, isWatched: credentials != nil)
+        guard let credentials else { return }
+        heartbeatTask?.cancel()
+        heartbeatTask = Task { [weak self] in
+            let beats = HeartbeatSingleFlight()
+            await withTaskCancellationHandler {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(DeadTunnelDetector.checkInterval * 1_000_000_000))
+                    guard let self, !Task.isCancelled, self.tunnelStartedAt == sessionStartedAt else { return }
+                    let uapi = await self.runtimeConfiguration()
+                    if Task.isCancelled { return }
+                    switch self.lookAtHeldTunnel(uapi, keyId: credentials.keyId) {
+                    case .wait:
+                        break
+                    case .checkIn:
+                        self.launchHeartbeat(beats, keyId: credentials.keyId, token: credentials.token,
+                                             clientVersion: credentials.clientVersion)
+                    case .recovered:
+                        self.takeBackHeldTunnel(after: trip, with: credentials)
+                        return
+                    case .over:
+                        return
+                    }
+                }
+            } onCancel: {
+                beats.cancel()
+            }
+            beats.cancel()
+        }
+    }
+
+    private func lookAtHeldTunnel(_ uapi: String?, keyId: String) -> HeldTunnel.Step {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        return _heldTunnel?.look(uapi, keyIsSettled: _heartbeatState.settled && _heartbeatState.keyId == keyId) ?? .over
+    }
+
+    private func noteCheckInAnswered() {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        _heldTunnel?.noteCheckIn()
+    }
+
+    /// The held tunnel carries traffic again: the trip is over, the session
+    /// has its one charge back, and the usual heartbeat and liveness check run
+    /// again. A failure from now on is a new one.
+    private func takeBackHeldTunnel(after trip: TunnelBreakerRecord, with credentials: HeartbeatCredentials) {
+        TunnelBreakerStore.shared.clearHeldTrip(trip)
+        noteHandshakeSeen()
+        chargeLatch.reset()
+        os_log("The held tunnel carries traffic again; trip cleared", log: log, type: .info)
+        startHeartbeat(keyId: credentials.keyId, token: credentials.token, clientVersion: credentials.clientVersion)
+    }
+
+    /// The app's question before it stops this tunnel because of a trip. A
+    /// held tunnel answers by its own rule; any other by having a handshake.
+    private func tunnelAnswers(_ uapi: String?) -> Bool {
+        heartbeatLock.lock()
+        defer { heartbeatLock.unlock() }
+        if let held = _heldTunnel { return held.answers(uapi) }
+        return uapi.flatMap(HeldTunnel.handshake(in:)) != nil
     }
 
     /// The breaker's one charge site (MR-2342; MR-2829 adds the start).
@@ -958,7 +1070,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// open on ANY record that carries a trip, current or lapsed
     /// (`VpnViewModel.checkCircuitBreaker`, on launch, on foreground, on every
     /// status change and on its tick): it would stop this working tunnel and
-    /// turn the kill switch off. So while the stored record carries a trip,
+    /// turn the kill switch off, had it not asked this extension first
+    /// (`TunnelQuestion`). So while the stored record carries a trip,
     /// this session reads its own runtime every 2 s, for as long as the
     /// liveness check waits for a first handshake
     /// (`DeadTunnelDetector.neverHandshookIsDead`: time offline does not
@@ -1180,7 +1293,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         )
         switch decision {
         case .charge(let kind):
-            handleDataPlaneFailure(kind, error: stopped)
+            handleDataPlaneFailure(kind, error: stopped, handshake: HeldTunnel.handshake(in: uapi))
         case .redialOnly:
             // Cancel WITHOUT recording: the on-demand rule re-dials, and this
             // can never trip the breaker. Without a rule this is the end, after
@@ -1401,6 +1514,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         guard status == errSecSuccess, let data = result as? Data else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+}
+
+/// What a heartbeat is sent with, for one key.
+struct HeartbeatCredentials {
+    let keyId: String
+    let token: String
+    let clientVersion: String
+}
+
+/// The key and the token never print.
+extension HeartbeatCredentials: CredentialRedacting {
+    var redactedFields: [(label: String, value: String)] {
+        [("keyId", Redaction.marker), ("token", Redaction.marker), ("clientVersion", clientVersion)]
     }
 }
 
