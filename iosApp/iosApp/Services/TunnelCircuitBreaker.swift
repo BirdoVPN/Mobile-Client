@@ -38,6 +38,8 @@ import Foundation
 ///     so a manual tap always wins — a bug in here can delay an automatic
 ///     re-dial, never prevent the user connecting.
 ///   * A decode failure or a missing record reads as "not tripped".
+///   * A tunnel the breaker holds is still watched (`HeldTunnel`): once it has
+///     carried traffic again the extension clears the trip itself.
 /// Nothing here disables the VPN permanently and nothing here blocks traffic.
 /// The trip *action* on the host side is to stop blocking (disarm on-demand and
 /// `includeAllNetworks`, then stop the tunnel) — see `VPNManager.failOpenAndStop()`.
@@ -261,6 +263,8 @@ enum TunnelCircuitBreaker {
     /// the app runs. A handshake on a session that started after the record's
     /// last failure proves the node works now, so the trip is spent and the
     /// record is cleared, as the host's own reset on inbound bytes clears it.
+    /// The host asks first now (`TunnelQuestion`), but a trip that is spent
+    /// must not stay either: the next failure would find it still tripped.
     ///
     /// Not spent:
     ///   * a streak still under budget: a tunnel that handshakes and then dies
@@ -289,7 +293,8 @@ enum TunnelCircuitBreaker {
 /// (MR-2829, `TunnelStartCharge`).
 ///
 /// `claim()` is the one test-and-set; `reset()` opens a new session (the start
-/// and a reconfigure to a new peer). Locked, because the detectors run on
+/// and a reconfigure to a new peer) or ends the hold of a tunnel that carries
+/// traffic again (`HeldTunnel`). Locked, because the detectors run on
 /// different queues. Foundation-only, compiled into the extension and the unit
 /// tests with the rest of this file (TunnelChargeLatchTests).
 final class TunnelChargeLatch: @unchecked Sendable {
@@ -305,11 +310,171 @@ final class TunnelChargeLatch: @unchecked Sendable {
         return true
     }
 
-    /// A new session: its first failure is charged again.
+    /// A new session, or a held one that is back: its first failure is charged
+    /// again.
     func reset() {
         lock.lock()
         defer { lock.unlock() }
         charged = false
+    }
+}
+
+// MARK: - A tunnel the breaker holds
+
+/// A tunnel the breaker holds is still a running WireGuard: its keepalive goes
+/// on and starts a new handshake as soon as the server can be reached. This
+/// decides, one look every `DeadTunnelDetector.checkInterval`, whether the
+/// tunnel has come back.
+///
+/// A handshake alone is not enough. It opens a trial: the first check-in goes
+/// out at once, and the trip stays recorded until the server has answered a
+/// check-in through the tunnel AND the tunnel received something new in
+/// `goodLooks` looks without falling silent in between. Only then does the
+/// extension clear the trip and give the session its one charge back
+/// (`TunnelChargeLatch`). A trial that falls silent is a held tunnel again, on
+/// the same trip: nothing was charged, nothing was dialled, and the app still
+/// finds the trip. So a network that comes and goes costs nothing.
+///
+/// The handshake is compared with the one WireGuard reported when the tunnel
+/// was judged dead, as WireGuard wrote it, and never with a clock: the phone's
+/// time can jump.
+///
+/// Foundation-only, run by HeldTunnelTests; `PacketTunnelProvider` feeds it.
+struct HeldTunnel: Equatable, Sendable {
+    /// Looks that must find something new received.
+    static let goodLooks = 3
+    /// Looks in a row with nothing new that a trial survives. A check-in goes
+    /// out every third look, so an idle tunnel that works never has more.
+    static let quietLooks = 2
+    /// The check-in's cadence in looks: 30 s, as while the tunnel is not held.
+    static let looksPerCheckIn = 3
+
+    /// What the extension does after one look.
+    enum Step: Equatable, Sendable {
+        case wait
+        /// Send a check-in through the tunnel now.
+        case checkIn
+        /// The tunnel carries traffic: the trip is over.
+        case recovered
+        /// Nothing more to look for: only the app can go on.
+        case over
+    }
+
+    /// WireGuard's last handshake when the tunnel fell silent (`handshake(in:)`).
+    private var known: String?
+    private var isWatched: Bool
+    private var isOnTrial = false
+    private var received: Int64 = 0
+    private var looks = 0
+    private var good = 0
+    private var quiet = 0
+    private var checkedIn = false
+
+    /// - Parameters:
+    ///   - handshake: the last one WireGuard reported before the trip.
+    ///   - isWatched: false for a session the server ended, or one that has
+    ///     nothing to check in with. Such a tunnel never counts as back.
+    init(handshake: String?, isWatched: Bool) {
+        known = handshake
+        self.isWatched = isWatched
+    }
+
+    /// One look.
+    ///
+    /// - Parameters:
+    ///   - uapi: WireGuard's own report, nil while it is off (no network).
+    ///   - keyIsSettled: the server has ended this key, or left it to the app
+    ///     (`TunnelHeartbeatState.settled`). What it said is carried out as it
+    ///     always is, and the tunnel is not taken back.
+    mutating func look(_ uapi: String?, keyIsSettled: Bool) -> Step {
+        if keyIsSettled { isWatched = false }
+        guard isWatched else { return .over }
+        guard let uapi else {
+            isOnTrial = false
+            return .wait
+        }
+        let now = Self.handshake(in: uapi)
+        let total = DeadTunnelDetector.parseSample(uapi: uapi, nowEpoch: 0).rx
+        guard isOnTrial else {
+            guard Self.isNew(now, after: known) else { return .wait }
+            isOnTrial = true
+            received = total
+            looks = 0
+            good = 0
+            quiet = 0
+            checkedIn = false
+            return .checkIn
+        }
+        looks += 1
+        if total > received {
+            good += 1
+            quiet = 0
+        } else {
+            quiet += 1
+        }
+        received = total
+        if quiet > Self.quietLooks {
+            isOnTrial = false
+            known = now
+            return .wait
+        }
+        if good >= Self.goodLooks, checkedIn { return .recovered }
+        return looks % Self.looksPerCheckIn == 0 ? .checkIn : .wait
+    }
+
+    /// The server answered a check-in through the tunnel, whatever it said.
+    mutating func noteCheckIn() {
+        if isOnTrial { checkedIn = true }
+    }
+
+    /// For the app's question (`TunnelQuestion`): is the tunnel on trial, or
+    /// has a handshake come since the last look?
+    func answers(_ uapi: String?) -> Bool {
+        guard isWatched, let uapi else { return false }
+        return isOnTrial || Self.isNew(Self.handshake(in: uapi), after: known)
+    }
+
+    /// WireGuard's last handshake as it reports it, nil while there is none.
+    static func handshake(in uapi: String) -> String? {
+        let lines = uapi.split(separator: "\n").filter { $0.hasPrefix("last_handshake_time_") }
+        guard lines.contains(where: { !$0.hasSuffix("=0") }) else { return nil }
+        return lines.joined(separator: " ")
+    }
+
+    private static func isNew(_ handshake: String?, after known: String?) -> Bool {
+        handshake != nil && handshake != known
+    }
+}
+
+/// What the app asks the extension before it stops a running tunnel because of
+/// a trip: does the tunnel answer? One plain message, like "stats".
+enum TunnelQuestion {
+    static let message = "answers"
+    /// The longest the app waits. The extension answers at once, except while
+    /// WireGuard resumes after a network change: that is two waits of 5 s.
+    static let timeout: TimeInterval = 12
+
+    static func reply(_ answers: Bool) -> Data {
+        Data((answers ? #"{"answers":true}"# : #"{"answers":false}"#).utf8)
+    }
+
+    /// No reply, or one that cannot be read, is a no: an extension that cannot
+    /// answer the app is not carrying its traffic.
+    static func isYes(_ reply: Data?) -> Bool {
+        guard let reply, let json = try? JSONSerialization.jsonObject(with: reply) as? [String: Any] else { return false }
+        return json["answers"] as? Bool ?? false
+    }
+
+    /// Whether the app asks before it acts on `record`: only about a trip,
+    /// only while a tunnel runs, and once per pass.
+    ///
+    /// - Parameters:
+    ///   - tunnelIsUp: nil while the app does not know yet.
+    ///   - silent: the trip the extension has just said no about.
+    ///   - actedOn: the trip the app has already stopped the tunnel for.
+    static func isDue(_ record: TunnelBreakerRecord, tunnelIsUp: Bool?,
+                      silent: TunnelBreakerRecord?, actedOn: TunnelBreakerRecord?) -> Bool {
+        record.trippedAt != nil && tunnelIsUp == true && silent != record && actedOn != record
     }
 }
 

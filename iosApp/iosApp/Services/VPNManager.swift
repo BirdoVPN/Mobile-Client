@@ -802,6 +802,36 @@ final class VPNManager: @unchecked Sendable {
         return true
     }
 
+    /// Whether a tunnel runs under the profile, as the system says it now. nil
+    /// while the profile is not loaded yet, or there is none.
+    var tunnelIsUp: Bool? {
+        guard let status = manager?.connection.status else { return nil }
+        return status == .connected || status == .reasserting
+    }
+
+    /// Ask the extension whether its tunnel answers (`TunnelQuestion`). No
+    /// reply in time is a no.
+    func tunnelAnswers() async -> Bool {
+        guard let session = manager?.connection as? NETunnelProviderSession else { return false }
+        let (replies, reply) = AsyncStream.makeStream(of: Bool.self)
+        do {
+            try session.sendProviderMessage(Data(TunnelQuestion.message.utf8)) { data in
+                reply.yield(TunnelQuestion.isYes(data))
+                reply.finish()
+            }
+        } catch {
+            debugLog("[VPNManager] tunnelAnswers sendProviderMessage failed: %@", error.localizedDescription)
+            return false
+        }
+        let deadline = Task {
+            try? await Task.sleep(for: .seconds(TunnelQuestion.timeout))
+            reply.finish()
+        }
+        defer { deadline.cancel() }
+        for await answers in replies { return answers }
+        return false
+    }
+
     /// Query the PacketTunnel extension for live transfer stats via the
     /// `NETunnelProviderSession.sendProviderMessage("stats")` IPC channel.
     /// Returns `(0, 0)` if the tunnel is down or the IPC call fails.
