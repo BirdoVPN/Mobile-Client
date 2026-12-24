@@ -46,8 +46,8 @@ Description: |-
   live record of your session (server, device, connect time). It is deleted
   when you disconnect and is left out of our nightly backups. Our daily
   encrypted copy of the database files (kept 4 days, used for point-in-time
-  recovery) does not contain it either. We also count your
-  data use per billing period.
+  recovery) does not contain it either. For accounts on the free plan we
+  also count data use per billing period.
 
   Post-quantum key exchange: each connection adds a WireGuard pre-shared key
   derived with ML-KEM-1024 (BirdoPQ) between your app and our API. The key is

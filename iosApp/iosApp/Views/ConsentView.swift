@@ -70,9 +70,10 @@ struct ConsentView: View {
                     dataSummaryCard
                         .padding(.top, 24)
 
-                    // BOTH documents are linked, because accepting accepts both
-                    // (audit 2026-09-29, B-13: accepting here used to cover the
-                    // privacy policy only, and the Terms were never presented).
+                    // BOTH documents are linked: the button agrees to the Terms
+                    // and acknowledges the Privacy Policy (audit 2026-09-29,
+                    // B-13: the Terms used to be missing here; MR-3424: the
+                    // policy informs, it is not agreed to).
                     // Grouped so the enclosing builder stays well under its
                     // child limit.
                     VStack(spacing: 0) {
@@ -100,7 +101,7 @@ struct ConsentView: View {
                         .accessibilityIdentifier("consent_accept")
 
                     // What "I Agree & Continue" means, next to the button.
-                    Text("By tapping \"I Agree & Continue\" you accept the Terms of Service and the Privacy Policy.")
+                    Text("By tapping \"I Agree & Continue\" you agree to the Terms of Service and acknowledge that you have read the Privacy Policy.")
                         .birdoFont(12)
                         .foregroundStyle(BirdoTheme.white60)
                         .multilineTextAlignment(.center)
@@ -146,7 +147,7 @@ struct ConsentView: View {
         }
         if authVM.isReconsent {
             // Honest about WHAT changed (audit 2026-09-29, B-1 / B-13): the
-            // data description was corrected, and accepting now covers the
+            // data description was corrected, and the notice now covers the
             // Terms as well as the Privacy Policy.
             return "We've updated this notice: it describes your data more accurately and now "
                 + "covers the Terms of Service as well as the Privacy Policy. Please review it "
@@ -175,10 +176,10 @@ struct ConsentView: View {
         VStack(alignment: .leading, spacing: 16) {
             consentItem(
                 title: "No Activity Logs",
-                description: "Our VPN servers don't record the sites you visit, your DNS queries or your traffic. While you're connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. We also count your data use per billing period.")
+                description: "Our VPN servers don't record the sites you visit, your DNS queries or your traffic. While you're connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. For accounts on the free plan we also count data use per billing period.")
             consentItem(
                 title: "What Your Account Holds",
-                description: "Your email (or anonymous account number), plan, the devices you add, and your usage totals. Full list: birdo.app/privacy.")
+                description: "Your email (or anonymous account number), plan, the devices you add, and, on the free plan, your usage totals. Full list: birdo.app/privacy.")
             consentItem(
                 title: "No Data Sales",
                 description: "Your data is never sold, shared with advertisers, or used for profiling.")

@@ -29,8 +29,8 @@ import app.birdo.vpn.ui.theme.*
 /**
  * GDPR-compliant consent screen shown on first launch, and again whenever
  * what it says changes materially (AppPreferences.CURRENT_CONSENT_VERSION).
- * The user must accept the Terms of Service and the Privacy Policy, and is
- * told the Terms' minimum age, before proceeding.
+ * The user must agree to the Terms of Service and acknowledge the Privacy
+ * Policy, and is told the Terms' minimum age, before proceeding.
  */
 @Composable
 fun ConsentScreen(
@@ -108,9 +108,10 @@ fun ConsentScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // BOTH documents are linked, because accepting accepts both (audit
-        // 2026-09-29, B-13: in-app signups previously accepted the privacy
-        // policy only, so there was no evidence those users took the Terms).
+        // BOTH documents are linked: the button agrees to the Terms and
+        // acknowledges the Privacy Policy (audit 2026-09-29, B-13: in-app
+        // signups previously left no evidence that those users took the Terms;
+        // MR-3424: the policy informs, it is not agreed to).
         PolicyLink(
             text = stringResource(R.string.consent_read_terms),
             url = TERMS_URL,
