@@ -159,7 +159,9 @@ class PublicClaimsGuardTest {
      *
      * The Settings rows carry no description since the owner's decision of
      * 2026-11-07, so the caveat is pinned on the listings, and the in-app
-     * rows are pinned to make no claim at all.
+     * rows are pinned to make no claim at all. One exception (MR-1072, owner
+     * 2026-12-22): on iOS the kill switch's limits stand under its row, and
+     * KillSwitchLimitsTests (iosApp) pins them.
      */
     @Test
     fun `kill switch copy carries each platform caveat`() {

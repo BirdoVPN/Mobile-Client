@@ -291,15 +291,20 @@ struct SettingsView: View {
         // Switch keeps its T2 binding (`killSwitchToggleBinding`, never
         // `killSwitchEnabled`) and the confirm-before-disable dialog attached
         // to this screen's body.
-        // No description under either row (owner 2026-11-07). The kill
-        // switch's limits (REMEDIATION-DECISIONS §2, second-pass #5: the block
-        // is released when the re-dial breaker trips, and the app says so only
-        // when it next runs) and the PQ caveat (the key reaches the server
-        // over TLS that is not yet post-quantum) belong on birdo.app and in
-        // the store text. If a description ever returns, it must not claim more.
+        // No description under either row (owner 2026-11-07), with one
+        // exception: the kill switch's limits stand under it (MR-1072, owner
+        // 2026-12-22; `KillSwitchLimits`). They say what it does not do and
+        // must not claim more. The PQ caveat (the key reaches the server over
+        // TLS that is not yet post-quantum) belongs on birdo.app and in the
+        // store text.
         SettingsToggleRow(icon: "checkmark.shield.fill", iconColor: BirdoTheme.green,
                           title: "Kill Switch",
                           isOn: settingsVM.killSwitchToggleBinding)
+        Text(KillSwitchLimits.note)
+            .font(BirdoTheme.Fonts.bodySmall)
+            .foregroundStyle(BirdoTheme.onSurfaceMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4)
         SettingsToggleRow(icon: "lock.fill", iconColor: BirdoTheme.accent,
                           title: "Quantum Protection",
                           isOn: $settingsVM.quantumProtectionEnabled)
