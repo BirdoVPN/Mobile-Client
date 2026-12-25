@@ -123,9 +123,9 @@ enum SignedOutReason: String, CaseIterable, Sendable {
     var sentence: String {
         switch self {
         case .sessionLimit:
-            return "You were signed out because your account signed in on another app and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, set a new password."
+            return "You were signed out because your account signed in on another app and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, check the sessions in your account on birdo.app."
         case .deviceConflict:
-            return "You were signed out because another device on your account kept using the free plan's connection. Sign in again. If this wasn't you, set a new password."
+            return "You were signed out because another device on your account kept using the free plan's connection. Sign in again. If this wasn't you, check the sessions in your account on birdo.app."
         }
     }
 
