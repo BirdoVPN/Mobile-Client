@@ -12,9 +12,9 @@ import app.birdo.vpn.utils.FaultReporter
  * [BirdoVpnService] reports [app.birdo.vpn.data.model.VpnState.Connected] as
  * soon as the tun interface is up and wg-go has been configured. That is BEFORE
  * any handshake has completed. On an ordinary network the handshake lands
- * milliseconds later and nobody notices the gap. On a DPI-filtered network
- * (Iran, Russia, Bangladesh) the WireGuard handshake is dropped outright, so the
- * interface comes up, the UI says "Protected", and not one packet ever flows.
+ * milliseconds later and nobody notices the gap. On a DPI-filtered network the
+ * WireGuard handshake is dropped outright, so the interface comes up, the UI
+ * says "Protected", and not one packet ever flows.
  *
  * That is the failure the session data shows: users connect once, see a green
  * screen that does nothing, and never open the app again.
@@ -53,7 +53,7 @@ import app.birdo.vpn.utils.FaultReporter
  * The last three default to the live [WgNative]/[Thread] implementations and
  * exist as parameters purely so the decision logic is testable without a JNI
  * tunnel — the branch that matters (BLOCKED vs HANDSHAKE_OK) decides whether a
- * user in Iran gets a working connection, and it must not be shipped unverified.
+ * user on a filtered network can connect. It must not be shipped unverified.
  */
 class TransportProbe(
     private val handle: Int,

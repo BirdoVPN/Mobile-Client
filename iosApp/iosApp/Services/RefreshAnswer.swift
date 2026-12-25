@@ -107,6 +107,86 @@ enum RefreshAnswer: Equatable, Sendable {
     }
 }
 
+/// MR-3300: why the SERVER ended this session, when it says so: the stable
+/// `error` of a refresh's 401 (birdo-web backend/contract/README.md,
+/// "Device-limit notices"). Every other 401 names none, and a code this build
+/// does not know reads as none. Told by the code, never by the wording.
+/// Android twin: `SignedOutReason` (ApiErrors.kt), with the same sentences
+/// (IosRefreshWiringTest compares them).
+enum SignedOutReason: String, CaseIterable, Sendable {
+    /// A newer sign-in took the account past its plan's limit on signed-in apps.
+    case sessionLimit = "signed_out_session_limit"
+    /// Another device of the account kept the free plan's one connection.
+    case deviceConflict = "signed_out_device_conflict"
+
+    /// What the user is told.
+    var sentence: String {
+        switch self {
+        case .sessionLimit:
+            return "You were signed out because your account signed in on another app and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, check the sessions in your account on birdo.app."
+        case .deviceConflict:
+            return "You were signed out because another device on your account kept using the free plan's connection. Sign in again. If this wasn't you, check the sessions in your account on birdo.app."
+        }
+    }
+
+    /// The reason in the body of a refresh's 401, or nil when it names none.
+    static func named(in body: Data?) -> SignedOutReason? {
+        guard let body, let refusal = try? JSONDecoder().decode(Refusal.self, from: body) else { return nil }
+        return refusal.error.flatMap(SignedOutReason.init(rawValue:))
+    }
+
+    /// The one field of the refusal it needs.
+    private struct Refusal: Decodable {
+        let error: String?
+    }
+}
+
+/// MR-3300: carries the reason from `APIClient.refreshTokens()`, where the 401
+/// is read, to `AuthViewModel`, which signs out and says it. `APIError.unauthorized`
+/// has no room for it. Each 401 replaces the last one's; it is taken once, and
+/// a sign-in forgets it, so it is never said of a later session.
+final class EndedSessionReason: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reason: SignedOutReason?
+
+    /// A 401 ended the stored session: what it named, or nothing.
+    func record(_ reason: SignedOutReason?) {
+        lock.withLock { self.reason = reason }
+    }
+
+    /// The reason of the session that just ended, once.
+    func take() -> SignedOutReason? {
+        lock.withLock {
+            defer { reason = nil }
+            return reason
+        }
+    }
+}
+
+/// MR-3357: what the app says after a sign-out that a 401 asked for. A guest
+/// keeps the whole shell, so without a sentence the app is simply signed out,
+/// and nobody knows why. Android's words, in Android's order
+/// (`AuthViewModel.kt`; IosRefreshWiringTest compares the words).
+enum SignedOutNotice {
+    static let expired = "Your session has expired. Sign in again."
+    /// Goes before a reason the server named: only this one says that the
+    /// account may be gone, so signing in may not work.
+    static let expiredAfterHold = "Your session has expired. Sign in again. If the deletion you scheduled has taken effect, the account no longer exists."
+
+    /// - Parameters:
+    ///   - reason: what the 401 named (`SignedOutReason`), or nothing.
+    ///   - hadSession: somebody was signed in until this 401. Several calls can
+    ///     end on the same 401, and only the first has a session to end.
+    ///   - deleting: the user is deleting the account. That flow says itself
+    ///     what became of it, and a 401 is what a deletion ends in.
+    ///   - holdRanOut: a scheduled deletion was due.
+    /// - Returns: nil when there is nothing to say.
+    static func sentence(named reason: SignedOutReason?, hadSession: Bool, deleting: Bool, holdRanOut: Bool) -> String? {
+        guard hadSession, !deleting else { return reason?.sentence }
+        return holdRanOut ? expiredAfterHold : reason?.sentence ?? expired
+    }
+}
+
 /// MR-1771 / MR-2500: the waits after a refresh that kept the session.
 /// Android twin: `RefreshRetry.kt`. One table with Desktop #467
 /// (`refresh_policy.rs`, `error.rs`; lead decision L2, 2026-11-19).

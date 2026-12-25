@@ -256,15 +256,17 @@ x86-64: `native/build.ps1` (Windows) does not remap paths.
 ## iOS
 
 CI: `.github/workflows/ios.yml`. The release workflow produces a signed TestFlight/App
-Store IPA, and also an **unsigned `.ipa`** attached to GitHub releases with
-`SHA256SUMS-ios.txt` (Sigstore-signed). The unsigned build is what you can reproduce.
+Store IPA. Some GitHub releases also have an **unsigned `.ipa`** with `SHA256SUMS-ios.txt`
+(Sigstore-signed). The unsigned build is what you can reproduce. Since 1.4.42 a release
+has one only if the run that sent the app to Apple built it, from the same commit. That
+commit is in the certificate inside the `.sigstore` file (Source Repository Digest).
 
 Prerequisites: macOS with Xcode 26.6, XcodeGen 2.46.0 (SHA in the table), Go 1.27.2,
 Rust 1.96.0 with the Apple targets (the script adds them).
 
 ```bash
 git clone https://github.com/BirdoVPN/Mobile-Client.git && cd Mobile-Client
-git checkout android-vX.Y.Z          # iOS builds from the same android-v* tag (ios.yml)
+git checkout <commit>                # of the .ipa, see above; up to 1.4.41 the tag android-vX.Y.Z
 rustup toolchain install
 bash scripts/build-birdo-pq-xcframework.sh        # BirdoPQNative.xcframework (cargo --locked, 5 Apple targets)
 
@@ -318,7 +320,7 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 | Android APK, AAB | Content after removing the signature, modulo the sources of non-determinism below | R8, resource ordering, signature |
 | Play-served APKs | No | Play App Signing |
 | iOS / macOS App Store binary | No | Apple signs and re-processes it |
-| Unsigned iOS `.ipa` on GitHub releases | Closest. Needs the same Xcode and runner image | Embedded paths, Xcode and SDK build number |
+| Unsigned iOS `.ipa`, where a GitHub release has one | Closest. Needs the same Xcode and runner image | Embedded paths, Xcode and SDK build number |
 
 ## Known non-determinism
 
@@ -378,7 +380,7 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   build info. Only an artifact from a push to `main` is a reference. On a pull request
   the job builds a temporary merge commit with the pull request's own code: see
   [Rebuild the native engines and compare](#rebuild-the-native-engines-and-compare).
-- iOS: `SHA256SUMS-ios.txt` (+ `.sigstore`) beside the unsigned `.ipa`.
+- iOS: `SHA256SUMS-ios.txt` (+ `.sigstore`) beside the unsigned `.ipa`, where a release has one.
 
 ## Verification of this page
 

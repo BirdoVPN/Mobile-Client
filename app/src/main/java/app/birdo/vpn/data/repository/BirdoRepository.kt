@@ -175,6 +175,17 @@ class BirdoRepository @Inject constructor(
     @Volatile private var refreshPending = false
 
     /**
+     * MR-3300: the reason the server gave when it ended the last session, for
+     * the sentence on the sign-in screen (AuthViewModel). Kept here, not in a
+     * view model: the VPN heartbeat's refresh can get the 401 while no screen
+     * exists. In memory only, so after a process death the sign-in screen is
+     * the plain one. Written under [sessionLock]; a sign-out, a deletion and
+     * the next sign-in forget it with the rest ([forgetRefreshState]).
+     */
+    @Volatile var signedOutReason: SignedOutReason? = null
+        private set
+
+    /**
      * L1 (review of #653), as Desktop's `RetryGate::forget_session`: the hold,
      * the backoff count and the retry owed belong to the session that earned
      * them. A sign-out or a sign-in forgets them, so the next session's first
@@ -188,6 +199,7 @@ class BirdoRepository @Inject constructor(
         refreshHold = null
         refreshFailures = 0
         refreshPending = false
+        signedOutReason = null
     }
 
     /**
@@ -638,6 +650,8 @@ class BirdoRepository @Inject constructor(
                 // The ONLY answer that ends a session (MR-1771, MR-2500).
                 refreshFailures = 0
                 refreshPending = false
+                // MR-3300: the server may say why it ended the session.
+                val reason = SignedOutReason.ofRefusal(runCatching { response.errorBody()?.string() }.getOrNull())
                 synchronized(sessionLock) {
                     if (sessionGeneration.get() == genAtStart &&
                         tokenManager.getRefreshToken() == presented
@@ -645,6 +659,7 @@ class BirdoRepository @Inject constructor(
                         sessionGeneration.incrementAndGet()
                         tokenManager.clearAll()
                         forgetRefreshState()
+                        signedOutReason = reason
                         RefreshOutcome.UNAUTHORIZED
                     } else {
                         RefreshOutcome.TRANSIENT

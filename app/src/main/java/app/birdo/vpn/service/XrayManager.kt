@@ -289,6 +289,7 @@ object XrayManager {
                 sni = xraySni,
                 targetHost = target.first,
                 targetPort = target.second,
+                debugBuild = BuildConfig.DEBUG,
             )
 
             stopping = false
@@ -466,6 +467,14 @@ object XrayManager {
      *
      * Inbound: dokodemo-door on 127.0.0.1:{localPort} accepting WireGuard UDP
      * Outbound: VLESS + XTLS-Reality to server:{serverPort} over TLS 1.3
+     *
+     * Log (MR-3257): Xray writes its log to stdout, and the thread in
+     * [startWithBinary] copies that to logcat only in a debug build. A debug
+     * build keeps the warning level and Xray's default access log, which
+     * names every destination Xray dials: the node's address and port. A
+     * release build drops every line, so its config turns Xray's log off.
+     *
+     * @param debugBuild BuildConfig.DEBUG at the one call site, [startAlone].
      */
     internal fun buildXrayConfig(
         localPort: Int,
@@ -477,11 +486,17 @@ object XrayManager {
         sni: String,
         targetHost: String,
         targetPort: Int,
+        debugBuild: Boolean,
     ): String {
         return JSONObject().apply {
-            // Log configuration
+            // Log configuration: nothing in a release build (MR-3257, above)
             put("log", JSONObject().apply {
-                put("loglevel", "warning")
+                if (debugBuild) {
+                    put("loglevel", "warning")
+                } else {
+                    put("loglevel", "none")
+                    put("access", "none")
+                }
             })
 
             // Inbound: capture WireGuard UDP on localhost
