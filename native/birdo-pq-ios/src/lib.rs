@@ -966,6 +966,28 @@ mod tests {
         assert_eq!(client_psk, server_psk);
     }
 
+    /// MR-1742: two connects never share a key. Swift calls this generator once
+    /// for every connect request (PqPerConnectGuardTest reads that), so two
+    /// calls have to give two different pairs. A generator that always returns
+    /// the same pair passes every other test of this crate.
+    #[test]
+    fn two_calls_give_two_different_pairs() {
+        let pair = || {
+            let mut pk = vec![0u8; BIRDO_PQ_PUBLIC_KEY_LEN];
+            let mut sk = vec![0u8; BIRDO_PQ_SECRET_KEY_LEN];
+            let r = unsafe {
+                birdo_pq_generate_keypair(pk.as_mut_ptr(), pk.len(), sk.as_mut_ptr(), sk.len())
+            };
+            assert_eq!(r, 0);
+            (pk, sk)
+        };
+        let (first_pk, first_sk) = pair();
+        let (second_pk, second_sk) = pair();
+        // `assert!`, not `assert_ne!`, which would print the keys.
+        assert!(first_pk != second_pk, "two calls gave one public key");
+        assert!(first_sk != second_sk, "two calls gave one secret key");
+    }
+
     #[test]
     fn rejects_wrong_sk_size() {
         let bad_sk = [0u8; 32];

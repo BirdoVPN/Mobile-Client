@@ -456,6 +456,24 @@ mod tests {
         assert_ne!(ct1, ct2, "encap MUST use fresh randomness per call");
     }
 
+    /// MR-1742: two connects never share a key. Kotlin calls this generator once
+    /// for every connect (`BirdoPqManagerTest` runs that with a stand-in), so two
+    /// calls have to give two different pairs.
+    #[test]
+    fn fresh_keypair_each_call() {
+        let first = generate_keypair().expect("kp 1");
+        let second = generate_keypair().expect("kp 2");
+        // `assert!`, not `assert_ne!`, which would print the keys.
+        assert!(
+            first.public_key != second.public_key,
+            "two calls gave one public key"
+        );
+        assert!(
+            first.secret_key.as_slice() != second.secret_key.as_slice(),
+            "two calls gave one secret key"
+        );
+    }
+
     #[test]
     fn malformed_inputs_error_cleanly() {
         let _kp = generate_keypair().expect("kp");
