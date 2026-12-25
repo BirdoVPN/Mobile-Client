@@ -6,7 +6,6 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.SystemClock
-import app.birdo.vpn.BuildConfig
 import app.birdo.vpn.utils.FaultReporter
 import app.birdo.vpn.utils.PlayIntegrityManager
 import app.birdo.vpn.data.auth.TokenManager
@@ -1336,7 +1335,7 @@ class VpnManager @Inject constructor(
                     // BirdoShield (D18): read at dial time like stealth, so a flip while
                     // connected reaches the server on the reapply reconnect, not before.
                     dnsFiltering = shieldInEffect(dialGate),
-                )
+                ).also { noteAttestation(integrityToken, it) }
             }
 
             when (result) {
@@ -1467,7 +1466,7 @@ class VpnManager @Inject constructor(
                     integrityToken = integrityToken,
                     // BirdoShield (D18) — the multi-hop twin of the single hop's flag.
                     dnsFiltering = shieldInEffect(dialGate),
-                )
+                ).also { noteAttestation(integrityToken, it) }
             }
 
             when (result) {
@@ -2730,13 +2729,25 @@ class VpnManager @Inject constructor(
      * first, before the nonce round trip, so a connect that is not due costs
      * neither a request to our backend nor — the point of the change — a request
      * to Google from the user's real IP at the exact moment they start a VPN
-     * session. See [PlayIntegrityManager] for the window and what it costs.
+     * session. See [PlayIntegrityManager] for the rule and what it costs.
      */
     private suspend fun requestAttestationToken(): String? {
-        if (!BuildConfig.IS_PLAY_BUILD) return null
+        // False on every build that is not Google Play's.
         if (!PlayIntegrityManager.isAttestationDue(context)) return null
         val nonce = repository.getAttestationNonce() ?: return null
         return PlayIntegrityManager.requestToken(context, nonce)
+    }
+
+    /**
+     * MR-997: the check has worked once our server answered the connect that
+     * carried the token, and this install never asks Google again. A refusal
+     * for another reason (data allowance, plan, device limit) counts too: the
+     * token is judged before those. An error does not: a token the server
+     * rejects is a 403, and after a timeout nobody knows. Called inside the
+     * request, which outlives a dial that a newer one or the watchdog cancels.
+     */
+    private fun noteAttestation(integrityToken: String?, answer: ApiResult<*>) {
+        if (integrityToken != null && answer is ApiResult.Success) PlayIntegrityManager.markWorked(context)
     }
 
     // ── Disconnects ───────────────────────────────────────────────────

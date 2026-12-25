@@ -155,9 +155,9 @@ class AuthViewModelTest {
     fun `a session the server ended for a reason says that reason on Login`() = runTest {
         val sentences = mapOf(
             SignedOutReason.SESSION_LIMIT to "You were signed out because your account signed in on another app " +
-                "and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, set a new password.",
+                "and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.",
             SignedOutReason.DEVICE_CONFLICT to "You were signed out because another device on your account " +
-                "kept using the free plan's connection. Sign in again. If this wasn't you, set a new password.",
+                "kept using the free plan's connection. Sign in again. If this wasn't you, check the sessions in your account on birdo.app.",
         )
         assertEquals("a reason without a sentence here", SignedOutReason.entries.toSet(), sentences.keys)
         for ((reason, sentence) in sentences) {
