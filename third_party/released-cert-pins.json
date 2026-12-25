@@ -1,0 +1,362 @@
+{
+  "_comment": "The certificate pins of every released Android and iOS version that is still in use, read from the release tags by scripts/cert_pins_released.py, which holds the live certificate chains against them every day (.github/workflows/cert-pins.yml). Change `in_use` by hand; after that, and after a release, run `python3 scripts/cert_pins_released.py --write`. Each entry of `lists` is one distinct list of pins. Each version names its tag, the commit it was built from (the tag's, unless `built_from` names another), and the lists each of its pin files carries. Two names for one file are alternatives that the app tries in turn.",
+  "in_use": {
+    "android": {
+      "from": "1.4.30",
+      "why": "The service accepts Android versions from 1.4.30 on (the support floor since 2026-10-01; GET https://api.birdo.app/updates/android/1.4.30 names it as minSupportedVersion); an older one is told to update and cannot connect. Every release tag from there on counts, also one that never left a draft: Google Play offered builds that GitHub does not show. Raise `from` when the floor is raised, never before."
+    },
+    "ios": {
+      "from": "1.4.31",
+      "why": "The service accepts iOS versions from 1.4.31 on (the support floor since 2026-10-01), and 1.4.31 is the version on the App Store (checked 2026-12-16). iOS builds take their version from the same android-v tags; a build made from another commit is named in `built_from`. TestFlight gets the later ones. Raise `from` when the floor is raised, never before."
+    }
+  },
+  "built_from": [
+    {
+      "app": "ios",
+      "version": "1.4.42",
+      "commit": "bd66c592495a6557d32f85178707fe85280ccf5b",
+      "why": "The iPhone app 1.4.42 is built from this later commit of main, not from the release tag."
+    }
+  ],
+  "known": [
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.40",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from SSL.com RSA SSL subCA (from 2026-01-15, until 2027-01-15) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.41",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from SSL.com TLS Issuing ECC CA R2 (from 2026-12-16, until 2027-07-02) that this list does not pin; served since 2026-12-18 (the live entry covers it). Reviewed 2026-12-22."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.40",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from WE1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-22. Reviewed 2026-12-22."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.40",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificate from WR1 (from 2026-11-04, until 2027-02-02) that this list does not pin; not served to the apps on 2026-12-24. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.41",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "live",
+      "since": "2026-12-18",
+      "review_by": "2027-01-22",
+      "why": "Released before the provider's chain changed between 2026-12-17 and 2026-12-18; an installed app keeps the list of its release. Ends when the version floor passes these versions."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.42",
+      "file": "app/src/main/java/app/birdo/vpn/di/NetworkModule.kt",
+      "host": "birdo.app",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-24). Later versions pin GTS Root R1 and WR1. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.42",
+      "file": "app/src/main/res/xml/network_security_config.xml",
+      "host": "birdo.app",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-24). Later versions pin GTS Root R1 and WR1. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-24."
+    },
+    {
+      "app": "ios",
+      "from": "1.4.31",
+      "to": "1.4.41",
+      "file": "iosApp/PacketTunnel/PacketTunnelProvider.swift",
+      "host": "birdo.app",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-24). Later versions pin GTS Root R1 and WR1. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-24."
+    },
+    {
+      "app": "ios",
+      "from": "1.4.31",
+      "to": "1.4.41",
+      "file": "iosApp/iosApp/Services/APIClient.swift",
+      "host": "birdo.app",
+      "what": "ct:yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+      "since": "2026-12-22",
+      "review_by": "2027-01-22",
+      "why": "Logged certificates from WR1 (from 2026-10-20, until 2027-03-18) that this list does not pin; an RSA certificate, served only to clients that offer no ECDSA key; the apps offer ECDSA and get WE1 / GTS Root R4 (2026-12-24). Later versions pin GTS Root R1 and WR1. Released versions keep their lists, so only updating the app ends this miss. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.42",
+      "file": "app/src/main/java/app/birdo/vpn/di/NetworkModule.kt",
+      "host": "birdo.app",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which Google issues in place of WR1 (RSA), under GTS Root R1. This list pins neither. An RSA certificate is served only to clients that offer no ECDSA key; the apps offer ECDSA. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.42",
+      "file": "app/src/main/res/xml/network_security_config.xml",
+      "host": "birdo.app",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which Google issues in place of WR1 (RSA), under GTS Root R1. This list pins neither. An RSA certificate is served only to clients that offer no ECDSA key; the apps offer ECDSA. Reviewed 2026-12-24."
+    },
+    {
+      "app": "ios",
+      "from": "1.4.31",
+      "to": "1.4.41",
+      "file": "iosApp/PacketTunnel/PacketTunnelProvider.swift",
+      "host": "birdo.app",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which Google issues in place of WR1 (RSA), under GTS Root R1. This list pins neither. An RSA certificate is served only to clients that offer no ECDSA key; the apps offer ECDSA. Reviewed 2026-12-24."
+    },
+    {
+      "app": "ios",
+      "from": "1.4.31",
+      "to": "1.4.41",
+      "file": "iosApp/iosApp/Services/APIClient.swift",
+      "host": "birdo.app",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which Google issues in place of WR1 (RSA), under GTS Root R1. This list pins neither. An RSA certificate is served only to clients that offer no ECDSA key; the apps offer ECDSA. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.40",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:LALux7WpkARY21N7EPPZqijs9P2Bo+RQ97hpPADIcnI=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WE6, which replaces Google's WE1, for a name whose list pins neither it nor its root; not served to the apps. Reviewed 2026-12-24."
+    },
+    {
+      "app": "android",
+      "from": "1.4.30",
+      "to": "1.4.43",
+      "file": "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt",
+      "host": "cloudflare-dns.com",
+      "what": "ct:NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "since": "2026-12-24",
+      "review_by": "2027-01-22",
+      "why": "Certificates from WR6, which replaces Google's WR1, for a name whose list pins neither it nor its root; not served to the apps. Reviewed 2026-12-24."
+    }
+  ],
+  "parents": [
+    {
+      "key": "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+      "name": "Let's Encrypt YE1",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye1.i.lencr.org/ (DER sha256 a2372d06431e9716365eeed47ec020351497d182fcc038e457e58168a03cac07, also crt.sh 21202439416), valid 2025-09-03 to 2028-09-02; openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of a2372d06",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+      "name": "Let's Encrypt YE2",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye2.i.lencr.org/ (DER sha256 97658de8c68dfa98ace1e5028a63d54a1aae911b3e21471076c6850cd08cbab4), valid 2025-09-03 to 2028-09-02; the issuer of Cloudflare's Let's Encrypt backup certificate for birdo.app (crt.sh 29819271173, expired 2026-11-29); openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of 97658de8",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+      "name": "Let's Encrypt YE3",
+      "parent": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "parent_name": "ISRG Root YE",
+      "source": "http://ye3.i.lencr.org/ (DER sha256 82bcfc482cc19f71e6f98f4a027616ebda6d47096d408b336160d1c0ef8b995a), valid 2025-09-03 to 2028-09-02; openssl verify OK under Root YE (crt.sh 20878464462), 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2028-09-02) of 82bcfc48",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+      "name": "ISRG Root YE",
+      "parent": "diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=",
+      "parent_name": "ISRG Root X2",
+      "source": "the cross-signs crt.sh 20878422864 (DER sha256 2d7b5b429f80c0f0a032a0051f696a0f8d0b98980e71f6f244eac6367bc4c917, 2025-09-03 to 2032-09-02) and crt.sh 26318342272 (= http://ye.i.lencr.org/, DER sha256 0fc0901cca2bae9e9fdbb02d50d02f1094f7b36672086991b9e897626dc485f0, 2026-05-13 to 2032-09-02), issued by ISRG Root X2; openssl verify of YE1, YE2 and YE3 OK under X2 through either, 2026-12-22; review_by: six months from 2026-12-22, before the notAfter (2032-09-02) of 2d7b5b42 and 0fc0901c",
+      "review_by": "2027-06-22"
+    },
+    {
+      "key": "y7xVm0TVJNahMr2sZydE2jQH8SquXV9yLF9seROHHHU=",
+      "name": "Let's Encrypt E7",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e7.i.lencr.org/ (DER sha256 aeb1fd7410e83bc96f5da3c6a7c2c1bb836d1fa5cb86e708515890e428a8770b), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of aeb1fd74",
+      "review_by": "2027-03-12"
+    },
+    {
+      "key": "iFvwVyJSxnQdyaUvUERIf+8qk7gRze3612JMwoO3zdU=",
+      "name": "Let's Encrypt E8",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e8.i.lencr.org/ (DER sha256 83624fd338c8d9b023c18a67cb7a9c0519da43d11775b4c6cbdad45c3d997c52), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of 83624fd3",
+      "review_by": "2027-03-12"
+    },
+    {
+      "key": "8UQKm3bh5B5TpMtGEym/Yze0GXJr5RPkLhnxxpHF1LI=",
+      "name": "Let's Encrypt E9",
+      "parent": "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+      "parent_name": "ISRG Root X1",
+      "source": "http://e9.i.lencr.org/ (DER sha256 fde88f2d4f8913d3dc1664d5f8de51e07fe2abfed93b45acad5a29bfebaa23fb), valid 2024-03-13 to 2027-03-12, issued by ISRG Root X1 (DER sha256 96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6); openssl verify OK under X1, 2026-12-22; review_by = the notAfter of fde88f2d",
+      "review_by": "2027-03-12"
+    },
+    {
+      "key": "LALux7WpkARY21N7EPPZqijs9P2Bo+RQ97hpPADIcnI=",
+      "name": "Google Trust Services WE6",
+      "parent": "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+      "parent_name": "GTS Root R4",
+      "source": "http://i.pki.goog/we6.crt (DER sha256 924989440a69300e66252eaae1accc72fb2cbafff316077f2afb784c5a41c524), valid 2026-12-15 to 2029-10-24; openssl verify OK under GTS Root R4 (http://i.pki.goog/r4.crt, DER sha256 349dfa4058c5e263123b398ae795573c4e1313c83fe68f93556cd5e8031b3c7d), 2026-12-24; review_by: six months from 2026-12-24, before the notAfter (2029-10-24) of 92498944",
+      "review_by": "2027-06-24"
+    },
+    {
+      "key": "NU/h/j+OfpQny+itYO5jUyPhK2PzF1y7CMoWJLPyaDo=",
+      "name": "Google Trust Services WR6",
+      "parent": "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+      "parent_name": "GTS Root R1",
+      "source": "http://i.pki.goog/wr6.crt (DER sha256 2b532d353d89c07119a2bf2284b61f81e0e9200b7bc1d6310519b3a9f8f5516a), valid 2026-12-15 to 2029-10-24; openssl verify OK under GTS Root R1 (http://i.pki.goog/r1.crt, DER sha256 d947432abde7b7fa90fc2e6b59101b1280e0e1c7e4e40fa3c6887fff57a7f4cf), 2026-12-24; review_by: six months from 2026-12-24, before the notAfter (2029-10-24) of 2b532d35",
+      "review_by": "2027-06-24"
+    }
+  ],
+  "verified_path_from": {
+    "android": "1.4.30",
+    "ios": "1.4.31",
+    "desktop": "1.4.56"
+  },
+  "lists": {
+    "birdo.app #1": {
+      "host": "birdo.app",
+      "pins": [
+        "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+        "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
+        "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
+        "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
+        "bdrBhpj38ffhxpubzkINl0rG+UyossdhcBYj+Zx2fcc=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c="
+      ]
+    },
+    "cloudflare-dns.com #1": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    },
+    "cloudflare-dns.com #2": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=",
+        "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    },
+    "cloudflare-dns.com #3": {
+      "host": "cloudflare-dns.com",
+      "pins": [
+        "0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=",
+        "7LcB5Z8ATVz4rcQtIY5xJir8/+F3e/HPi8IDdCnjCaE=",
+        "G/ANXI8TwJTdF+AFBM8IiIUPEv0Gf6H5LA/b9guG4yE=",
+        "NPRrBk96t64vay83a8Kf7kLV8Vmdi/17Qgpes328/Pk=",
+        "WoiWRyIOVNa9ihaBciRSC7XHjliYS9VwUGOIud4PB18=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=",
+        "zGgA4OU4DjJdvpRYUqbi5Vh2g9W5Oc/PgKihy9mkLsE="
+      ]
+    },
+    "birdo.app #2": {
+      "host": "birdo.app",
+      "pins": [
+        "0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=",
+        "C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=",
+        "CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=",
+        "K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=",
+        "NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=",
+        "bdrBhpj38ffhxpubzkINl0rG+UyossdhcBYj+Zx2fcc=",
+        "brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=",
+        "hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=",
+        "kIdp6NNEd8wsugYyyIYFsi1ylMCED3hZbSR8ZFsa/A4=",
+        "mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=",
+        "ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=",
+        "s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=",
+        "sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=",
+        "yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4="
+      ]
+    }
+  },
+  "versions": [
+    {"app": "android", "version": "1.4.30", "tag": "android-v1.4.30", "commit": "9b0efb465d0635e9babe2e47f5d94f56a756a68a", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.31", "tag": "android-v1.4.31", "commit": "e34bbbf87ef3ea120993aad14aa1b012f3ed20bc", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.32", "tag": "android-v1.4.32", "commit": "0dfbe9470fd7a118c30324f4dff3bf6a50454d8e", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.34", "tag": "android-v1.4.34", "commit": "899f4c329ecfee667c2540c05a5e1adb2013ec2b", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.35", "tag": "android-v1.4.35", "commit": "6e2e141eb2df6bfb02183b7db6b463fe1d225ed6", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.36", "tag": "android-v1.4.36", "commit": "2276c603adce1232e9443b4f4fc71f21e01fd7be", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.37", "tag": "android-v1.4.37", "commit": "88e8fd3b6a661fe73af684d4b046040bd6eff8c3", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.38", "tag": "android-v1.4.38", "commit": "2cbc60711eb93f577f495fdfdfcbfea8e6bf8910", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.39", "tag": "android-v1.4.39", "commit": "c46c3df486c4f83be76f4d0911f91c02b6d1dab6", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.40", "tag": "android-v1.4.40", "commit": "9299e049e179806a1374f7ca650ed398a4167c7f", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #1"]}},
+    {"app": "android", "version": "1.4.41", "tag": "android-v1.4.41", "commit": "b09486e0dfd446dcc5cb703398abde3c188f3048", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #2"]}},
+    {"app": "android", "version": "1.4.42", "tag": "android-v1.4.42", "commit": "3af78ed2fe742564616aa4774da08d014d464978", "pins": {"app/src/main/java/app/birdo/vpn/di/NetworkModule.kt": ["birdo.app #1"], "app/src/main/res/xml/network_security_config.xml": ["birdo.app #1"], "app/src/main/java/app/birdo/vpn/data/network/DohResolver.kt": ["cloudflare-dns.com #3"]}},
+    {"app": "ios", "version": "1.4.31", "tag": "android-v1.4.31", "commit": "e34bbbf87ef3ea120993aad14aa1b012f3ed20bc", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.32", "tag": "android-v1.4.32", "commit": "0dfbe9470fd7a118c30324f4dff3bf6a50454d8e", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.34", "tag": "android-v1.4.34", "commit": "899f4c329ecfee667c2540c05a5e1adb2013ec2b", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.35", "tag": "android-v1.4.35", "commit": "6e2e141eb2df6bfb02183b7db6b463fe1d225ed6", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.36", "tag": "android-v1.4.36", "commit": "2276c603adce1232e9443b4f4fc71f21e01fd7be", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.37", "tag": "android-v1.4.37", "commit": "88e8fd3b6a661fe73af684d4b046040bd6eff8c3", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.38", "tag": "android-v1.4.38", "commit": "2cbc60711eb93f577f495fdfdfcbfea8e6bf8910", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.39", "tag": "android-v1.4.39", "commit": "c46c3df486c4f83be76f4d0911f91c02b6d1dab6", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.40", "tag": "android-v1.4.40", "commit": "9299e049e179806a1374f7ca650ed398a4167c7f", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.41", "tag": "android-v1.4.41", "commit": "b09486e0dfd446dcc5cb703398abde3c188f3048", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #1"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #1"]}},
+    {"app": "ios", "version": "1.4.42", "tag": "android-v1.4.42", "commit": "bd66c592495a6557d32f85178707fe85280ccf5b", "pins": {"iosApp/iosApp/Services/APIClient.swift": ["birdo.app #2"], "iosApp/PacketTunnel/PacketTunnelProvider.swift": ["birdo.app #2"]}}
+  ]
+}

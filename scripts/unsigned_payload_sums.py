@@ -70,13 +70,12 @@ GRADLE_APP = os.path.join("app", "build.gradle.kts")
 # rebuild targets. Take a pattern out only with a recorded rebuild that matched.
 NOT_EXPECTED_TO_MATCH_YET = (
     "*.apk", "apk/*", "aab/*",
-    "jniLibs/armeabi-v7a/libxray.so", "jniLibs/x86/libxray.so",
     "stripped/armeabi-v7a/libxray.so", "stripped/x86/libxray.so",
 )
 NOT_EXPECTED_WHY = (
     "APK and AAB: never compared with an unsigned build of the same commit, and no "
-    "second machine has reproduced R8's classes.dex; libxray.so armeabi-v7a and "
-    "x86: built from source with the NDK clang (cgo), no rebuild has matched them yet"
+    "second machine has reproduced R8's classes.dex; stripped/ libxray.so armeabi-v7a "
+    "and x86 (Android CI's list only): no rebuild has measured these copies yet"
 )
 
 

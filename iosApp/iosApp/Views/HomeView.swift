@@ -1085,7 +1085,8 @@ struct HomeView: View {
     }
 
     private func handleConnectTap() {
-        if isGuest {
+        // The VPN can be on after the app has signed out: Disconnect needs no account.
+        if isGuest && ctaAction != .disconnect {
             // Connecting does need an account server-side (per-account
             // WireGuard peer + connection slot), but it does NOT need one the
             // user has to fill in a form for. Mint an anonymous account on the

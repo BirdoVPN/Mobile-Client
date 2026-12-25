@@ -198,6 +198,40 @@ class BirdoVpnServiceLifecycleTest {
         waitFor("the block") { BirdoVpnService.killSwitchActive }
     }
 
+    // ── MR-948: a start that Android refuses is told once ────────────────
+
+    /** A session that was wanted, and an earlier refusal the user was told about. */
+    private fun toldOfARefusal() {
+        every { prefs.sessionShouldBeUp } returns true
+        every { prefs.hasAcceptedCurrentConsent } returns true
+        every { tokens.isLoggedIn() } returns true
+        every { prefs.startRefusalTold } returns true
+    }
+
+    @Test
+    fun `MR-948 a system start that Android refuses goes through the once-only alert`() {
+        toldOfARefusal()
+        // Android 12+ to an app in the background: ForegroundServiceStartNotAllowedException, an IllegalStateException.
+        every { service.startForeground(any(), any()) } throws IllegalStateException("startForeground not allowed")
+
+        service.onStartCommand(intentWith(BirdoVpnService.ACTION_RESUME_SESSION), 0, 1)
+
+        verify(exactly = 1) { notifications.postStartRefused(prefs) }
+        verify(exactly = 0) { notifications.postAlert(any(), any()) }
+        // Nothing ran, so nothing makes the next refusal news.
+        verify(exactly = 0) { prefs.startRefusalTold = any() }
+    }
+
+    @Test
+    fun `MR-948 a start that runs makes the next refusal news again`() {
+        toldOfARefusal()
+
+        service.onStartCommand(intentWith(BirdoVpnService.ACTION_RESUME_SESSION), 0, 1)
+
+        verify { prefs.startRefusalTold = false }
+        verify(exactly = 0) { notifications.postStartRefused(any()) }
+    }
+
     @Test
     fun `a sticky restart with nothing wanted and the kill switch off stops without a trace`() {
         every { prefs.killSwitchEnabled } returns false

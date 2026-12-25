@@ -81,6 +81,8 @@ job is skipped and nothing reaches Play.
   ```
   git tag android-v1.0.0 && git push origin android-v1.0.0
   ```
+  The tag must be `android-v` and the version in `version.properties` of the
+  tagged commit; otherwise the run stops before it builds anything.
   CI builds + signs the AAB, then uploads it to the **internal** track
   (`status: completed`, so internal testers get it immediately). It also drafts
   a GitHub Release with the sideload APK.
