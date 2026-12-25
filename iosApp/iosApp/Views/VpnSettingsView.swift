@@ -82,7 +82,7 @@ struct VpnSettingsView: View {
                         VpnToggleRow(icon: "network", iconColor: BirdoTheme.blue,
                                      title: "Local Network Sharing",
                                      // A warning, so it stays (owner 2026-11-07).
-                                     description: "While on, devices on your local network can reach this device.",
+                                     description: KillSwitchLimits.localNetworkSharingNote,
                                      isOn: $settingsVM.localNetworkSharing)
 
                         SectionHeader("WireGuard")
@@ -272,7 +272,9 @@ struct VpnSettingsView: View {
         .accessibilityAddTraits(.isButton)
     }
 
-    // MARK: - Info note (§2.13 — exact copy)
+    // MARK: - Info note (MR-1072: not "still protected", because a changed Local
+    // Network Sharing restarts the VPN with a gap; and not "when you leave this
+    // screen", because a switch applies right after the tap)
 
     private var infoNote: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -280,7 +282,7 @@ struct VpnSettingsView: View {
                 .birdoFont(16)
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .accessibilityHidden(true)
-            Text("Changes apply when you leave this screen — if you're connected, the VPN reconnects for a moment (still protected) to apply them")
+            Text("If you're connected, the VPN reconnects for a moment to apply changes")
                 .font(BirdoTheme.Fonts.bodySmall)
                 .foregroundStyle(BirdoTheme.onSurfaceMuted)
                 .fixedSize(horizontal: false, vertical: true)

@@ -120,16 +120,22 @@ final class VPNManager: @unchecked Sendable {
 
     /// Read the kill-switch state from a FRESH copy of the system's
     /// configuration and report it (from a review). The in-memory `manager`
-    /// only knows this app's own edits: turning the VPN off in iOS Settings
-    /// (which also turns On Demand off) or choosing another VPN there never
-    /// reaches it, and a failed save leaves it edited while the system kept the
-    /// old values. The fresh copy is read and dropped — never assigned to
-    /// `manager` — so a reload can never overwrite edits this app is about to
-    /// save. Nil when the configuration is gone or cannot be read.
+    /// only knows this app's own edits: turning the VPN or On Demand off in iOS
+    /// Settings (whether the first also ends the second is not known) or
+    /// choosing another VPN there never reaches it, and a failed save leaves it
+    /// edited while the system kept the old values. The fresh copy is read and
+    /// dropped — never assigned to `manager` — so a reload can never overwrite
+    /// edits this app is about to save. Nil when the configuration is gone or
+    /// cannot be read. The tunnel extension's mark is corrected from the same
+    /// copy (`OnDemandMark`).
     func refreshKillSwitchState() {
         NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, error in
             guard let self else { return }
             let state = error == nil ? managers?.first.map(Self.killSwitchState(of:)) : nil
+            let store = TunnelBreakerStore.shared
+            if let mark = OnDemandMark.correction(of: store.onDemandArmed, by: state) {
+                store.setOnDemandArmed(mark)
+            }
             DispatchQueue.main.async { [weak self] in self?.onKillSwitchStateChange?(state) }
         }
     }
@@ -800,6 +806,36 @@ final class VPNManager: @unchecked Sendable {
             self?.manager?.connection.stopVPNTunnel()
         }
         return true
+    }
+
+    /// Whether a tunnel runs under the profile, as the system says it now. nil
+    /// while the profile is not loaded yet, or there is none.
+    var tunnelIsUp: Bool? {
+        guard let status = manager?.connection.status else { return nil }
+        return status == .connected || status == .reasserting
+    }
+
+    /// Ask the extension whether its tunnel answers (`TunnelQuestion`). No
+    /// reply in time is a no.
+    func tunnelAnswers() async -> Bool {
+        guard let session = manager?.connection as? NETunnelProviderSession else { return false }
+        let (replies, reply) = AsyncStream.makeStream(of: Bool.self)
+        do {
+            try session.sendProviderMessage(Data(TunnelQuestion.message.utf8)) { data in
+                reply.yield(TunnelQuestion.isYes(data))
+                reply.finish()
+            }
+        } catch {
+            debugLog("[VPNManager] tunnelAnswers sendProviderMessage failed: %@", error.localizedDescription)
+            return false
+        }
+        let deadline = Task {
+            try? await Task.sleep(for: .seconds(TunnelQuestion.timeout))
+            reply.finish()
+        }
+        defer { deadline.cancel() }
+        for await answers in replies { return answers }
+        return false
     }
 
     /// Query the PacketTunnel extension for live transfer stats via the

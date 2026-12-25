@@ -576,7 +576,7 @@ final class StoreKitService: ObservableObject {
                 // StoreKitError.notEntitled — the Apple ID cannot transact here.
                 // (There is no .notEntitledToPurchase case; that name does not
                 // exist in the SDK and fails to compile.)
-                return "This Apple ID is not allowed to make purchases on this device."
+                return "This Apple Account is not allowed to make purchases on this device."
             default:
                 break
             }

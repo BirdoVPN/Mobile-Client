@@ -403,7 +403,7 @@ struct SubscriptionView: View {
             }
             .accessibilityIdentifier("subscription_restore")
 
-            Text("Already subscribed on this Apple ID? Restore brings it back to this Birdo account.")
+            Text("Already subscribed on this Apple Account? Restore brings it back to this Birdo account.")
                 .birdoFont(11)
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .fixedSize(horizontal: false, vertical: true)
@@ -756,7 +756,6 @@ private struct PlanCardModel: Identifiable, Sendable {
                 "Kill switch",
                 "DNS leak protection",
                 "Multi-hop routing",
-                "Port forwarding",
                 "Custom DNS",
                 "2FA / TOTP",
                 "Priority support",
