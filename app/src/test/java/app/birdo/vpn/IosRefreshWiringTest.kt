@@ -177,11 +177,20 @@ class IosRefreshWiringTest {
             "func logoutAfterUnauthorized() {" to "logout()",
         )) {
             val body = member(signature)
+            val read = body.indexOf("let notice = signedOutSentence()")
             val out = body.indexOf(signOut)
             assertTrue("$vmPath: `$signature` does not sign out", out >= 0)
-            assertTrue("$vmPath: `$signature` does not say why after the sign-out", body.indexOf("noteSignedOutReason()") > out)
+            assertTrue("$vmPath: `$signature` does not read what to say before the sign-out clears it", read in 0 until out)
+            assertTrue("$vmPath: `$signature` does not say why after the sign-out", body.indexOf("if let notice { signedOutNotice = notice }") > out)
         }
-        assertTrue("$vmPath: the reason is not shown", member("private func noteSignedOutReason() {").contains("signedOutNotice = reason.sentence"))
+        // MR-3357: also a 401 that names nothing.
+        val sentence = member("private func signedOutSentence() -> String? {")
+        for (part in listOf(
+            "SignedOutNotice.sentence(named: api.takeSignedOutReason(),",
+            "hadSession: isLoggedIn || createdAnonymousId != nil,",
+            "deleting: isDeleting,",
+            "holdRanOut: pendingDeletion.map { \$0.applyAfter <= Date() } ?? false)",
+        )) assertTrue("$vmPath: signedOutSentence() has not `$part`", sentence.contains(part))
         assertTrue("$vmPath: the sheet drops the sentence", member("func requestSignIn(").contains("error = notice ?? signedOutNotice"))
         assertTrue(
             "$vmPath: a sign-in keeps the notice",
@@ -208,6 +217,21 @@ class IosRefreshWiringTest {
         val android = SignedOutReason.entries.associate { it.wire to StringsXml.get(it.text) }
         assertEquals("$refreshAnswerPath: the codes", android.keys, codes.keys)
         for ((code, sentence) in android) assertEquals(code, sentence, sentences[codes.getValue(code)])
+    }
+
+    /** MR-3357: a 401 that names no reason ends in a sentence too, the one Android shows. */
+    @Test
+    fun `an ordinary expiry reads the same on Android and iPhone`() {
+        val swift = refreshAnswer.substringAfter("enum SignedOutNotice {", "").substringBefore("\n}\n")
+        val said = Regex("""static let (\w+) = "([^"]+)"""").findAll(swift).associate { it.groupValues[1] to it.groupValues[2] }
+        assertEquals(
+            refreshAnswerPath,
+            mapOf(
+                "expired" to StringsXml.get(R.string.error_session_expired),
+                "expiredAfterHold" to StringsXml.get(R.string.error_session_expired_after_hold),
+            ),
+            said,
+        )
     }
 
     /**

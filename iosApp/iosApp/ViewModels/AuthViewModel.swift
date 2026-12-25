@@ -103,10 +103,10 @@ final class AuthViewModel: ObservableObject {
     /// Login-screen error banner text. Views may set nil to dismiss; switching
     /// tabs or typing a 2FA code clears it automatically.
     @Published var error: String?
-    /// MR-3300: the server ended the session and said why
-    /// (`SignedOutReason.sentence`). ContentView shows it in an alert: the
+    /// MR-3300, MR-3357: the server ended the session, and why if it said
+    /// (`SignedOutNotice.sentence`). ContentView shows it in an alert: the
     /// shell stays open to a guest, so no sign-in screen comes up that could
-    /// say it. Nil when the server named no reason.
+    /// say it.
     @Published private(set) var signedOutNotice: String?
     /// Selected auth-method tab. Switching clears any error.
     @Published var selectedTab: AuthTab = .anonymous {
@@ -1460,24 +1460,29 @@ final class AuthViewModel: ObservableObject {
         // commit, a sign-in) is a session that 401 said nothing about.
         guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
+            let notice = signedOutSentence()
             completeLocalLogout()
-            noteSignedOutReason()
+            if let notice { signedOutNotice = notice }
         }
         return true
     }
 
     /// `VpnViewModel.onUnauthorized` (ContentView): a call of the VPN model got
-    /// the 401 that ends the session. A sign-out, and why, if the server said.
+    /// the 401 that ends the session. A sign-out, and what to say about it.
     func logoutAfterUnauthorized() {
+        let notice = signedOutSentence()
         logout()
-        noteSignedOutReason()
+        if let notice { signedOutNotice = notice }
     }
 
-    /// MR-3300: after the sign-out a 401 asked for. No reason keeps a notice
-    /// that is already up: several calls can end on the same 401.
-    private func noteSignedOutReason() {
-        guard let reason = api.takeSignedOutReason() else { return }
-        signedOutNotice = reason.sentence
+    /// MR-3300, MR-3357: what to say about the sign-out a 401 asks for. Read
+    /// BEFORE it, because it clears what this reads. Nil keeps a notice that is
+    /// already up: several calls can end on the same 401.
+    private func signedOutSentence() -> String? {
+        SignedOutNotice.sentence(named: api.takeSignedOutReason(),
+                                 hadSession: isLoggedIn || createdAnonymousId != nil,
+                                 deleting: isDeleting,
+                                 holdRanOut: pendingDeletion.map { $0.applyAfter <= Date() } ?? false)
     }
 
     /// The alert was answered.

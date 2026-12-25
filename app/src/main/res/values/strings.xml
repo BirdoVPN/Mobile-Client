@@ -410,8 +410,8 @@
     <string name="error_session_expired">Your session has expired. Sign in again.</string>
     <!-- MR-3300: the server ended the session and said why (SignedOutReason).
          The iPhone app says the same two sentences (RefreshAnswer.swift). -->
-    <string name="error_signed_out_session_limit">You were signed out because your account signed in on another app and your plan\'s limit on signed-in apps was reached. Sign in again. If this wasn\'t you, set a new password.</string>
-    <string name="error_signed_out_device_conflict">You were signed out because another device on your account kept using the free plan\'s connection. Sign in again. If this wasn\'t you, set a new password.</string>
+    <string name="error_signed_out_session_limit">You were signed out because your account signed in on another app and your plan\'s limit on signed-in apps was reached. Sign in again. If this wasn\'t you, check the sessions in your account on birdo.app.</string>
+    <string name="error_signed_out_device_conflict">You were signed out because another device on your account kept using the free plan\'s connection. Sign in again. If this wasn\'t you, check the sessions in your account on birdo.app.</string>
     <string name="error_rate_limited">Too many attempts. Please wait a moment.</string>
     <string name="error_update_required">This version of BirdoVPN is no longer supported. Update to keep connecting.</string>
     <string name="error_device_limit">This account is already connected on the maximum number of devices for its plan. Disconnect another device or upgrade your plan.</string>

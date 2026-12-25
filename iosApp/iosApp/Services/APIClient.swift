@@ -1370,7 +1370,7 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// MR-3300: why the server ended the last session, once
-    /// (`EndedSessionReason`). `AuthViewModel` asks right after the sign-out.
+    /// (`EndedSessionReason`). `AuthViewModel` asks right before the sign-out.
     func takeSignedOutReason() -> SignedOutReason? {
         endedSessionReason.take()
     }
