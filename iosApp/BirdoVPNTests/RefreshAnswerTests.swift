@@ -79,6 +79,24 @@ final class RefreshAnswerTests: XCTestCase {
         XCTAssertNil(ended.take())
     }
 
+    /// MR-3357: a plain 401 signed the iPhone app out without a word.
+    func testASignOutByThe401AlwaysSaysSomething() {
+        func said(_ reason: SignedOutReason?, session: Bool = true, deleting: Bool = false, hold: Bool = false) -> String? {
+            SignedOutNotice.sentence(named: reason, hadSession: session, deleting: deleting, holdRanOut: hold)
+        }
+        XCTAssertEqual(said(nil), "Your session has expired. Sign in again.")
+        XCTAssertEqual(said(.sessionLimit), SignedOutReason.sessionLimit.sentence)
+        // As on Android: a hold that was due goes first, named reason or not.
+        XCTAssertEqual(said(nil, hold: true), SignedOutNotice.expiredAfterHold)
+        XCTAssertEqual(said(.deviceConflict, hold: true), SignedOutNotice.expiredAfterHold)
+        // The second call that ends on the same 401, and a deletion under way,
+        // add nothing of their own.
+        XCTAssertNil(said(nil, session: false))
+        XCTAssertNil(said(nil, session: false, hold: true))
+        XCTAssertNil(said(nil, deleting: true))
+        XCTAssertEqual(said(.deviceConflict, session: false), SignedOutReason.deviceConflict.sentence)
+    }
+
     func testA403KeepsTheSession() {
         // MR-1771: it was `.dead` (lead decision 2026-10-23) and signed out.
         XCTAssertEqual(RefreshAnswer.classify(status: 403, retryAfterHeader: nil), .refused)

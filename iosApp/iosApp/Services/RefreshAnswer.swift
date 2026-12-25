@@ -163,6 +163,30 @@ final class EndedSessionReason: @unchecked Sendable {
     }
 }
 
+/// MR-3357: what the app says after a sign-out that a 401 asked for. A guest
+/// keeps the whole shell, so without a sentence the app is simply signed out,
+/// and nobody knows why. Android's words, in Android's order
+/// (`AuthViewModel.kt`; IosRefreshWiringTest compares the words).
+enum SignedOutNotice {
+    static let expired = "Your session has expired. Sign in again."
+    /// Goes before a reason the server named: only this one says that the
+    /// account may be gone, so signing in may not work.
+    static let expiredAfterHold = "Your session has expired. Sign in again. If the deletion you scheduled has taken effect, the account no longer exists."
+
+    /// - Parameters:
+    ///   - reason: what the 401 named (`SignedOutReason`), or nothing.
+    ///   - hadSession: somebody was signed in until this 401. Several calls can
+    ///     end on the same 401, and only the first has a session to end.
+    ///   - deleting: the user is deleting the account. That flow says itself
+    ///     what became of it, and a 401 is what a deletion ends in.
+    ///   - holdRanOut: a scheduled deletion was due.
+    /// - Returns: nil when there is nothing to say.
+    static func sentence(named reason: SignedOutReason?, hadSession: Bool, deleting: Bool, holdRanOut: Bool) -> String? {
+        guard hadSession, !deleting else { return reason?.sentence }
+        return holdRanOut ? expiredAfterHold : reason?.sentence ?? expired
+    }
+}
+
 /// MR-1771 / MR-2500: the waits after a refresh that kept the session.
 /// Android twin: `RefreshRetry.kt`. One table with Desktop #467
 /// (`refresh_policy.rs`, `error.rs`; lead decision L2, 2026-11-19).
