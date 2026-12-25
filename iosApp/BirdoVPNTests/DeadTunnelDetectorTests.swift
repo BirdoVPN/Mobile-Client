@@ -203,6 +203,11 @@ final class DeadTunnelDetectorTests: XCTestCase {
         XCTAssertEqual(P.decision(verdict: .unanswered, answer: .keyLive(nodeOffline: false)), .redialOnly)
         // A node-status flap cannot trip it either.
         XCTAssertEqual(P.decision(verdict: .stalled, answer: .keyLive(nodeOffline: true)), .redialOnly)
+        XCTAssertEqual(P.decision(verdict: .unanswered, answer: .keyLive(nodeOffline: true)), .redialOnly)
+        // No handshake for three minutes is no flap: that node is down, and
+        // the budget counts it. TunnelNetworkReturnTests runs what follows.
+        XCTAssertEqual(P.decision(verdict: .neverHandshook, answer: .keyLive(nodeOffline: true)),
+                       .charge(.neverEstablished))
     }
 
     /// Review MEDIUM-2: an ending is charged by the beat's path (its one

@@ -20,6 +20,12 @@ import java.util.Base64
 interface SecureStore {
     fun get(key: String): String?
     fun put(key: String, value: String, commit: Boolean = false)
+
+    /**
+     * Writes every value in ONE step: all of them are stored, or none is
+     * (MR-3126). For values that must never be a mix of old and new.
+     */
+    fun putAll(values: Map<String, String>, commit: Boolean = false)
     fun remove(key: String, commit: Boolean = false)
     fun contains(key: String): Boolean
     fun clear()
@@ -71,10 +77,16 @@ class KeystoreSecureStore(
         }
     }
 
-    override fun put(key: String, value: String, commit: Boolean) {
-        val blob = sealer.seal(value.toByteArray(Charsets.UTF_8), key.toByteArray(Charsets.UTF_8))
-        val encoded = PREFIX + Base64.getEncoder().encodeToString(blob)
-        prefs.edit(commit = commit) { putString(key, encoded) }
+    override fun put(key: String, value: String, commit: Boolean) = putAll(mapOf(key to value), commit)
+
+    override fun putAll(values: Map<String, String>, commit: Boolean) {
+        // Seal everything first: if one value cannot be sealed, none is written.
+        val encoded = values.mapValues { (key, value) ->
+            val blob = sealer.seal(value.toByteArray(Charsets.UTF_8), key.toByteArray(Charsets.UTF_8))
+            PREFIX + Base64.getEncoder().encodeToString(blob)
+        }
+        // One editor: SharedPreferences writes one commit as one file.
+        prefs.edit(commit = commit) { encoded.forEach { (key, value) -> putString(key, value) } }
     }
 
     override fun remove(key: String, commit: Boolean) {
@@ -106,6 +118,10 @@ class InMemorySecureStore : SecureStore {
 
     @Synchronized override fun put(key: String, value: String, commit: Boolean) {
         data[key] = value
+    }
+
+    @Synchronized override fun putAll(values: Map<String, String>, commit: Boolean) {
+        data.putAll(values)
     }
 
     @Synchronized override fun remove(key: String, commit: Boolean) {

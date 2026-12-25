@@ -14,6 +14,8 @@ fails if any of these stops holding:
   * ios.yml uploads to TestFlight on a pushed android-v* tag only while the
     repository variable TESTFLIGHT_ON_TAG is 'true', or on a dispatch that asks;
     macos.yml uploads only on a pushed mac-v* tag or on a dispatch that asks;
+  * the three release workflows stop, in their first job, a tag that does not
+    name the version of its commit (MR-3159);
   * a workflow that can read the App Store Connect key installs Python
     packages only with --require-hashes from a hashed requirements file;
   * fdroid.yml collects the same releases its guard admits: no drafts and no
@@ -37,7 +39,8 @@ Plain text, standard library only: the files are this repo's own, and a
 formatting change that breaks a pattern fails here loudly, not silently.
 
 Usage: scripts/check_release_workflow_gates.py [repo-root]
-Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values, the uploads to Apple)
+Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values, the uploads to Apple,
+       the version in the tag)
 """
 import os
 import re
@@ -57,6 +60,20 @@ UPLOAD_IF = {
     ("macos.yml", "release-macos"):
         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mac-v'))"
         " || (github.event_name == 'workflow_dispatch' && inputs.upload_appstore)",
+}
+# The whole step of job `tag-on-main` that compares the tag with version.properties.
+TAG_STEP = """\
+      - name: Require the tag to name the version of this commit
+        if: startsWith(github.ref, 'refs/tags/%s')%s
+        run: bash .github/scripts/require-tag-matches-version.sh %s
+"""
+BY_HAND = """ || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}"""
+TAG_STEPS = {
+    "android.yml": TAG_STEP % ("android-v", BY_HAND, "android-v"),
+    "ios.yml": TAG_STEP % ("android-v", BY_HAND, "android-v"),
+    "macos.yml": TAG_STEP % ("mac-v", "", "mac-v"),  # it has no release_tag input
 }
 PIN_SCRIPT = "scripts/check_pin_expiry.sh"
 PIN_RUN = f"run: bash {PIN_SCRIPT} app/src/main/res/xml/network_security_config.xml"
@@ -150,6 +167,14 @@ for (name, upload), wanted in UPLOAD_IF.items():
     found = " ".join(m.group(1).split()) if m else ""
     if found != wanted:
         fail(f"{name}: {upload} must run only if `{wanted}`; found `{found}`")
+
+# -- A release tag names the version that is built ------------------------------
+for name, wanted in TAG_STEPS.items():
+    gate = jobs_of(read(os.path.join(WF, name))).get("tag-on-main", "")
+    if wanted not in [block.rstrip() + "\n" for _, block in steps_of(gate)]:
+        fail(f"{name}: job tag-on-main must have this step, unchanged:\n{wanted}")
+    if re.search(r"^    (?:if|continue-on-error):", code(gate), re.M):
+        fail(f"{name}: job tag-on-main must always run and must fail the run (no job-level if: or continue-on-error:)")
 
 # -- No floating Python packages where the App Store Connect key is ------------
 for name in sorted(os.listdir(WF)):
@@ -329,6 +354,6 @@ if failures:
     sys.exit(1)
 print("check_release_workflow_gates: Go pinned to", pin, "in", ", ".join(APPLE_WORKFLOWS) + ";",
       "uploads gated on tests; hashed pip where the ASC key is; F-Droid and draft-release consistent;",
-      "the signing values in one step of android.yml;",
+      "the signing values in one step of android.yml; every release tag names its version;",
       "one pin expiry gate in", ", ".join(sorted(pin_gates)) + ";",
       "Apple CI and CodeQL Swift start on every pull request")
