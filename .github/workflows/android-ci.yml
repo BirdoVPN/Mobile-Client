@@ -193,6 +193,11 @@ jobs:
       - name: Mac screenshot extraction self-test
         run: bash scripts/tests/extract_mac_screenshots_test.sh
 
+      # The same job then makes the store pictures from the captures, at a size
+      # Apple takes and without alpha. Tested on made-up pictures.
+      - name: Mac store picture self-test
+        run: python3 scripts/tests/pad_mac_screenshots_test.py
+
       # distributionSha256Sum makes the wrapper refuse a substituted Gradle
       # distribution. When it is present it must be the official checksum of
       # the distributionUrl. It may never be REMOVED: a pull request whose base
