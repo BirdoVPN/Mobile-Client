@@ -530,4 +530,29 @@ final class ConnectionPhaseTests: XCTestCase {
         XCTAssertTrue(tap.contains("vpnVM.disconnect()"))
         XCTAssertTrue(home.contains("case .connected, .reconnecting: return \"Disconnect\""))
     }
+
+    /// Home: Disconnect also works when the app has signed out while the VPN is on.
+    /// Signed out, a tap on Disconnect ends the VPN and never asks for an account; a tap on
+    /// Connect asks for one, as before.
+    func testDisconnectOnHomeWorksAfterASignOut() throws {
+        // What the button is with the VPN on, being brought back, and off.
+        func action(_ phase: ConnectionPhase, connected: Bool) -> ConnectAction {
+            ConnectAction.resolve(phase: phase, isSwitching: false, isConnected: connected, isConnecting: false)
+        }
+        XCTAssertEqual(action(.protected, connected: true), .disconnect)
+        XCTAssertEqual(action(.connecting, connected: true), .disconnect)
+        XCTAssertEqual(action(.reconnecting, connected: false), .disconnect)
+        XCTAssertEqual(action(.disconnected, connected: false), .connect)
+
+        let home = try source("iosApp/Views/HomeView.swift")
+        let tap = slice(home, from: "private func handleConnectTap() {", to: "\n    }\n")
+        // Signed out, and the button does not say Disconnect: the account, nothing else.
+        let account = slice(tap, from: "if isGuest && ctaAction != .disconnect {", to: "} else {")
+        XCTAssertTrue(account.contains("authVM.provisionAnonymously(reason: .connect)"))
+        XCTAssertFalse(account.contains("vpnVM."))
+        // Every other tap does what the button says, and none of them asks for an account.
+        let button = slice(tap, from: "} else {", to: "\n    }\n")
+        XCTAssertTrue(slice(button, from: "case .disconnect:", to: "case .connect:").contains("vpnVM.disconnect()"))
+        XCTAssertFalse(button.contains("authVM."), "Disconnect asks for an account")
+    }
 }
