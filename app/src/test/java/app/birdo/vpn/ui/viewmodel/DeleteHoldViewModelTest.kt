@@ -10,6 +10,7 @@ import app.birdo.vpn.data.repository.BirdoRepository
 import app.birdo.vpn.data.repository.DeletionHoldResult
 import app.birdo.vpn.data.repository.FailureReason
 import app.birdo.vpn.data.repository.PendingDeletion
+import app.birdo.vpn.data.repository.SignedOutReason
 import app.birdo.vpn.testing.StringsXml
 import app.birdo.vpn.ui.screen.holdStepSaysSignOutCancels
 import app.birdo.vpn.ui.screen.offersDeletionHold
@@ -71,6 +72,8 @@ class DeleteHoldViewModelTest {
         every { tokenManager.getPendingAnonymousId() } returns null
         coEvery { repository.pendingDeletion() } returns ApiResult.Success(null)
         every { tokenManager.getDeletionHoldFiledHere() } returns null
+        // No reason named by the server (MR-3300): the plain expiry.
+        every { repository.signedOutReason } returns null
     }
 
     @After
@@ -361,6 +364,10 @@ class DeleteHoldViewModelTest {
         val vm = viewModelFor(anon)
         coEvery { repository.pendingDeletion() } returns ApiResult.Success(PendingDeletion("p1", Instant.now().minusSeconds(60)))
         vm.refreshPendingDeletion()
+
+        // MR-3300: also over a reason the server named; only this sentence
+        // says the account may no longer exist.
+        every { repository.signedOutReason } returns SignedOutReason.SESSION_LIMIT
 
         vm.onSessionExpired()
 

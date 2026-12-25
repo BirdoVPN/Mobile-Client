@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951)
-the two uploads to Apple (MR-3152) and the version in the tag (MR-3159).
+"""Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951),
+the two uploads to Apple (MR-3152), the version in the tag (MR-3159) and the iOS file on a
+GitHub release (MR-3553).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
@@ -262,6 +263,21 @@ class GuardTest(unittest.TestCase):
                                                  "    name: Release commit must be on main\n" + line))
                     self.refused(f"{name}: job tag-on-main must always run")
             self.write(rel, text)
+
+    def test_an_ios_file_that_did_not_go_to_apple(self) -> None:
+        rel, asked = ".github/workflows/ios.yml", "github.event_name == 'workflow_dispatch' && inputs.release_tag != ''"
+        text = read(os.path.join(ROOT, rel))
+        line, needs = f"    if: >-\n      {asked}\n", "    needs: [build-ios, test-ios, release-ios]\n"
+        self.assertEqual((text.count(line), text.count(needs)), (1, 1))
+        only_if, must_need = f"ios.yml: publish-ios must run only if `{asked}`", "ios.yml: publish-ios must need release-ios"
+        for why, old, new, message in (
+                ("a tag as well", line, f"    if: >-\n      startsWith(github.ref, 'refs/tags/android-v') ||\n      ({asked})\n", only_if),
+                ("every manual run", line, "    if: >-\n      github.event_name == 'workflow_dispatch'\n", only_if),
+                ("no condition", line, "", only_if),
+                ("a run that uploads nothing", needs, "    needs: [build-ios, test-ios]\n", must_need)):
+            with self.subTest(why):
+                self.write(rel, text.replace(old, new))
+                self.refused(message)
 
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""

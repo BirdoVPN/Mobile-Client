@@ -76,6 +76,9 @@ final class APIClient: @unchecked Sendable {
     /// the stored one, so a sign-out for that 401 spares a pair stored after it.
     private let deadRefreshToken = DeadRefreshToken()
 
+    /// MR-3300: why the server ended the session that 401 answered, if it said.
+    private let endedSessionReason = EndedSessionReason()
+
     /// Memoised device identity — see `deviceContext()`. Idempotent, so a
     /// concurrent double-COMPUTE simply recomputes the same value — but the
     /// read/write themselves cross concurrency domains, so they go through
@@ -1159,6 +1162,7 @@ final class APIClient: @unchecked Sendable {
     /// each sign-in's keychain save, before the session's first request.
     /// MR-2613 (D-2): it is also what ends a sign-out's latch.
     func beginSession() async {
+        endedSessionReason.record(nil)
         await refreshActor.forgetSession()
         await refreshActor.endSignOut()
     }
@@ -1263,6 +1267,7 @@ final class APIClient: @unchecked Sendable {
                 return
             }
             deadRefreshToken.record(refresh)
+            endedSessionReason.record(SignedOutReason.named(in: data))
             throw APIError.unauthorized
         case .refused:
             // MR-1771: a 403 is not a verdict on the token (an infrastructure
@@ -1362,6 +1367,12 @@ final class APIClient: @unchecked Sendable {
     /// the refresh token that got the 401 (`DeadRefreshToken`).
     func mayEndStoredSession(storedRefreshToken: String?) -> Bool {
         deadRefreshToken.mayEndSession(stored: storedRefreshToken)
+    }
+
+    /// MR-3300: why the server ended the last session, once
+    /// (`EndedSessionReason`). `AuthViewModel` asks right before the sign-out.
+    func takeSignedOutReason() -> SignedOutReason? {
+        endedSessionReason.take()
     }
 
     /// Fire `POST /auth/refresh` and return the raw body + response WITHOUT the

@@ -497,6 +497,62 @@ class BirdoRepositoryTest {
         assertEquals(RefreshOutcome.UNAUTHORIZED, result)
     }
 
+    /** A refresh's 401 as birdo-web writes it (auth.controller.ts, refresh). */
+    private fun refreshRefusal(error: String, message: String) = Response.error<RefreshResponse>(
+        401,
+        """{"statusCode":401,"error":"$error","message":"$message"}""".toResponseBody("application/json".toMediaType()),
+    )
+
+    /**
+     * MR-3300: the server says why it ended a session (`error` of the
+     * refresh's 401) and the app threw it away, so the sign-in screen could
+     * only say "expired". The two codes birdo-web sends are kept by code,
+     * whatever the wording; any other 401 names no reason. Each one still
+     * ends the session exactly as before.
+     */
+    @Test
+    fun `a refresh 401 keeps the reason the server names, by its code`() = runTest {
+        val limit = "You were signed out because your account signed in on another app."
+        val answers = listOf(
+            refreshRefusal("signed_out_session_limit", limit) to SignedOutReason.SESSION_LIMIT,
+            refreshRefusal("signed_out_device_conflict", "any wording") to SignedOutReason.DEVICE_CONFLICT,
+            // An unknown code, the wording without the code, no code, no JSON.
+            refreshRefusal("signed_out_by_moon_phase", limit) to null,
+            refreshRefusal("UNAUTHORIZED", limit) to null,
+            Response.error<RefreshResponse>(401, """{"statusCode":401,"message":"Invalid refresh token"}""".toResponseBody("application/json".toMediaType())) to null,
+            Response.error<RefreshResponse>(401, "<html>signed_out_session_limit</html>".toResponseBody("text/html".toMediaType())) to null,
+        )
+        for ((i, case) in answers.withIndex()) {
+            val (answer, reason) = case
+            every { tokenManager.getRefreshToken() } returns "old_refresh"
+            coEvery { api.refreshToken(any()) } returns answer
+
+            assertEquals("case $i", RefreshOutcome.UNAUTHORIZED, repository.refreshToken())
+
+            assertEquals("case $i", reason, repository.signedOutReason)
+            verify(exactly = i + 1) { tokenManager.clearAll() }
+        }
+    }
+
+    /** MR-3300: the reason is the ended session's: the next sign-in, or a sign-out, forgets it. */
+    @Test
+    fun `the reason a session was ended for does not outlive the next sign-in or a sign-out`() = runTest {
+        coEvery { api.login(any()) } returns Response.success(LoginResponse(ok = true, tokens = TokenPair("new_access", "new_refresh")))
+        coEvery { api.logout() } returns Response.success(Unit)
+        val ends = listOf<suspend () -> Unit>({ repository.login("next@test.com", "pass123") }, { repository.logout() })
+        for (end in ends) {
+            every { tokenManager.getRefreshToken() } returns "old_refresh"
+            coEvery { api.refreshToken(any()) } returns refreshRefusal("signed_out_session_limit", "x")
+            // A sign-out's latch ends at the next sign-in; the first round leaves none.
+            assertEquals(RefreshOutcome.UNAUTHORIZED, repository.refreshToken())
+            assertEquals(SignedOutReason.SESSION_LIMIT, repository.signedOutReason)
+
+            end()
+
+            assertNull(repository.signedOutReason)
+        }
+    }
+
     /**
      * Round 7, item 2: the 401 branch is fenced like the success branch. A
      * refresh outlives its cancelled caller; the user signs out and straight
@@ -519,7 +575,7 @@ class BirdoRepositoryTest {
         val answer = CompletableDeferred<Unit>()
         coEvery { api.refreshToken(any()) } coAnswers {
             answer.await()
-            Response.error(401, "Unauthorized".toResponseBody("text/plain".toMediaType()))
+            refreshRefusal("signed_out_session_limit", "x")
         }
 
         val caller = launch { repository.refreshToken() }
@@ -532,6 +588,7 @@ class BirdoRepositoryTest {
 
         assertEquals("new_account_access", access)
         assertEquals("new_account_refresh", refresh)
+        assertNull("the old session's reason is not the new one's", repository.signedOutReason)
         verify(exactly = 1) { tokenManager.clearAll() } // logout's own, nothing more
     }
 
