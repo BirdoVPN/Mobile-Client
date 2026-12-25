@@ -36,9 +36,9 @@ import org.junit.Test
  *    that led there. The first recording covered only the fresh install, so
  *    the launches that matter most ran the 1,000-line globe interpreted.
  *    Signing in needs a test account, so this one runs only when the
- *    `birdoAccountNumber` instrumentation argument names one (see
+ *    `birdoEmail` and `birdoPassword` instrumentation arguments name one (see
  *    scripts/generate-baseline-profile.sh). It is skipped otherwise, never
- *    faked, and the number is never committed.
+ *    faked, and neither value is ever committed.
  */
 class BaselineProfileGenerator {
 
@@ -69,11 +69,14 @@ class BaselineProfileGenerator {
 
     @Test
     fun signedInStartup() {
-        val accountNumber = InstrumentationRegistry.getArguments().getString(ARG_ACCOUNT_NUMBER)
+        val arguments = InstrumentationRegistry.getArguments()
+        val email = arguments.getString(ARG_EMAIL)
+        val password = arguments.getString(ARG_PASSWORD)
         assumeTrue(
-            "No -Pandroid.testInstrumentationRunnerArguments.$ARG_ACCOUNT_NUMBER=<24 digits>: " +
+            "No test account ($ARG_EMAIL and $ARG_PASSWORD as " +
+                "-Pandroid.testInstrumentationRunnerArguments): " +
                 "the signed-in start is not recorded in this run.",
-            !accountNumber.isNullOrBlank(),
+            !email.isNullOrBlank() && !password.isNullOrBlank(),
         )
         rule.collect(
             packageName = TARGET_PACKAGE,
@@ -85,8 +88,12 @@ class BaselineProfileGenerator {
             startActivityAndWait()
             // Only the FIRST iteration signs in; the session persists, so every
             // later one is the real signed-in cold start straight into Connect.
-            signInIfNeeded(accountNumber!!)
-            device.wait(Until.hasObject(By.res(TAG_CONNECT_BUTTON)), SIGN_IN_TIMEOUT_MS)
+            signInIfNeeded(email!!, password!!)
+            // Failed here, not recorded: with an account that no longer works this
+            // would record the sign-in screen as the start of a signed-in user.
+            check(device.wait(Until.hasObject(By.res(TAG_CONNECT_BUTTON)), SIGN_IN_TIMEOUT_MS)) {
+                "The Connect screen did not open: does the test account still work?"
+            }
             // Let the globe draw for a while so its render path is observed,
             // not just its first frame.
             device.wait(Until.hasObject(By.res(TAG_NEVER_PRESENT)), GLOBE_OBSERVE_MS)
@@ -94,30 +101,34 @@ class BaselineProfileGenerator {
     }
 
     /**
-     * Consent, then the Anonymous tab. Found through the Compose test tags,
+     * Consent, then the Email tab. Found through the Compose test tags,
      * which MainActivity exposes as resource ids (testTagsAsResourceId).
      */
-    private fun MacrobenchmarkScope.signInIfNeeded(accountNumber: String) {
+    private fun MacrobenchmarkScope.signInIfNeeded(email: String, password: String) {
         if (device.wait(Until.hasObject(By.res(TAG_CONNECT_BUTTON)), SHORT_WAIT_MS)) return
         // A fresh install opens on Consent, whose accept button is below the
         // fold; on Login this finds nothing and clicks nothing.
         device.findObject(By.scrollable(true))
             ?.scrollUntil(Direction.DOWN, Until.findObject(By.res(TAG_CONSENT_ACCEPT)))
             ?.click()
-        device.wait(Until.findObject(By.res(TAG_TAB_ANONYMOUS)), UI_TIMEOUT_MS)?.click()
-        device.wait(Until.findObject(By.res(TAG_ANON_ID_FIELD)), UI_TIMEOUT_MS)?.text = accountNumber
-        device.findObject(By.res(TAG_ANON_SUBMIT))?.click()
+        device.wait(Until.findObject(By.res(TAG_TAB_EMAIL)), UI_TIMEOUT_MS)?.click()
+        device.wait(Until.findObject(By.res(TAG_EMAIL_FIELD)), UI_TIMEOUT_MS)?.text = email
+        device.wait(Until.findObject(By.res(TAG_PASSWORD_FIELD)), UI_TIMEOUT_MS)?.text = password
+        // The button is enabled only once the form has taken both values.
+        device.wait(Until.findObject(By.res(TAG_LOGIN_BUTTON).enabled(true)), UI_TIMEOUT_MS)?.click()
     }
 
     private companion object {
-        /** Instrumentation argument carrying the test account's 24-digit number. */
-        const val ARG_ACCOUNT_NUMBER = "birdoAccountNumber"
+        /** Instrumentation arguments carrying the test account's sign-in. */
+        const val ARG_EMAIL = "birdoEmail"
+        const val ARG_PASSWORD = "birdoPassword"
 
         // Mirrors of app.birdo.vpn.ui.TestTags (this module cannot depend on :app).
         const val TAG_CONSENT_ACCEPT = "consent_accept"
-        const val TAG_TAB_ANONYMOUS = "login_tab_anonymous"
-        const val TAG_ANON_ID_FIELD = "login_anonymous_id_field"
-        const val TAG_ANON_SUBMIT = "login_anonymous_submit"
+        const val TAG_TAB_EMAIL = "login_tab_email"
+        const val TAG_EMAIL_FIELD = "login_email_field"
+        const val TAG_PASSWORD_FIELD = "login_password_field"
+        const val TAG_LOGIN_BUTTON = "login_button"
         const val TAG_CONNECT_BUTTON = "connect_button"
         /** A tag nothing carries: waiting for it to appear is a bounded pause. */
         const val TAG_NEVER_PRESENT = "baseline_profile_idle"

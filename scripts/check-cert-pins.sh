@@ -202,9 +202,10 @@ if not seen_any:
 #
 # The extractor list is hand-maintained, which is the same weakness that
 # produced the drift in the first place: a new file carrying pins is simply
-# never looked at, and the check reports green. This sweep walks the repo for
-# any file containing a hash the SSOT knows about and fails on any that no
-# extractor reads. A pin site the checker cannot see is a pin site that rots.
+# never looked at, and the check reports green. This sweep reads every file of
+# the repo (scripts/repo_files.py) and fails on any that holds a hash the SSOT
+# knows about and that no extractor reads. A pin site the checker cannot see is
+# a pin site that rots.
 #
 # It is how iosApp/PacketTunnel/PacketTunnelProvider.swift was found: a second,
 # FAIL-CLOSED pinning delegate carrying its own stale copy of the pin set.
@@ -224,23 +225,24 @@ TEXT_EXT = {".rs", ".kt", ".kts", ".java", ".swift", ".xml", ".json", ".m",
             ".mm", ".h", ".c", ".cpp", ".ts", ".js", ".py", ".sh", ".yml",
             ".yaml", ".toml", ".md", ".plist", ".gradle", ".properties"}
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(root, "scripts"))
+from repo_files import repo_files
+
 unregistered = []
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-    for fn in filenames:
-        if os.path.splitext(fn)[1].lower() not in TEXT_EXT:
-            continue
-        full = os.path.join(dirpath, fn)
-        rel = os.path.normpath(os.path.relpath(full, root))
-        if rel in covered:
-            continue
-        try:
-            body = open(full, encoding="utf-8", errors="ignore").read()
-        except OSError:
-            continue
-        hits = sorted(h for h in known_hashes if h in body)
-        if hits:
-            unregistered.append((rel, hits))
+for name in repo_files(root, SKIP_DIRS):
+    if os.path.splitext(name)[1].lower() not in TEXT_EXT:
+        continue
+    rel = os.path.normpath(name)
+    if rel in covered:
+        continue
+    try:
+        body = open(os.path.join(root, rel), encoding="utf-8", errors="ignore").read()
+    except OSError:
+        continue
+    hits = sorted(h for h in known_hashes if h in body)
+    if hits:
+        unregistered.append((rel, hits))
 
 for rel, hits in unregistered:
     print("FAIL  " + rel + ": contains " + str(len(hits)) + " known certificate "
@@ -312,20 +314,22 @@ import io, json, os, sys
 ssot = json.load(open(sys.argv[1]))
 root = sys.argv[2]
 
-# The files that can carry a pin. Same surface check 2 walks.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(root, "scripts"))
+from repo_files import repo_files
+
+# The files that can carry a pin. Same surface check 2 reads.
 SRC_EXT = (".kt", ".swift", ".xml", ".java")
 SKIP_DIRS = {".git", "build", ".gradle", "node_modules", "third_party", "scripts"}
 
 blob = []
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-    for fn in filenames:
-        if fn.endswith(SRC_EXT):
-            try:
-                blob.append(io.open(os.path.join(dirpath, fn), encoding="utf-8",
-                                    errors="replace").read())
-            except Exception:
-                pass
+for name in repo_files(root, SKIP_DIRS):
+    if name.endswith(SRC_EXT):
+        try:
+            blob.append(io.open(os.path.join(root, name), encoding="utf-8",
+                                errors="replace").read())
+        except Exception:
+            pass
 text = "\n".join(blob)
 
 # A hash can belong to MORE THAN ONE host: GTS Root R4 was pinned for birdo.app

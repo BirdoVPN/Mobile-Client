@@ -6,6 +6,9 @@ import Security
 /// MR-953 F1 — the extension's heartbeat goes THROUGH its own tunnel, or not
 /// at all.
 ///
+/// NOT USED yet: until this has run on a device, the heartbeat goes out as in
+/// 1.4.40 (`PacketTunnelProvider.sendHeartbeat`). Only its tests run it.
+///
 /// NetworkExtension routes the packet-tunnel provider's own connections
 /// OUTSIDE the tunnel it provides; that is what keeps wireguard-go's UDP
 /// socket in this same process from looping into the tunnel it carries. The

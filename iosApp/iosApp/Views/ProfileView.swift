@@ -422,8 +422,12 @@ struct ProfileView: View {
         // status string; nil subscription reads as inactive.
         let isActive = (subscription?.status ?? "INACTIVE")
             .caseInsensitiveCompare("ACTIVE") == .orderedSame
-        // MR-2260: a free plan never shows a date, and a past date is never shown.
-        let endsAt = Self.renewalDateToShow(plan: plan, raw: subscription?.subscriptionEndsAt)
+        // MR-3031: a plan sold on the website has its dates in /auth/me.
+        let dateLine = PlanDateLine.text(plan: plan, status: subscription?.status,
+                                         source: subscription?.source,
+                                         endsAt: subscription?.subscriptionEndsAt,
+                                         renewal: subscription?.renewal,
+                                         web: authVM.user?.billing)
 
         return BirdoCard(cornerRadius: 20, horizontalPadding: 18, verticalPadding: 18) {
             VStack(spacing: 14) {
@@ -440,7 +444,7 @@ struct ProfileView: View {
                         Text(BirdoTheme.planDisplayName(plan))
                             .birdoFont(16, weight: .semibold)
                             .foregroundStyle(BirdoTheme.onBackground)
-                        Text(subscriptionStatusLine(isActive: isActive, endsAt: endsAt, isFree: plan.uppercased() == "RECON"))
+                        Text(dateLine)
                             .birdoFont(12)
                             .foregroundStyle(BirdoTheme.onSurfaceMuted)
                     }
@@ -493,21 +497,6 @@ struct ProfileView: View {
                 .buttonStyle(PressScaleButtonStyle())
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
-    private func subscriptionStatusLine(isActive: Bool, endsAt: String?, isFree: Bool) -> String {
-        switch (endsAt, isActive) {
-        case (let date?, true):
-            return "Renews \(date)"
-        case (let date?, false):
-            // Canceled / expiring: the date is when access ENDS — calling
-            // that "Renews" would be a lie.
-            return "Access until \(date)"
-        case (nil, true) where !isFree:
-            return "Active subscription"
-        case (nil, _):
-            return "Free tier — upgrade for premium"
         }
     }
 
@@ -1020,39 +1009,6 @@ struct ProfileView: View {
         value.truncatingRemainder(dividingBy: 1) == 0
             ? String(Int(value))
             : String(format: "%.1f", value)
-    }
-
-    /// ISO instant / plain date → "MMM d, yyyy" in the device timezone;
-    /// nil / parse failure → nil (Android `formatRenewalDate`).
-    /// MR-2260: nil for the free (RECON) plan, which never renews, and for any
-    /// date already in the past (never "Renews" a day that has gone).
-    static func renewalDateToShow(plan: String, raw: String?, now: Date = Date()) -> String? {
-        if plan.uppercased() == "RECON" { return nil }
-        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else { return nil }
-        guard let date = parseInstantOrDate(raw) else { return nil }
-        if date < Calendar.current.startOfDay(for: now) { return nil }
-        let formatter = DateFormatter()
-        // Fixed-format string ⇒ fixed locale + Gregorian calendar, or users on
-        // non-Gregorian device calendars see a wrong date (twin of LimitView).
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "MMM d, yyyy"
-        return formatter.string(from: date)
-    }
-
-    private static func parseInstantOrDate(_ raw: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: raw) { return date }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        if let date = plain.date(from: raw) { return date }
-        // Plain "yyyy-MM-dd" (or a date-time whose time part failed above).
-        let dayOnly = DateFormatter()
-        dayOnly.locale = Locale(identifier: "en_US_POSIX")
-        dayOnly.dateFormat = "yyyy-MM-dd"
-        return dayOnly.date(from: String(raw.prefix(while: { $0 != "T" })))
     }
 }
 
