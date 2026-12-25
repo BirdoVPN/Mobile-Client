@@ -527,6 +527,92 @@ pub unsafe extern "C" fn birdo_pq_test_encapsulate(
 }
 
 #[cfg(test)]
+mod acvp {
+    // MR-1432: NIST's ACVP ML-KEM-1024 vectors through this file's C ABI, the
+    // functions the Swift client calls: `birdo_pq_derive_psk`,
+    // `birdo_pq_stored_key_usable` and `birdo_pq_test_encapsulate`. The vectors and
+    // the tests are shared with the Android and the server crate:
+    // native/testdata/birdo_pq_acvp.rs and birdo_pq_acvp_client.rs.
+    use super::*;
+
+    const ACVP_JSON: &str = include_str!("../../testdata/acvp-ml-kem-1024.json");
+    const ACVP_NONCE: &[u8; BIRDO_PQ_NONCE_LEN] = b"MR-1432 ACVP decapsulation nonce";
+
+    // KeyGen_internal(d, z), through the library: `birdo_pq_generate_keypair`
+    // makes its key from the system RNG.
+    fn acvp_keygen(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let dk = DecapsulationKey::from_seed(Array::try_from(seed).expect("a 64-byte d || z"));
+        #[allow(deprecated)]
+        let expanded = dk.to_expanded_bytes();
+        let ek = dk.encapsulation_key().to_bytes().to_vec();
+        (ek, expanded.to_vec())
+    }
+
+    // Encaps_internal(ek, m), through the library: the C ABI draws its own m.
+    fn acvp_encaps(ek: &[u8], m: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let ek = EncapsulationKey::new(&Array::try_from(ek).ok()?).ok()?;
+        let (ct, key) = ek.encapsulate_deterministic(&Array::try_from(m).expect("a 32-byte m"));
+        Some((ct.to_vec(), key.to_vec()))
+    }
+
+    // The C ABI returns no K, so K is read with the loading `derive_psk_into`
+    // does: the stored encoding, then the FIPS 203 7.3 check. `acvp_psk` runs
+    // the C entry itself.
+    fn acvp_decaps(dk: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
+        let enc = StoredDk::try_from(dk).ok()?;
+        #[allow(deprecated)]
+        let dk = DecapsulationKey::from_expanded_bytes(&enc).ok()?;
+        let ct = Array::try_from(ct).expect("a 1568-byte c");
+        Some(dk.decapsulate(&ct).to_vec())
+    }
+
+    fn acvp_server_encaps(ek: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let mut ct = vec![0u8; BIRDO_PQ_CIPHERTEXT_LEN];
+        let mut psk = vec![0u8; BIRDO_PQ_PSK_LEN];
+        let status = unsafe {
+            birdo_pq_test_encapsulate(
+                ek.as_ptr(),
+                ek.len(),
+                ct.as_mut_ptr(),
+                ct.len(),
+                psk.as_mut_ptr(),
+                psk.len(),
+                ACVP_NONCE.as_ptr(),
+                ACVP_NONCE.len(),
+            )
+        };
+        (status == BirdoPqStatus::Ok as i32).then(|| (ct, ACVP_NONCE.to_vec(), psk))
+    }
+
+    fn acvp_dk_accepted(dk: &[u8]) -> bool {
+        unsafe { birdo_pq_stored_key_usable(dk.as_ptr(), dk.len()) == 1 }
+    }
+
+    fn acvp_psk(dk: &[u8], ct: &[u8], nonce: &[u8], tag: Option<&[u8]>) -> Option<Vec<u8>> {
+        let mut psk = vec![0u8; BIRDO_PQ_PSK_LEN];
+        let (tag_ptr, tag_len) = tag.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len()));
+        let status = unsafe {
+            birdo_pq_derive_psk(
+                dk.as_ptr(),
+                dk.len(),
+                ct.as_ptr(),
+                ct.len(),
+                nonce.as_ptr(),
+                nonce.len(),
+                tag_ptr,
+                tag_len,
+                psk.as_mut_ptr(),
+                psk.len(),
+            )
+        };
+        (status == BirdoPqStatus::Ok as i32).then_some(psk)
+    }
+
+    include!("../../testdata/birdo_pq_acvp.rs");
+    include!("../../testdata/birdo_pq_acvp_client.rs");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

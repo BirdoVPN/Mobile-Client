@@ -374,6 +374,59 @@ fn confirm_tag_matches(shared_secret: &[u8], nonce: &[u8], theirs: &[u8]) -> boo
 }
 
 #[cfg(test)]
+mod acvp {
+    // MR-1432: NIST's ACVP ML-KEM-1024 vectors through this file's own key loading
+    // (`load_secret_key`), PSK derivation (`derive_psk`, which `nativeDerivePsk`
+    // calls), stored-key check (`stored_secret_key_is_usable`) and server role
+    // (`encapsulate`). The vectors and the tests are shared with the iOS and the
+    // server crate: native/testdata/birdo_pq_acvp.rs and birdo_pq_acvp_client.rs.
+    use super::*;
+
+    const ACVP_JSON: &str = include_str!("../../testdata/acvp-ml-kem-1024.json");
+    const ACVP_NONCE: &[u8; NONCE_LEN] = b"MR-1432 ACVP decapsulation nonce";
+
+    // KeyGen_internal(d, z), through the library: the app makes its key from
+    // the system RNG, so no production function takes a seed.
+    fn acvp_keygen(seed: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let dk = DecapsulationKey::from_seed(Array::try_from(seed).expect("a 64-byte d || z"));
+        #[allow(deprecated)]
+        let expanded = dk.to_expanded_bytes();
+        let ek = dk.encapsulation_key().to_bytes().to_vec();
+        (ek, expanded.to_vec())
+    }
+
+    // Encaps_internal(ek, m), through the library: `encapsulate` draws its own m.
+    fn acvp_encaps(ek: &[u8], m: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        let ek = EncapsulationKey::new(&Array::try_from(ek).ok()?).ok()?;
+        let (ct, key) = ek.encapsulate_deterministic(&Array::try_from(m).expect("a 32-byte m"));
+        Some((ct.to_vec(), key.to_vec()))
+    }
+
+    fn acvp_decaps(dk: &[u8], ct: &[u8]) -> Option<Vec<u8>> {
+        let dk = load_secret_key(dk).ok()?;
+        let ct = Array::try_from(ct).expect("a 1568-byte c");
+        Some(dk.decapsulate(&ct).to_vec())
+    }
+
+    fn acvp_server_encaps(ek: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        let (ct, psk) = encapsulate(ek, ACVP_NONCE).ok()?;
+        Some((ct, ACVP_NONCE.to_vec(), psk.to_vec()))
+    }
+
+    fn acvp_dk_accepted(dk: &[u8]) -> bool {
+        stored_secret_key_is_usable(dk)
+    }
+
+    fn acvp_psk(dk: &[u8], ct: &[u8], nonce: &[u8], tag: Option<&[u8]>) -> Option<Vec<u8>> {
+        let psk = derive_psk(&Zeroizing::new(dk.to_vec()), ct, nonce, tag).ok()?;
+        Some(psk.to_vec())
+    }
+
+    include!("../../testdata/birdo_pq_acvp.rs");
+    include!("../../testdata/birdo_pq_acvp_client.rs");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

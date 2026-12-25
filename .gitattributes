@@ -15,3 +15,7 @@ app/src/release/generated/baselineProfiles/*.txt text eol=lf
 # Gradle dependency verification (MR-1794). Gradle writes it with the host's
 # line endings too; gradle-verification-metadata.yml compares it byte for byte.
 gradle/verification-metadata.xml text eol=lf
+
+# MR-1432: the NIST ACVP ML-KEM-1024 cut, a byte copy of Desktop-Client's;
+# native/testdata/birdo_pq_acvp.rs pins the sha256 of its LF bytes.
+native/testdata/acvp-ml-kem-1024.json text eol=lf
