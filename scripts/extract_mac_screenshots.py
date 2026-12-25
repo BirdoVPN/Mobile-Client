@@ -10,8 +10,8 @@ OUT_DIR as mac-<name>.png.
 
 MR-1797: this decides whether the screenshots-macos job (macos.yml) passed, so
 it must be able to fail. It exits 1 when there is no manifest, when any of the
-four store captures (REQUIRED) is missing, or when the test captured 99-stuck
-(it never signed in). Exiting 1 only on ZERO captures let a run that stopped
+four captures (REQUIRED) is missing, or when the test captured 99-stuck (the
+app did not open as a guest). Exiting 1 only on ZERO captures let a run that stopped
 after 00-launch go green with one useless screenshot. Copying happens before
 the verdict, so a failed run still uploads whatever it did capture.
 
@@ -23,9 +23,8 @@ import os
 import shutil
 import sys
 
-# The four store screenshots, in capture order. `00-already-signed-in` (a warm
-# keychain) is kept when present but is not one of them: 00-launch is
-# captured unconditionally first.
+# The four captures, in order. 00-launch shows that the app started; the other
+# three become the store pictures (scripts/pad_mac_screenshots.py).
 REQUIRED = ("00-launch", "01-connect", "02-servers", "03-settings")
 
 # Only the test's own captures; XCUITest also attaches UI hierarchies,
@@ -66,7 +65,7 @@ def main(argv):
         failed = True
     stuck = [name for name in extracted if name.startswith("99-")]
     if stuck:
-        print("::error::the UI test captured %s: it never signed in (see mac-%s.png)"
+        print("::error::the UI test captured %s: the app did not open as a guest (see mac-%s.png)"
               % (", ".join(stuck), stuck[0]))
         failed = True
     return 1 if failed else 0

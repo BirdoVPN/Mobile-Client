@@ -2,36 +2,44 @@ import XCTest
 
 /// Captures App Store screenshots by driving the real app, on iOS and on macOS.
 ///
-/// This is the only way to produce them. `simctl` cannot tap or type, the app
-/// gates on a consent modal and then on a session held in the keychain, and the
-/// simulator keychain is isolated from the host — so nothing outside the app can
-/// seed a login. XCUITest runs in the app's own process space and drives the
-/// actual UI, which is why `fastlane snapshot` works this way too.
-///
-/// On macOS the same constraints bite harder: `screencapture` over SSH cannot
-/// reach the window server, and installing the signed .pkg locally needs root.
-/// XCUITest sidesteps both by launching the app in the console GUI session.
+/// This is the only way to produce them: `simctl` cannot tap, and on macOS
+/// `screencapture` over SSH cannot reach the window server, and installing the
+/// signed .pkg locally needs root. XCUITest sidesteps all three by launching the
+/// app in the console GUI session.
 ///
 /// Screenshots are emitted as XCTAttachments with `.keepAlways`, so they survive
 /// into the .xcresult bundle whether or not the test passes. `xcresulttool`
 /// extracts them afterwards.
 ///
-/// The account is a throwaway anonymous ID supplied for exactly this purpose.
-/// It is passed as an environment variable rather than hardcoded so the suite
-/// carries no credential, and read at runtime so rotating it needs no code
-/// change.
-///
-/// GUEST SHELL (5.1.1(v), Aug 2026): the app no longer opens on Login — it
-/// opens on the tab shell with no account, and sign-in is a sheet raised from
-/// Home's "Sign in" button. So "did we get in?" can no longer be answered by
-/// "does a Settings tab exist" (it always does now); it is answered by the
-/// Home sign-in button DISAPPEARING.
+/// GUEST, FROM THE FIRST START TO THE LAST PICTURE. The app opens on its tab
+/// shell without an account (App Store guideline 5.1.1(v)), and every screen
+/// below can be read that way. So this test has no account: it never signs in,
+/// it types nothing, and it needs no secret. `Page` lists the only two controls
+/// it presses. Never add Connect or a place in the list: both set up an account.
 final class ScreenshotTests: XCTestCase {
 
     private var app: XCUIApplication!
 
+    /// What stays unreached, so that one run names every screen that is missing.
+    private var missed: [String] = []
+
+    /// The only controls this test presses, by the words on them.
+    private enum Page: String {
+        case locations = "Browse locations"
+        case settings = "Settings"
+    }
+
     override func setUpWithError() throws {
         continueAfterFailure = false
+        launch(killSwitch: false)
+    }
+
+    /// `killSwitch` is off for Home only: with it on and no tunnel up, Home names
+    /// the switch's state across the hero shot. That is correct behaviour and must
+    /// stay the shipping default, it just makes for a storefront image that reads
+    /// as an error state. Settings is shown as a new user has it, with it on.
+    private func launch(killSwitch: Bool) {
+        if app != nil { app.terminate() }
         app = XCUIApplication()
         // The consent gate is a modal with no identifier stable enough to tap
         // reliably across layouts, and it blocks every screen behind it. The app
@@ -41,19 +49,14 @@ final class ScreenshotTests: XCTestCase {
         // Consent is versioned (ConsentRecord, owner item 38): a bare `YES`
         // now reads as an acceptance of the OLD disclosure and re-shows it.
         app.launchArguments += ["-gdpr_consent_version", "2"]
-        // Kill switch OFF for capture only. With it on and no tunnel up, Home
-        // shows a red "Kill Switch — All traffic blocked" banner across the hero
-        // shot. That is correct behaviour and must stay the shipping default —
-        // it just makes for a storefront image that reads as an error state.
-        app.launchArguments += ["-kill_switch", "NO"]
+        app.launchArguments += ["-kill_switch", killSwitch ? "YES" : "NO"]
         app.launch()
     }
 
     // MARK: - Platform shims
 
     /// AppKit has no touch, so the same gesture is `click()` on macOS and
-    /// `tap()` on iOS. Every interaction below goes through this rather than
-    /// carrying an `#if` at each call site.
+    /// `tap()` on iOS.
     private func press(_ element: XCUIElement) {
         #if os(macOS)
         element.click()
@@ -64,142 +67,119 @@ final class ScreenshotTests: XCTestCase {
 
     /// Attach a screenshot under a name the extraction step can recognise.
     ///
-    /// On macOS this captures the app's own windows rather than the whole
-    /// display, so the runner's desktop and menu bar stay out of the shot.
+    /// On macOS this captures the app's window rather than the whole display, so
+    /// the runner's desktop and menu bar stay out of the shot. Without a window
+    /// it takes what there is: that picture is evidence of a failed start.
+    /// PNG data rather than the screenshot itself, so the attachment is lossless
+    /// whatever XCTest's default is: scripts/pad_mac_screenshots.py reads PNG.
     private func capture(_ name: String) {
-        let shot = XCTAttachment(screenshot: app.screenshot())
+        #if os(macOS)
+        let window = app.windows.firstMatch
+        let picture = window.exists ? window.screenshot() : app.screenshot()
+        #else
+        let picture = app.screenshot()
+        #endif
+        let shot = XCTAttachment(data: picture.pngRepresentation, uniformTypeIdentifier: "public.png")
         shot.name = name
         shot.lifetime = .keepAlways
         add(shot)
     }
 
-    /// Wait for an element, returning whether it arrived rather than failing.
-    ///
-    /// A missing element must not abort the run: a partial set of screenshots is
-    /// far more useful than none, and the log then says exactly which screen was
-    /// unreachable.
-    @discardableResult
-    private func waitFor(_ element: XCUIElement, _ seconds: TimeInterval = 20) -> Bool {
-        element.waitForExistence(timeout: seconds)
+    /// Asks `found` twice a second until it answers yes, or says no at the end.
+    private func wait(_ seconds: TimeInterval, until found: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !found() {
+            if Date() >= deadline { return false }
+            usleep(500_000)
+        }
+        return true
     }
 
-    /// Finds a control by label across the element types SwiftUI can pick on
-    /// each platform. A SwiftUI `TabView` is a button row on iOS but renders as
-    /// radio buttons or tabs on macOS, so querying `buttons` alone finds
-    /// nothing there.
-    private func control(_ label: String) -> XCUIElement? {
-        let candidates: [XCUIElementQuery] = [
-            app.buttons,
-            app.radioButtons,
-            app.tabs,
-            app.staticTexts,
-        ]
-        for query in candidates {
-            let element = query[label].firstMatch
+    /// The control with exactly these words, or a button that holds them among
+    /// others ("Browse locations" and the number of cities are one button).
+    ///
+    /// SwiftUI picks different element types on each platform: a `TabView` is a
+    /// button row on iOS but radio buttons or tabs on macOS, and a button's words
+    /// are its label on iOS but may be texts of their own on macOS.
+    private func control(_ words: String) -> XCUIElement? {
+        for query in [app.buttons, app.radioButtons, app.tabs, app.staticTexts] {
+            let element = query[words].firstMatch
             if element.exists { return element }
         }
-        return nil
+        let holding = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch
+        return holding.exists ? holding : nil
     }
 
-    func testCaptureAppStoreScreenshots() throws {
-        let accountId = ProcessInfo.processInfo.environment["BIRDO_ANON_ID"] ?? ""
-        XCTAssertFalse(accountId.isEmpty, "Set BIRDO_ANON_ID for the screenshot run")
+    /// Whether any element shows `words`. macOS keeps a plain text in `value`.
+    private func shows(_ words: String) -> Bool {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", words)).firstMatch.exists
+            || app.staticTexts.matching(NSPredicate(format: "value CONTAINS %@", words)).firstMatch.exists
+    }
 
+    /// Opens `page` and waits for the words that only that page has.
+    private func open(_ page: Page, showing words: String) -> Bool {
+        guard wait(15, until: { control(page.rawValue) != nil }), let entry = control(page.rawValue) else { return false }
+        press(entry)
+        return wait(30, until: { shows(words) })
+    }
+
+    /// Home names the way in ("Sign in") only while no account is on the device.
+    private func isGuestHome() -> Bool {
+        wait(30, until: { app.buttons["home_sign_in"].exists })
+    }
+
+    /// Notes a screen that did not come, with what was there instead. The job
+    /// prints these lines ("UI test diagnostics"): without them a run on a
+    /// machine nobody can look at says only that something was missing.
+    private func miss(_ what: String) {
+        missed.append(what)
+        app.debugDescription.split(separator: "\n").forEach { print("UI| \($0)") }
+    }
+
+    // MARK: - The pictures
+
+    func testCaptureAppStoreScreenshots() throws {
         // Record the launch state unconditionally. On a platform being driven
         // for the first time this is the only evidence of where it stopped if
         // the queries below find nothing.
         capture("00-launch")
 
-        // ── Open the sign-in sheet ───────────────────────────────────────────
-        // The app is already usable at this point — this button is an offer,
-        // not a gate. Screenshots still want a signed-in app, so take it.
-        let signInButton = app.buttons["home_sign_in"]
-        if waitFor(signInButton, 15) {
-            press(signInButton)
-        } else {
-            // Already signed in (a warm keychain from a previous run) — the
-            // sheet is unnecessary and the flow below is a no-op.
-            capture("00-already-signed-in")
-        }
-
-        // ── Sign in with the anonymous account ────────────────────────────────
-        // The sheet opens on the ANONYMOUS tab by default (it is the first and
-        // easiest way in), so no tab selection is normally needed — the tap is
-        // kept as a defensive no-op in case the default ever moves.
-        if let anonymousTab = control("Anonymous") {
-            press(anonymousTab)
-        }
-
-        let idField = app.textFields["login_anonymous_id_field"]
-        if waitFor(idField, 15) {
-            press(idField)
-            idField.typeText(accountId)
-            // Dismiss the software keyboard so it cannot cover the submit
-            // button on the shorter layouts. macOS has no software keyboard,
-            // hence the existence check rather than an unconditional tap.
-            if app.keyboards.buttons["return"].exists {
-                press(app.keyboards.buttons["return"])
-            }
-            if let submit = control("login_anonymous_submit") {
-                press(submit)
-            } else {
-                let submit = app.buttons["login_anonymous_submit"]
-                if submit.waitForExistence(timeout: 5) { press(submit) }
-            }
+        guard isGuestHome() else {
+            capture("99-stuck")
+            miss("Home as a guest")
+            return XCTFail("The app did not open as a guest: Home has no \"Sign in\" button")
         }
 
         // ── Home / Connect ────────────────────────────────────────────────────
-        // Wait for the SESSION rather than for the shell: the shell is up from
-        // launch now (guest mode), so its presence proves nothing. The Home
-        // "Sign in" button is rendered only while signed out, so its
-        // disappearance is the signal that the sheet did its job.
-        var signedIn = false
-        let deadline = Date().addingTimeInterval(45)
-        while Date() < deadline {
-            if !app.buttons["home_sign_in"].exists && control("Settings") != nil {
-                signedIn = true
-                break
-            }
-            usleep(500_000)
+        // The number of cities is there once the public list has loaded, and the
+        // globe then marks them. It animates in; let it settle rather than
+        // catching a half-drawn first frame.
+        if wait(60, until: { shows(" cities") }) {
+            sleep(12)
+            capture("01-connect")
+        } else {
+            miss("the number of cities on Home")
         }
-        if !signedIn {
-            // Capture the screen BEFORE asserting: without this the failure says
-            // only "still signed out" and the reason — a rejected ID, a
-            // validation message, the anonymous-create rate limit — is lost
-            // with the simulator.
-            capture("99-stuck")
-            let err = app.staticTexts["login_error"]
-            let detail = err.exists ? err.label : "(no login_error element)"
-            XCTFail("Never signed in. On-screen error: \(detail)")
-            return
-        }
-        // The globe animates in; let it settle rather than catching a
-        // half-drawn first frame.
-        sleep(12)
-        capture("01-connect")
 
-        // ── Server list ───────────────────────────────────────────────────────
-        // There is no Servers TAB — the bar is Profile / Connect / Limit /
-        // Settings. The list opens from the selected-server row on Home, which
-        // is why looking for a tab captured nothing.
-        let serverRow = app.buttons.containing(
-            NSPredicate(format: "label CONTAINS[c] %@", "birdo-vpn-")
-        ).firstMatch
-        if serverRow.waitForExistence(timeout: 10) {
-            press(serverRow)
+        // ── The list of places ────────────────────────────────────────────────
+        // Only opened. A press on a place would set up an account.
+        if open(.locations, showing: "Browsing the network.") {
             sleep(5)
             capture("02-servers")
-            // Back to Home so Settings is reachable from a known state.
-            let back = app.navigationBars.buttons.firstMatch
-            if back.exists { press(back) }
-            sleep(2)
+        } else {
+            miss("the list of places")
         }
 
         // ── Settings ──────────────────────────────────────────────────────────
-        if let settingsTab = control("Settings") {
-            press(settingsTab)
+        // From a fresh start, so it does not depend on the way back.
+        launch(killSwitch: true)
+        if isGuestHome(), open(.settings, showing: "Quantum Protection") {
             sleep(4)
             capture("03-settings")
+        } else {
+            miss("Settings")
         }
+
+        XCTAssertEqual(missed, [], "These screens did not come")
     }
 }
