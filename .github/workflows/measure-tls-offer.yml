@@ -20,12 +20,12 @@ jobs:
       max-parallel: 1  # leaves the other macOS runners to the release
       matrix:
         include:
+          - runner: macos-26  # the two legs without an answer first
+            xcode: '26.6'
+          - runner: xcode-27
           - runner: macos-15
             xcode: '26.3'
             also-ios: '17.5'
-          - runner: macos-26
-            xcode: '26.6'
-          - runner: xcode-27
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     permissions:
