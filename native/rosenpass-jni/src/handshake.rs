@@ -457,7 +457,7 @@ mod tests {
     }
 
     /// MR-1742: two connects never share a key. Kotlin calls this generator once
-    /// for every connect (BirdoPqManagerTest runs that with a stand-in), so two
+    /// for every connect (`BirdoPqManagerTest` runs that with a stand-in), so two
     /// calls have to give two different pairs.
     #[test]
     fn fresh_keypair_each_call() {
