@@ -126,6 +126,7 @@ class XrayManagerTest {
                     sni = "www.example.com",
                     targetHost = targetHost,
                     targetPort = targetPort,
+                    debugBuild = false,
                 ),
             )
             return json.getJSONArray("inbounds").getJSONObject(0)
@@ -142,6 +143,38 @@ class XrayManagerTest {
         val v6 = dokodemo("2001:db8::7", 51820).getJSONObject("settings")
         assertEquals("2001:db8::7", v6.getString("address"))
         assertFalse(v6.getString("address").startsWith("127."))
+    }
+
+    // ── MR-3257: what Xray itself writes ─────────────────────────────────
+
+    private fun xrayLog(debugBuild: Boolean): org.json.JSONObject =
+        org.json.JSONObject(
+            XrayManager.buildXrayConfig(
+                localPort = 51821,
+                serverHost = "203.0.113.7",
+                serverPort = 8443,
+                uuid = "00000000-0000-0000-0000-000000000000",
+                publicKey = "a".repeat(43),
+                shortId = "abcd",
+                sni = "www.example.com",
+                targetHost = "203.0.113.7",
+                targetPort = 51820,
+                debugBuild = debugBuild,
+            ),
+        ).getJSONObject("log")
+
+    @Test
+    fun `a release build's Xray config writes no log, a debug build's keeps the warning level`() {
+        // Release: the stdout thread drops every line, and Xray's default
+        // access log names the node's address and port. Xray's log is off.
+        val release = xrayLog(debugBuild = false)
+        assertEquals("none", release.getString("loglevel"))
+        assertEquals("none", release.getString("access"))
+        assertEquals(setOf("loglevel", "access"), release.keys().asSequence().toSet())
+        // Debug: as before MR-3257.
+        val debug = xrayLog(debugBuild = true)
+        assertEquals("warning", debug.getString("loglevel"))
+        assertEquals(setOf("loglevel"), debug.keys().asSequence().toSet())
     }
 
     // ── REVIEW-AND2-014: the call site, not only the helpers ──────────────
@@ -180,6 +213,9 @@ class XrayManagerTest {
                 .getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
             assertEquals("203.0.113.7", reality.getString("address"))
             assertEquals(443, reality.getInt("port"))
+            // MR-3257: the log follows the build start() runs in.
+            val level = config.getJSONObject("log").getString("loglevel")
+            assertEquals(if (app.birdo.vpn.BuildConfig.DEBUG) "warning" else "none", level)
         } finally {
             XrayManager.pickLocalPort = pickPort
             XrayManager.launch = launch
