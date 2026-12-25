@@ -1333,8 +1333,9 @@ jobs:
       # "provided". The app then dies on a phone with NoClassDefFoundError.
       # Every class the finished DEX names must be in it, in Android, under a
       # -dontwarn rule that fits no class of the app, or one of the
-      # androidx.window classes that the phone's maker ships (MR-3281).
-      - name: Verify every class the DEX names exists
+      # androidx.window classes that the phone's maker ships. Every method and
+      # field it names must be declared by its class or a parent (MR-3281).
+      - name: Verify every class, method and field the DEX names exists
         run: python3 scripts/check_r8_nowhere.py
 
       # Asserts the baked NATIVE_HASH_* constants equal the SHA-256 of the .so

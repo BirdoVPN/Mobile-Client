@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assert, against the REAL minified DEX, that every class it names exists.
+"""Assert, against the REAL minified DEX, that every class, method and field it names exists.
 
 Why this exists (MR-3281)
 -------------------------
@@ -22,6 +22,11 @@ So this reads the result. Each class that a release DEX file names must be
   * one of the androidx.window classes that the phone's maker ships (see
     FROM_THE_PHONE).
 
+A class can be there and lack the member the code was compiled against; that
+dies with NoSuchMethodError or NoSuchFieldError. So each method and field that
+the DEX files name must be declared by its class or by a parent of it, in the
+app or in android.jar.
+
 A -dontwarn rule with a wildcard counts only while no class in the app fits it.
 Such rules are written for optional extras the app does not ship, but some are
 far wider: the Android plugin's own file silences all of androidx, ours all of
@@ -35,8 +40,9 @@ Usage
 
 Run it after :app:minifyReleaseWithR8. Without --android-jar the platform is
 looked up in $ANDROID_HOME. The report lists every class that is nowhere, each
-as "rule", "phone" (see FROM_THE_PHONE) or "no rule"; it lands beside
-mapping.txt, so CI uploads it with the other R8 reports.
+as "rule", "phone" (see FROM_THE_PHONE) or "no rule", and then each missing
+method or field as "no member"; it lands beside mapping.txt, so CI uploads it
+with the other R8 reports.
 
 When it is red
 --------------
@@ -48,8 +54,13 @@ When it is red
   * a library looks for an optional class and copes without it. Then add a
     -dontwarn for exactly that class to app/proguard-rules.pro, and say why.
 
+"no member: some.Class.name(Lits/Parameters;)V" is the first of the two: the app
+holds that class in another version than the caller was compiled with. The class
+has its name from the source; the member and its types are written as in the DEX
+file, and mapping.txt translates them. No rule excuses a member.
+
 Exit status is 0 only when every class was found, named by a rule, or shipped
-by the phone's maker.
+by the phone's maker, and no member is missing.
 Self-test: scripts/tests/check_r8_nowhere_test.py.
 """
 
@@ -62,6 +73,7 @@ import re
 import struct
 import sys
 import zipfile
+from typing import NamedTuple
 
 DEX_DIR = "intermediates/dex/release/minifyReleaseWithR8"
 REPORTS_DIR = "outputs/mapping/release"
@@ -75,6 +87,10 @@ FROM_THE_PHONE = ("androidx.window.extensions.", "androidx.window.sidecar.")
 # class stands behind them.
 DEX_ANNOTATIONS = "dalvik.annotation."
 
+# Their methods take any arguments: the DEX file names the types of each call,
+# and no class declares them.
+ANY_ARGUMENTS = ("Ljava/lang/invoke/MethodHandle;", "Ljava/lang/invoke/VarHandle;")
+
 
 def stop(message: str) -> None:
     raise SystemExit(f"ERROR: {message}")
@@ -87,28 +103,153 @@ def read(path: str) -> bytes:
         return handle.read()
 
 
-def classes_of_dex(data: bytes) -> tuple[set[str], set[str]]:
-    """(the classes a DEX file holds, every class it names), as a.b.C."""
-    if len(data) < 0x70 or data[:3] != b"dex":
-        stop("not a DEX file")
+class Declared(NamedTuple):
+    """One class. Types are written as in the files: a class is "La/b/C;", an
+    array of it "[La/b/C;", an int "I"."""
 
-    def u32(offset: int) -> int:
-        return struct.unpack_from("<I", data, offset)[0]
+    parents: list[str]  # the superclass and the interfaces
+    members: set[tuple[str, str]]  # its own: ("name", "(I)V") or ("name", "I")
 
-    def string(index: int) -> str:
-        offset = u32(u32(0x3C) + 4 * index)
-        while data[offset] & 0x80:  # the length, a uleb128
-            offset += 1
-        return data[offset + 1 : data.index(b"\x00", offset + 1)].decode("utf-8", "replace")
 
-    # type_ids: a class is "La/b/C;", an array of it "[La/b/C;", an int "I".
-    types = [string(u32(u32(0x44) + 4 * i)).lstrip("[") for i in range(u32(0x40))]
-    held = {types[u32(u32(0x64) + 32 * i)] for i in range(u32(0x60))}
+class Dex:
+    """What one DEX file holds and names, and nothing else of it.
+    The layout: https://source.android.com/docs/core/runtime/dex-format"""
 
-    def dotted(descriptors) -> set[str]:
-        return {d[1:-1].replace("/", ".") for d in descriptors if d.startswith("L")}
+    def __init__(self, data: bytes) -> None:
+        if len(data) < 0x70 or data[:3] != b"dex":
+            stop("not a DEX file")
+        self.data = data
+        # Each table: its length and where it starts, from the header.
+        self.types = [self.string(self.u32(at)) for at in self.table(0x40, 4)]
+        protos = [self.proto(at) for at in self.table(0x48, 12)]
+        self.fields = [self.member(at, self.types) for at in self.table(0x50, 8)]
+        self.methods = [self.member(at, protos) for at in self.table(0x58, 8)]
+        self.classes = {self.types[self.u32(at)]: self.declared(at) for at in self.table(0x60, 32)}
 
-    return dotted(held), dotted(types)
+    def u16(self, at: int) -> int:
+        return struct.unpack_from("<H", self.data, at)[0]
+
+    def u32(self, at: int) -> int:
+        return struct.unpack_from("<I", self.data, at)[0]
+
+    def table(self, header: int, size: int) -> range:
+        start = self.u32(header + 4)
+        return range(start, start + size * self.u32(header), size)
+
+    def uleb128(self, at: int) -> tuple[int, int]:
+        value = shift = 0
+        while True:
+            byte = self.data[at]
+            value |= (byte & 0x7F) << shift
+            at, shift = at + 1, shift + 7
+            if byte < 0x80:
+                return value, at
+
+    def string(self, index: int) -> str:
+        _, at = self.uleb128(self.u32(self.u32(0x3C) + 4 * index))
+        return self.data[at : self.data.index(b"\x00", at)].decode("utf-8", "replace")
+
+    def type_list(self, at: int) -> list[str]:
+        return [self.types[self.u16(at + 4 + 2 * i)] for i in range(self.u32(at))] if at else []
+
+    def proto(self, at: int) -> str:
+        return f"({''.join(self.type_list(self.u32(at + 8)))}){self.types[self.u32(at + 4)]}"
+
+    def member(self, at: int, kinds: list[str]) -> tuple[str, str, str]:
+        """(the class it is asked of, its name, its type or parameters)."""
+        return self.types[self.u16(at)], self.string(self.u32(at + 4)), kinds[self.u16(at + 2)]
+
+    def declared(self, at: int) -> Declared:
+        superclass, interfaces, data = self.u32(at + 8), self.u32(at + 12), self.u32(at + 24)
+        parents = ([self.types[superclass]] if superclass != 0xFFFFFFFF else []) + self.type_list(interfaces)
+        members = set()
+        if data:
+            counts = []
+            for _ in range(4):
+                count, data = self.uleb128(data)
+                counts.append(count)
+            # Static fields, instance fields, direct methods, virtual methods.
+            # An entry: how far its index is from the last one, its access
+            # flags and, for a method, where its code is.
+            for count, kind in zip(counts, (self.fields, self.fields, self.methods, self.methods)):
+                numbers, index = 1 if kind is self.fields else 2, 0
+                for _ in range(count):
+                    step, data = self.uleb128(data)
+                    index += step
+                    members.add(kind[index][1:])
+                    for _ in range(numbers):
+                        _, data = self.uleb128(data)
+        return Declared(parents, members)
+
+
+def dotted(types) -> set[str]:
+    """The classes among `types`, as a.b.C; of an array, its class."""
+    return {name[1:-1].replace("/", ".") for name in (t.lstrip("[") for t in types) if name.startswith("L")}
+
+
+def declared_in_class_file(data: bytes) -> Declared:
+    """The layout: https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-4.html"""
+    if data[:4] != b"\xca\xfe\xba\xbe":
+        stop("not a class file")
+    # How long an entry of the constant pool is, after its tag; a text (1) says it itself.
+    sizes = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
+    texts, classes = {}, {}
+    at, index, end = 10, 1, struct.unpack_from(">H", data, 8)[0]
+    while index < end:
+        tag, at = data[at], at + 1
+        if tag == 1:
+            length = struct.unpack_from(">H", data, at)[0]
+            texts[index] = data[at + 2 : at + 2 + length].decode("utf-8", "replace")
+            at += 2 + length
+        else:
+            if tag == 7:
+                classes[index] = struct.unpack_from(">H", data, at)[0]
+            at += sizes[tag]
+        index += 2 if tag in (5, 6) else 1  # a long and a double take two places
+    superclass, interfaces = struct.unpack_from(">HH", data, at + 4)
+    parents = struct.unpack_from(f">{interfaces}H", data, at + 8)
+    at += 8 + 2 * interfaces
+    members = set()
+    for _ in ("fields", "methods"):
+        count, at = struct.unpack_from(">H", data, at)[0], at + 2
+        for _ in range(count):
+            name, kind, attributes = struct.unpack_from(">HHH", data, at + 2)
+            members.add((texts[name], texts[kind]))
+            at += 8
+            for _ in range(attributes):
+                at += 6 + struct.unpack_from(">I", data, at + 2)[0]
+    # java.lang.Object has no superclass: 0.
+    return Declared([f"L{texts[classes[c]]};" for c in (superclass, *parents) if c], members)
+
+
+def missing_members(app: dict[str, Declared], named: set[tuple[str, str, str]], jar: str) -> list[tuple[str, str, str]]:
+    """Each of `named` that its class and all parents of it lack.
+
+    Android's own class counts where the app has one of the same name, as on
+    the phone: for Android classes newer than minSdk R8 puts empty stand-ins
+    into the app. A class or a parent that is nowhere is the other check's; an
+    array, which has clone() and the methods of Object, is no class here either.
+    No code can call a <clinit>: it is only named where it is declared.
+    """
+    with zipfile.ZipFile(jar) as android:
+        names = set(android.namelist())
+        known: dict[str, Declared | None] = {}
+
+        def declared(name: str) -> Declared | None:
+            if name not in known:
+                path = f"{name[1:-1]}.class"
+                known[name] = declared_in_class_file(android.read(path)) if path in names else app.get(name)
+            return known[name]
+
+        def lacks(name: str, member: tuple[str, str]) -> bool:
+            here = declared(name)
+            return here is not None and member not in here.members and all(lacks(p, member) for p in here.parents)
+
+        return sorted(
+            (name, *member)
+            for name, *member in named
+            if name not in ANY_ARGUMENTS and member[0] != "<clinit>" and lacks(name, tuple(member))
+        )
 
 
 def classes_of_jar(path: str) -> set[str]:
@@ -116,10 +257,11 @@ def classes_of_jar(path: str) -> set[str]:
         return {name[: -len(".class")].replace("/", ".") for name in jar.namelist() if name.endswith(".class")}
 
 
-def classes_in_app(mapping: str) -> set[str]:
-    """The original name of every class R8 left in the app, from mapping.txt."""
+def classes_in_app(mapping: str) -> dict[str, str]:
+    """Every class R8 left in the app, from mapping.txt: its original name by
+    the name it has in the DEX files."""
     return {
-        original
+        shipped: original
         for original, shipped in re.findall(r"^(\S+) -> (\S+):$", mapping, re.M)
         if "$$REMOVED$$" not in shipped
     }
@@ -179,35 +321,50 @@ def main(argv: list[str] | None = None) -> int:
     dex_files = sorted(glob.glob(os.path.join(args.build_dir, DEX_DIR, "**", "*.dex"), recursive=True))
     if not dex_files:
         stop(f"no DEX file under {args.build_dir}/{DEX_DIR}. Run ':app:minifyReleaseWithR8' first.")
-    held: set[str] = set()
-    named: set[str] = set()
+    app: dict[str, Declared] = {}
+    types: set[str] = set()
+    members: set[tuple[str, str, str]] = set()
     for path in dex_files:
-        in_file, by_file = classes_of_dex(read(path))
-        held |= in_file
-        named |= by_file
+        dex = Dex(read(path))
+        app.update(dex.classes)
+        types.update(dex.types)
+        members.update(dex.fields, dex.methods)
+    held, named = dotted(app), dotted(types)
     configuration = read(os.path.join(reports, "configuration.txt")).decode("utf-8")
-    in_app = classes_in_app(read(os.path.join(reports, "mapping.txt")).decode("utf-8"))
+    originals = classes_in_app(read(os.path.join(reports, "mapping.txt")).decode("utf-8"))
     jar = args.android_jar or android_jar(APP_GRADLE, os.environ.get("ANDROID_HOME", ""))
     android = classes_of_jar(jar)
     # Each of these empty means a changed layout, and then nothing was checked.
-    for what, found in (("the DEX files", held), ("mapping.txt", in_app), (jar, android)):
+    for what, found in (("the DEX files", held), ("mapping.txt", originals), (jar, android)):
         if not found:
             stop(f"no class read from {what}, so this would prove nothing")
+    if not members:
+        stop("no method and no field read from the DEX files, so this would prove nothing")
 
-    rules = dontwarn_rules(configuration, in_app)
+    rules = dontwarn_rules(configuration, originals.values())
     nowhere = sorted(name for name in named - held - android if not name.startswith(DEX_ANNOTATIONS))
     kinds = {
         name: "phone" if name.startswith(FROM_THE_PHONE) else "rule" if named_by_a_rule(name, rules) else "no rule"
         for name in nowhere
     }
     unexplained = [name for name in nowhere if kinds[name] == "no rule"]
+    missing = []
+    for owner, name, kind in missing_members(app, members, jar):
+        shipped = owner[1:-1].replace("/", ".")
+        missing.append(f"{originals.get(shipped, shipped)}.{name}{kind if kind.startswith('(') else ' ' + kind}")
 
     report = args.report or os.path.join(reports, "nowhere.txt")
     with open(report, "w", encoding="utf-8", newline="\n") as handle:
         handle.writelines(f"{kinds[name]}: {name}\n" for name in nowhere)
+        handle.writelines(f"no member: {member}\n" for member in missing)
     print(f"Reading minified classes from: {args.build_dir}/{DEX_DIR}")
     print(f"  {len(dex_files)} DEX files hold {len(held)} classes and name {len(named)}; {len(android)} are in {jar}")
     print(f"  {len(nowhere)} are nowhere, {len(nowhere) - len(unexplained)} of them expected: see {report}")
+    print(f"  they name {len(members)} methods and fields; {len(missing)} of them no class declares")
+
+    def listed(kind: str, found: list[str]) -> str:
+        more = f"\n    ... and {len(found) - 40} more" if len(found) > 40 else ""
+        return "\n".join(f"    {kind}: {name}" for name in found[:40]) + more
 
     failures = []
     if re.search(r"^\s*-ignorewarnings\b", configuration, re.M):
@@ -218,15 +375,20 @@ def main(argv: list[str] | None = None) -> int:
         failures.append(
             f"{len(unexplained)} class(es) named by the release DEX are neither in it nor in Android, and no "
             "-dontwarn rule names them. The app throws NoClassDefFoundError when it reaches one. "
-            "What to do: the head of scripts/check_r8_nowhere.py.\n"
-            + "\n".join(f"    no rule: {name}" for name in unexplained[:40])
-            + (f"\n    ... and {len(unexplained) - 40} more" if len(unexplained) > 40 else "")
+            "What to do: the head of scripts/check_r8_nowhere.py.\n" + listed("no rule", unexplained)
+        )
+    if missing:
+        failures.append(
+            f"{len(missing)} method(s) or field(s) named by the release DEX are declared by no class. The app throws "
+            "NoSuchMethodError or NoSuchFieldError when it reaches one. "
+            "What to do: the head of scripts/check_r8_nowhere.py.\n" + listed("no member", missing)
         )
     for failure in failures:
         print(f"ERROR: {failure}", file=sys.stderr)
     if failures:
         return 1
     print("Every class the release DEX names exists, a rule names it, or the phone's maker ships it")
+    print("Every method and field it names is declared")
     return 0
 
 

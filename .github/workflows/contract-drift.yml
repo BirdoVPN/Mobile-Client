@@ -11,10 +11,11 @@ name: Contract drift
 #      from raw.githubusercontent.com (public, no token). Fails on any byte
 #      difference and prints both sha256s.
 #
-# The comparison against birdo-web main is done by birdo-web's local CI, which
-# can read both public clients. A contract change therefore lands in birdo-web
-# first, then in both clients; until the second client merges, this job is red
-# on a PR that changes the contract. That is deliberate.
+# The comparison against birdo-web main runs in birdo-shared's Protocol workflow
+# (job `client-contracts`), which can read both public clients. A contract change
+# lands in birdo-web first, then in both clients; a client that is a MINOR or
+# PATCH version behind is a notice there, not a failure. Until the second client
+# merges, this job is red on a PR that changes the contract. That is deliberate.
 
 on:
   pull_request:
