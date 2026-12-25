@@ -9,7 +9,7 @@ import Foundation
 /// process that opened it. So the app removes them at its start, when no
 /// sign-in can be open yet.
 ///
-/// Foundation-only, pinned by PendingSignInTests; SSOService and BirdoVPNApp
+/// Foundation-only, pinned by PendingSignInTests; SSOService and AuthViewModel
 /// cannot be compiled into that bundle.
 enum PendingSignIn {
     private static let verifierKey = "sso_code_verifier"

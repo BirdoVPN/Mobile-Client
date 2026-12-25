@@ -111,8 +111,8 @@ class BirdoApp : Application() {
      * When Android refuses the start (a background start it does not exempt:
      * a widget refresh is a broadcast, not a user interaction; whether a
      * consented VPN app is exempt varies by version), the dead service's
-     * notification is retracted and the user is told, instead of a stale
-     * "Protected".
+     * notification is retracted and the user is told, once (MR-948), instead
+     * of a stale "Protected".
      */
     private fun resumeSessionAfterProcessDeath() {
         if (!SystemStartPolicy.resumeOnProcessStart(appPreferences.sessionShouldBeUp, BirdoVpnService.running)) return
@@ -131,7 +131,7 @@ class BirdoApp : Application() {
             VpnNotificationManager(this).apply {
                 createChannels()
                 retractStaleStatus()
-                postAlert(VpnNotificationManager.stoppedUnexpectedlyAlert())
+                postStartRefused(appPreferences)
             }
         }
     }

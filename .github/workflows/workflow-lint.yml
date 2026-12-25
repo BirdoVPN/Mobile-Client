@@ -64,6 +64,10 @@ jobs:
       - name: Release gate script test
         run: bash .github/scripts/require-tag-on-main-test.sh
 
+      # The second half of that gate: the tag names the version that is built.
+      - name: Release tag names its version, script test
+        run: bash .github/scripts/require-tag-matches-version-test.sh
+
       # github-latest-from-play.yml moves GitHub Latest (and sets back any full
       # Android release ahead of Play's 100% build, MR-2418); its script is tested
       # against a stub gh that keeps release state in files, no network.

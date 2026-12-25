@@ -5,7 +5,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.ProviderException
 import java.util.Base64
+import javax.crypto.SecretKey
 
 class KeystoreSecureStoreTest {
 
@@ -66,6 +68,37 @@ class KeystoreSecureStoreTest {
     }
 
     @Test
+    fun `putAll writes every value in one step, each sealed under its own key`() {
+        store.putAll(mapOf("access_token" to "at", "refresh_token" to "rt"), commit = true)
+        assertEquals(1, prefs.commits)
+        assertEquals("at", store.get("access_token"))
+        assertEquals("rt", store.get("refresh_token"))
+
+        store.putAll(mapOf("access_token" to "at-2", "refresh_token" to "rt-2"))
+        assertEquals(1, prefs.applies)
+        assertEquals(1, prefs.commits)
+
+        prefs.data["access_token"] = prefs.data["refresh_token"]
+        assertNull("a value under another name must not open", store.get("access_token"))
+    }
+
+    /** The key works for the first value and fails for the second. */
+    @Test
+    fun `putAll writes nothing when one of the values cannot be sealed`() {
+        val keys = JceKeySource()
+        var asked = 0
+        val source = object : SecretKeySource by keys {
+            override fun key(): SecretKey =
+                if (asked++ == 0) keys.key() else throw ProviderException("Keystore operation failed")
+        }
+        val failing = KeystoreSecureStore(prefs, AesGcmSealer(source))
+        assertTrue(runCatching { failing.putAll(mapOf("a" to "1", "b" to "2"), commit = true) }.isFailure)
+        assertTrue("the second value was tried", asked > 1)
+        assertTrue(prefs.data.isEmpty())
+        assertEquals(0, prefs.commits)
+    }
+
+    @Test
     fun `remove and clear`() {
         store.put("a", "1")
         store.put("b", "2")
@@ -98,6 +131,9 @@ class KeystoreSecureStoreTest {
         mem.put("access_token", "x", commit = true)
         assertEquals("x", mem.get("access_token"))
         assertTrue(mem.contains("access_token"))
+        mem.putAll(mapOf("access_token" to "y", "refresh_token" to "z"), commit = true)
+        assertEquals("y", mem.get("access_token"))
+        assertEquals("z", mem.get("refresh_token"))
         mem.remove("access_token")
         assertNull(mem.get("access_token"))
         mem.put("a", "1"); mem.put("b", "2")

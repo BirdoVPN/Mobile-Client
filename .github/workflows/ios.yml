@@ -18,10 +18,13 @@ name: iOS Release
 #                                     and, if vars.TESTFLIGHT_ON_TAG is 'true',
 #                                     upload a signed build to TestFlight
 #   * manual workflow_dispatch    -> same, targeting inputs.release_tag
-#                                     (used to backfill an existing release).
+#                                     (used to backfill an existing release; start it
+#                                     on that release's tag, see tag-on-main).
 #                                     Pass upload_testflight=true to also cut a
 #                                     signed TestFlight build without pushing a
-#                                     tag (a tag would release Android to Play).
+#                                     tag (a tag would release Android to Play),
+#                                     and build_number=<n> when App Store Connect
+#                                     already has a build of this version.
 #
 # The pull-request build and simulator tests of the same app are apple-ci.yml.
 # This file uses NO caches: it signs, uploads to TestFlight and attaches to a
@@ -35,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing android-v* release tag to attach the unsigned iOS .ipa to (e.g. android-v1.4.8).'
+        description: 'Existing android-v* release tag to attach the unsigned iOS .ipa to (e.g. android-v1.4.8). Start the run on that tag: it must name the version of the commit.'
         required: false
         type: string
       upload_testflight:
@@ -43,6 +46,11 @@ on:
         required: false
         default: false
         type: boolean
+      build_number:
+        description: 'Only for a second build of a version: its build number, 1 to 9 above the version''s own (1.4.42 has 10442). Empty: the version''s own number from version.properties.'
+        required: false
+        default: ''
+        type: string
 
 # Each job declares exactly what it uses (publish-ios needs write).
 permissions: {}
@@ -63,7 +71,8 @@ jobs:
   # MA-MAC-002). A pushed android-v* tag (this workflow runs on them), or a dispatch that attaches to a release or uploads to TestFlight, used to do so from ANY commit.
   # This job fails the run unless the commit being released is an ancestor of
   # origin/main, BEFORE any job that builds, signs or uploads starts: build-ios and test-ios (publish-ios and release-ios need both)
-  # `needs` it. Runs that do not release (a bare branch-verification dispatch) pass
+  # `needs` it. It also fails if the tag does not name the version in this commit's
+  # version.properties, which is what the builds use (MR-3159). Runs that do not release (a bare branch-verification dispatch) pass
   # through it with the check skipped, so they work as before. The tag ruleset
   # (mac-v*) and environment reviewers are owner settings, not this file.
   # ══════════════════════════════════════════════════════════════════════
@@ -83,6 +92,12 @@ jobs:
       - name: Require the released commit to be an ancestor of origin/main
         if: startsWith(github.ref, 'refs/tags/android-v') || (github.event_name == 'workflow_dispatch' && (inputs.release_tag != '' || inputs.upload_testflight))
         run: bash .github/scripts/require-tag-on-main.sh "$GITHUB_SHA"
+
+      - name: Require the tag to name the version of this commit
+        if: startsWith(github.ref, 'refs/tags/android-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash .github/scripts/require-tag-matches-version.sh android-v
 
   # No Kotlin job: the app imports nothing from the KMP `shared` module, so
   # its BirdoShared framework is neither built nor linked (MR-1085). This
@@ -172,6 +187,13 @@ jobs:
         # The build number matches Android's derivation (major*10000 +
         # minor*100 + patch) so CFBundleVersion rises monotonically across
         # releases, which App Store Connect requires.
+        #
+        # App Store Connect takes each number once. A second build of the same
+        # version, started by hand, names its own: inputs.build_number, at most
+        # 9 above, so that a slip cannot use up the numbers of later versions.
+        # A tag has no inputs and always gets the derived number.
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           MAJOR=$(grep '^VERSION_MAJOR=' version.properties | cut -d= -f2 | tr -d '[:space:]')
@@ -181,9 +203,17 @@ jobs:
             echo "::error::Could not parse version.properties — refusing to build an unversioned IPA"
             exit 1
           fi
+          BUILD=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          if [ -n "$BUILD_NUMBER" ]; then
+            if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{4,6}$ ]] || [ "$BUILD_NUMBER" -le "$BUILD" ] || [ "$BUILD_NUMBER" -gt $(( BUILD + 9 )) ]; then
+              echo "::error::build_number must be a number from $(( BUILD + 1 )) to $(( BUILD + 9 )) for version ${MAJOR}.${MINOR}.${PATCH}, or empty"
+              exit 1
+            fi
+            BUILD=$BUILD_NUMBER
+          fi
           echo "BIRDO_MARKETING_VERSION=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_ENV"
-          echo "BIRDO_PROJECT_VERSION=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))" >> "$GITHUB_ENV"
-          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build $(( MAJOR * 10000 + MINOR * 100 + PATCH )))"
+          echo "BIRDO_PROJECT_VERSION=${BUILD}" >> "$GITHUB_ENV"
+          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build ${BUILD})"
 
       - name: Generate Xcode project
         working-directory: iosApp
@@ -516,6 +546,13 @@ jobs:
         # The build number matches Android's derivation (major*10000 +
         # minor*100 + patch) so CFBundleVersion rises monotonically across
         # releases, which App Store Connect requires.
+        #
+        # App Store Connect takes each number once. A second build of the same
+        # version, started by hand, names its own: inputs.build_number, at most
+        # 9 above, so that a slip cannot use up the numbers of later versions.
+        # A tag has no inputs and always gets the derived number.
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           MAJOR=$(grep '^VERSION_MAJOR=' version.properties | cut -d= -f2 | tr -d '[:space:]')
@@ -525,9 +562,17 @@ jobs:
             echo "::error::Could not parse version.properties — refusing to build an unversioned IPA"
             exit 1
           fi
+          BUILD=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          if [ -n "$BUILD_NUMBER" ]; then
+            if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{4,6}$ ]] || [ "$BUILD_NUMBER" -le "$BUILD" ] || [ "$BUILD_NUMBER" -gt $(( BUILD + 9 )) ]; then
+              echo "::error::build_number must be a number from $(( BUILD + 1 )) to $(( BUILD + 9 )) for version ${MAJOR}.${MINOR}.${PATCH}, or empty"
+              exit 1
+            fi
+            BUILD=$BUILD_NUMBER
+          fi
           echo "BIRDO_MARKETING_VERSION=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_ENV"
-          echo "BIRDO_PROJECT_VERSION=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))" >> "$GITHUB_ENV"
-          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build $(( MAJOR * 10000 + MINOR * 100 + PATCH )))"
+          echo "BIRDO_PROJECT_VERSION=${BUILD}" >> "$GITHUB_ENV"
+          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build ${BUILD})"
 
       - name: Generate Xcode project
         working-directory: iosApp
@@ -705,6 +750,13 @@ jobs:
         # The build number matches Android's derivation (major*10000 +
         # minor*100 + patch) so CFBundleVersion rises monotonically across
         # releases, which App Store Connect requires.
+        #
+        # App Store Connect takes each number once. A second build of the same
+        # version, started by hand, names its own: inputs.build_number, at most
+        # 9 above, so that a slip cannot use up the numbers of later versions.
+        # A tag has no inputs and always gets the derived number.
+        env:
+          BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           MAJOR=$(grep '^VERSION_MAJOR=' version.properties | cut -d= -f2 | tr -d '[:space:]')
@@ -714,9 +766,17 @@ jobs:
             echo "::error::Could not parse version.properties — refusing to build an unversioned IPA"
             exit 1
           fi
+          BUILD=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
+          if [ -n "$BUILD_NUMBER" ]; then
+            if ! [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{4,6}$ ]] || [ "$BUILD_NUMBER" -le "$BUILD" ] || [ "$BUILD_NUMBER" -gt $(( BUILD + 9 )) ]; then
+              echo "::error::build_number must be a number from $(( BUILD + 1 )) to $(( BUILD + 9 )) for version ${MAJOR}.${MINOR}.${PATCH}, or empty"
+              exit 1
+            fi
+            BUILD=$BUILD_NUMBER
+          fi
           echo "BIRDO_MARKETING_VERSION=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_ENV"
-          echo "BIRDO_PROJECT_VERSION=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))" >> "$GITHUB_ENV"
-          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build $(( MAJOR * 10000 + MINOR * 100 + PATCH )))"
+          echo "BIRDO_PROJECT_VERSION=${BUILD}" >> "$GITHUB_ENV"
+          echo "iOS version ${MAJOR}.${MINOR}.${PATCH} (build ${BUILD})"
 
       - name: Generate Xcode project
         working-directory: iosApp
@@ -910,6 +970,29 @@ jobs:
           echo "--- error lines from the raw export log ---"
           grep -iE "error|profile|signing|account|entitlement" "$RUNNER_TEMP/export.log" | tail -40 || echo "(no matches)"
 
+      # App Store Connect takes a build number once, so a wrong one has to stop
+      # here. build-ios checks its own, unsigned app; this is the one that goes up.
+      - name: Check the version in the signed app
+        run: |
+          set -euo pipefail
+          IPA=$(find "$RUNNER_TEMP/export" -name '*.ipa' | head -1)
+          if [ -z "$IPA" ]; then
+            echo "::error::No .ipa found in $RUNNER_TEMP/export after a successful export"
+            exit 1
+          fi
+          SEEN="$RUNNER_TEMP/ipa-version"
+          rm -rf "$SEEN"
+          for part in BirdoVPN.app BirdoVPN.app/PlugIns/PacketTunnel.appex; do
+            unzip -q -o "$IPA" "Payload/$part/Info.plist" -d "$SEEN"
+            version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$SEEN/Payload/$part/Info.plist")
+            build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$SEEN/Payload/$part/Info.plist")
+            echo "$part: $version ($build)"
+            if [ "$version" != "$BIRDO_MARKETING_VERSION" ] || [ "$build" != "$BIRDO_PROJECT_VERSION" ]; then
+              echo "::error::$part is not $BIRDO_MARKETING_VERSION ($BIRDO_PROJECT_VERSION): nothing is uploaded"
+              exit 1
+            fi
+          done
+
       # -- Sigstore keyless signing of the .ipa for public verifiability --
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -975,7 +1058,7 @@ jobs:
               echo "::notice::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect — an earlier run of this tag uploaded it. Nothing to do."
               exit 0
             fi
-            echo "::error::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect, so this run uploaded nothing. A new build needs a higher version in version.properties."
+            echo "::error::Build ${BIRDO_PROJECT_VERSION} is already on App Store Connect, so this run uploaded nothing. A new build needs a higher version in version.properties, or a higher build_number."
             exit 1
           fi
           cat "$OUT"
