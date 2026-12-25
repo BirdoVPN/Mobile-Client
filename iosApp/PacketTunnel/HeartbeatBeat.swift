@@ -8,9 +8,9 @@ import Foundation
 /// MR-2831 (#710's review, LOW-3): the liveness loop's beat, launched and never
 /// awaited, at most one at a time.
 ///
-/// The beat goes THROUGH the tunnel (MR-953 F1), so on a dead tunnel, exactly
-/// the one MR-1622's 10 s liveness check exists to catch, it runs to its 20 s
-/// deadline. Awaited, it held the loop for those 20 s: the next sample came
+/// On a network that does not answer, a beat runs to its 20 s deadline, and on
+/// a dead tunnel so does one that goes THROUGH the tunnel (MR-953 F1). Awaited,
+/// it held MR-1622's 10 s liveness check for those 20 s: the next sample came
 /// about 30 s later and the FAST rule could fire up to ~20 s late. The loop
 /// now hands each beat to this slot and goes straight on:
 ///   - a beat still running when the next is due is NOT doubled: the new one

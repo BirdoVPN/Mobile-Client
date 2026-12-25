@@ -54,8 +54,9 @@ struct ClientUpdateAdvisory: Decodable, Equatable {
     /// is correct for desktop and useless here.
     static let appStoreURL = URL(string: "https://apps.apple.com/app/id\(appStoreId)")
 
-    /// This app's App Store id (one record for iOS and macOS).
-    static let appStoreId = "6670361940"
+    /// This app's App Store id (one record for iOS and macOS): the `trackId`
+    /// that Apple's public lookup gives for the bundle id `app.birdo.vpn`.
+    static let appStoreId = "6762492199"
 
     /// Where the Update button goes: the server's `updateUrl` when it is an
     /// https link to THIS app's App Store page, otherwise `appStoreURL`. A
@@ -71,7 +72,7 @@ struct ClientUpdateAdvisory: Decodable, Equatable {
     }
 
     /// The path names this app and nothing else: `[/<country>][/app[/<slug>]]/id<appStoreId>`,
-    /// e.g. `/app/id6670361940`, `/gb/app/birdovpn/id6670361940`. No user,
+    /// e.g. `/app/id6762492199`, `/gb/app/birdovpn/id6762492199`. No user,
     /// password or port; a query (`?mt=12`, `?l=en`) is allowed, it cannot
     /// change which app the page shows.
     static func isOwnAppStorePage(_ url: URL) -> Bool {

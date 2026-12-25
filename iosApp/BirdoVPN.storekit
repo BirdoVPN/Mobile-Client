@@ -43,7 +43,7 @@
           "introductoryOffer" : null,
           "localizations" : [
             {
-              "description" : "Everything in Operative plus Multi-Hop routing, port forwarding, custom DNS and 5 device connections.",
+              "description" : "Everything in Operative plus Multi-Hop routing, custom DNS and 5 device connections.",
               "displayName" : "Sovereign (Monthly)",
               "locale" : "en_GB"
             }
@@ -71,7 +71,7 @@
           "introductoryOffer" : null,
           "localizations" : [
             {
-              "description" : "Everything in Operative plus Multi-Hop routing, port forwarding, custom DNS and 5 device connections. Billed yearly.",
+              "description" : "Everything in Operative plus Multi-Hop routing, custom DNS and 5 device connections. Billed yearly.",
               "displayName" : "Sovereign (Yearly)",
               "locale" : "en_GB"
             }

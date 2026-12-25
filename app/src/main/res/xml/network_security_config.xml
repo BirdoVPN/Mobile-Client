@@ -22,9 +22,9 @@
         Live chain measured 2026-08-22:
             leaf CN=birdo.app  ->  CN=WE1  ->  CN=GTS Root R4
         Android accepts the connection if ANY pin below matches ANY certificate
-        in the PRESENTED chain. A pin for an anchor the server does not send is
-        dormant — genuine insurance against a future CA migration, but it can
-        never satisfy today's handshake.
+        in the VERIFIED chain: the leaf, the intermediates and the trust anchor.
+        A dormant pin is one never seen in this host's chain. It is insurance
+        for a change of CA and does nothing for today's connections.
 
         ROTATION: ADD, NEVER SWAP. Add the new pin, ship it, wait for the fleet
         to adopt it, and only then remove the old one in a later release. There
@@ -47,14 +47,18 @@
                  ever match; the previous comment claiming the chain rooted at
                  GlobalSign ECC Root CA - R4 was simply wrong. -->
             <pin digest="SHA-256">mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=</pin>
+            <!-- GTS Root R1 (root of the second chain Cloudflare serves, to clients that accept only RSA) -->
+            <pin digest="SHA-256">hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=</pin>
+            <!-- WR1 (Google Trust Services RSA intermediate, in that same second chain) -->
+            <pin digest="SHA-256">yDu9og255NN5GEf+Bwa9rTrqFQ0EydZ0r1FCh9TdAW4=</pin>
 
             <!-- ====== dormant: cross-CA insurance, not in today's chain ====== -->
             <!-- GlobalSign ECC Root CA - R4 — alternate Google cross-sign anchor -->
             <pin digest="SHA-256">CLOmM1/OXvSPjw5UOYbAf9GKOxImEp9hhku9W90fHMk=</pin>
-            <!-- ISRG Root X1 — Let's Encrypt root. A default Let's Encrypt server
-                 sends the leaf + ONE issuing intermediate and never this root, so
-                 this pin alone could not have rescued a migration. The four
-                 issuing intermediates below make the backup real. -->
+            <!-- ISRG Root X1 — Let's Encrypt root. Android checks the verified
+                 chain, so this pin covers every chain that ends at this root,
+                 whether or not the server sends it. It does not cover YE1 to YE3
+                 below: their chain can end at ISRG Root X2, which is not pinned. -->
             <pin digest="SHA-256">C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=</pin>
             <!-- Let's Encrypt R10 (RSA issuing intermediate) -->
             <pin digest="SHA-256">K7rZOrXHknnsEhUH8nLL4MZkejquUuIvOIr6tCa0rbo=</pin>
@@ -64,6 +68,14 @@
             <pin digest="SHA-256">NYbU7PBwV4y9J67c4guWTki8FJ+uudrXL0a4V4aRcrg=</pin>
             <!-- Let's Encrypt E6 (ECDSA issuing intermediate) -->
             <pin digest="SHA-256">0Bbh/jEZSKymTy3kTOhsmlHKBB32EDu1KojrP3YfV9c=</pin>
+            <!-- Let's Encrypt YE1 (ECDSA issuing intermediate) -->
+            <pin digest="SHA-256">brzvtCELCIZUo4sD/qPX0ccRtPsd3DY6RfmxpOU9oB4=</pin>
+            <!-- Let's Encrypt YE2 (ECDSA issuing intermediate; it issued Cloudflare's last backup certificate) -->
+            <pin digest="SHA-256">s/tdAOmUzd8syaTuqfgGvFcn6DzA5Cmb+Vby1ST+U3Y=</pin>
+            <!-- Let's Encrypt YE3 (ECDSA issuing intermediate, held in reserve) -->
+            <pin digest="SHA-256">ppiiCCS+BOR6GjPE+kiHMb6SAR8jox6QDiyibJwqz84=</pin>
+            <!-- ISRG Root YE (root of YE1, YE2 and YE3) -->
+            <pin digest="SHA-256">sCkq5UWXjg+7mKu9lMhhYF5bGLsy7VI/UNW3tccdR7w=</pin>
         </pin-set>
         <trust-anchors>
             <certificates src="system" />
