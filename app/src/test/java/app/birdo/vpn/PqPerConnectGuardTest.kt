@@ -1,5 +1,6 @@
 package app.birdo.vpn
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -12,7 +13,8 @@ import java.io.File
  * so this reads the sources on every PR the way ReleaseLogGuardTest does.
  *
  * It does not prove the behaviour (BirdoPqManagerTest does, on Android); it
- * pins that nothing writes a PQ secret key at rest again.
+ * pins that nothing writes a PQ secret key at rest again, and that iOS makes a
+ * new pair for every connect request ([IosPairPerConnect]).
  */
 class PqPerConnectGuardTest {
 
@@ -73,6 +75,73 @@ class PqPerConnectGuardTest {
         assertFalse("something else stores .pqKeypair", Regex("""setHostData\([^)]*\.pqKeypair""").containsMatchIn(keychain))
     }
 
+    private val iosManager by lazy { code("iosApp/iosApp/Services/BirdoPQManager.swift") }
+    private val iosApi by lazy { code("iosApp/iosApp/Services/APIClient.swift") }
+
+    /**
+     * MR-1742: two connects never share a key. Desktop and Android run their
+     * code to prove it (`two_connects_give_different_public_keys` in
+     * birdo_pq.rs, `every connect uploads a different public key` in
+     * BirdoPqManagerTest). BirdoPQManager.swift runs in no test, so its path is
+     * read here; the last step, the native generator, is run by
+     * `two_calls_give_two_different_pairs` in native/birdo-pq-ios.
+     */
+    @Test
+    fun `iOS makes a new pair for every connect request`() {
+        assertEquals(emptyList<String>(), IosPairPerConnect.violations(iosManager, iosApi))
+    }
+
+    /** Replace the first [old] in [text], failing if it is not there: a mutant that changes nothing proves nothing. */
+    private fun mutate(text: String, old: String, new: String): String {
+        assertTrue("mutation anchor missing: $old", old in text)
+        return text.replaceFirst(old, new)
+    }
+
+    @Test
+    fun `a change that lets two connects share a pair is caught`() {
+        val make = IosPairPerConnect.MAKE
+        val answer = "return kp.pk.base64EncodedString()\n"
+        val generator = "private func generateKeypair() -> Keypair? {\n"
+        val native = "let rc = birdo_pq_generate_keypair(&pk, pk.count, &sk, sk.count)\n"
+        val managers = mapOf(
+            "the pair that still waits goes out again" to
+                mutate(iosManager, make, "if let held = handOff { return held.pk.base64EncodedString() }\n            $make"),
+            "a pair is made only when none waits" to
+                mutate(iosManager, make, "guard let kp = handOff ?? generateKeypair() else { return nil }\n"),
+            "the key of an earlier pair is the answer" to
+                mutate(iosManager, answer, "return earlierKey ?? kp.pk.base64EncodedString()\n"),
+            "an earlier pair takes the place of the new one" to
+                mutate(iosManager, make, "$make            let kp = earlier ?? kp\n"),
+            "the pair that went out is not the one that is kept" to
+                mutate(iosManager, "            handOff = kp\n", ""),
+            "the generator keeps one pair for the whole run of the app" to
+                mutate(iosManager, generator, "$generator        if let onePair { return onePair }\n"),
+            "the generator does not ask the native side" to
+                mutate(iosManager, native, "let rc = BIRDO_PQ_OK\n"),
+            "the generator puts the first public key over the new one" to
+                mutate(iosManager, native, "$native        pk = Self.first ?? pk\n"),
+        )
+        for ((what, manager) in managers) {
+            assertTrue("not caught: $what", IosPairPerConnect.violations(manager, iosApi).isNotEmpty())
+        }
+
+        val kept = "let pqPk = quantumEnabled ? (keptKey ?? BirdoPQManager.shared.clientPublicKeyBase64()) : nil\n"
+        val firstHop = mutate(iosApi, IosPairPerConnect.UPLOAD, kept)
+        val at = iosApi.lastIndexOf(IosPairPerConnect.UPLOAD)
+        val multiHop = iosApi.replaceRange(at, at + IosPairPerConnect.UPLOAD.length, kept)
+        assertTrue("the two requests are one and the same", firstHop != multiHop)
+        val apis = mapOf(
+            "a connect sends a key it kept" to firstHop,
+            "a Multi-Hop connect sends a key it kept" to multiHop,
+            "a connect asks for its own key and sends another" to
+                mutate(iosApi, IosPairPerConnect.SEND, "pqClientPublicKey: keptKey ?? pqPk,\n"),
+            "the key is asked for outside the two requests" to "$iosApi\nlet keptKey = BirdoPQManager.shared.clientPublicKeyBase64()\n",
+        )
+        for ((what, api) in apis) {
+            assertTrue("not caught: $what", IosPairPerConnect.violations(iosManager, api).isNotEmpty())
+        }
+    }
+
     /**
      * MR-2374: on iOS a connect that ended early (refused, failed, an
      * unconfirmed route, a rebuild that did not swap) left its pair in the
@@ -125,4 +194,82 @@ class PqPerConnectGuardTest {
             assertTrue("the config fetch at offset ${fetch.range.first} never ends its PQ pair", end in rest)
         }
     }
+}
+
+/**
+ * What the iOS sources must keep so that every /connect request uploads a key
+ * of its own (MR-1742), as functions of source text with the comment lines
+ * dropped: [PqPerConnectGuardTest] also shows which changes the rules catch.
+ * Every function returns what it found wrong.
+ *
+ * The two short functions that make the pair are compared line by line with
+ * the text below. A change there that is right needs the same change here, and
+ * a second look at whether two connects can now share a pair.
+ */
+internal object IosPairPerConnect {
+
+    /** The one way a /connect request gets its key ... */
+    const val UPLOAD = "let pqPk = quantumEnabled ? BirdoPQManager.shared.clientPublicKeyBase64() : nil\n"
+
+    /** ... and the one way it sends it. */
+    const val SEND = "pqClientPublicKey: pqPk,\n"
+
+    /** The line of clientPublicKeyBase64() that makes the pair. */
+    const val MAKE = "guard let kp = generateKeypair() else { return nil }\n"
+
+    /** A new pair at every call, kept for the answer of this request, and only its key goes out. */
+    private const val PUBLIC_KEY = """
+        return queue.sync { () -> String? in
+            purgeLegacyKeypairOnQueue()
+            guard let kp = generateKeypair() else { return nil }
+            handOff?.sk.wipe()
+            handOff = kp
+            return kp.pk.base64EncodedString()
+        }
+    """
+
+    /** One call of the native generator, and only what that call wrote as the answer. */
+    private const val GENERATOR = """
+        var pk = [UInt8](repeating: 0, count: Int(BIRDO_PQ_PUBLIC_KEY_LEN))
+        var sk = [UInt8](repeating: 0, count: Int(BIRDO_PQ_SECRET_KEY_LEN))
+        defer { sk.withUnsafeMutableBufferPointer { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
+        let rc = birdo_pq_generate_keypair(&pk, pk.count, &sk, sk.count)
+        if rc != BIRDO_PQ_OK {
+            debugLog("BirdoPQ: generate_keypair failed rc=\(rc)")
+            return nil
+        }
+        return (pk: Data(pk), sk: PQSecretKey(copying: sk))
+    """
+
+    fun violations(manager: String, api: String): List<String> =
+        requestViolations(api) +
+            changed(manager, "func clientPublicKeyBase64() -> String? {\n", PUBLIC_KEY) +
+            changed(manager, "private func generateKeypair() -> Keypair? {\n", GENERATOR)
+
+    /** Both /connect requests ask for their own key and send that one, and nothing else in APIClient asks for one. */
+    private fun requestViolations(api: String): List<String> {
+        val out = mutableListOf<String>()
+        for (fn in listOf("func getConnectConfig(", "func getMultiHopConfig(")) {
+            val request = body(api, fn)
+            if (count(request, UPLOAD) != 1) out += "$fn does not ask for a key of its own"
+            if (count(request, SEND) != 1) out += "$fn does not send the key it asked for"
+        }
+        if (count(api, "clientPublicKeyBase64()") != 2) {
+            out += "APIClient asks for a key outside its two /connect requests"
+        }
+        return out
+    }
+
+    /** The function that starts with [head] is not, line by line, the [wanted] text. */
+    private fun changed(manager: String, head: String, wanted: String): List<String> {
+        val found = lines(body(manager, head))
+        return if (found == lines(wanted)) emptyList() else listOf("changed: ${head.trim()} is now $found")
+    }
+
+    private fun lines(text: String): List<String> = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun count(text: String, part: String): Int = text.split(part).size - 1
+
+    /** The function that starts with [head], up to the line that closes it at four spaces; empty if it is gone. */
+    private fun body(src: String, head: String): String = src.substringAfter(head, "").substringBefore("\n    }\n")
 }

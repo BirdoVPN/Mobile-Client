@@ -44,8 +44,8 @@ not internal effort.
 
 ### 1.2 WireGuard-over-Shadowsocks (`wgss`)
 
-* **Why:** survives DPI in environments where TCP is fingerprinted (China-style
-  GFW, some corporate ZTNA appliances).
+* **Why:** survives DPI in environments where TCP is fingerprinted (filtered
+  networks, some corporate ZTNA appliances).
 * **How:** layer Shadowsocks 2022 (AEAD) underneath the WireGuard UDP, much like
   Mullvad's Shadowsocks bridge mode.
 * **Server side:** `xray-core` already deployed for Reality; reuse the same
@@ -64,7 +64,7 @@ not internal effort.
 
 * **Why:** stripped-down stream-cipher mask over the WireGuard handshake, with
   a fixed 1-byte XOR rotation, to defeat the most common WG-byte-pattern
-  detectors (e.g. iran-shecan, china-gfw-`wireguard-` keyword scanners).
+  detectors (e.g. `wireguard-` keyword scanners).
 * **How:** kernel-mode out-of-scope on macOS; ship a userspace wireguard-go
   fork on all platforms with the LWO transform pluggable on the wire.
 * **Compat note:** server must advertise LWO support over the control channel

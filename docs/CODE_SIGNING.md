@@ -41,8 +41,9 @@ signed: on an `android-v*` tag, if the repository variable `TESTFLIGHT_ON_TAG`
 is `true`, `ios.yml`'s `release-ios` job codesigns the `.ipa` and uploads it to
 App Store Connect / TestFlight (live since 2026-07-31), and `macos.yml`'s
 `release-macos` job does the same for the Mac App Store `.pkg` on `mac-v*`
-tags. The *unsigned* `.ipa` is still attached to the GitHub release alongside,
-for sideload verification. Which identities and profiles each job uses is in
+tags. A tag puts no iOS file on the GitHub release. A manual `ios.yml` run that
+uploads to TestFlight and names a release attaches the *unsigned* `.ipa` of the
+same commit. Which identities and profiles each job uses is in
 `docs/RELEASE-SECRETS.md`.
 
 ## Two Layers of Signing (Android)
@@ -83,7 +84,7 @@ cosign verify-blob \
 | Workflow | Artifacts Signed |
 |----------|-----------------|
 | `android.yml` (push to main) | Release APK + Release AAB + SHA256SUMS.txt |
-| `ios.yml` | Unsigned `.ipa` + SHA256SUMS attached to the release with Sigstore bundles; a separately codesigned `.ipa` goes to TestFlight |
+| `ios.yml` | A codesigned `.ipa` for TestFlight; if that run names a release, an unsigned `.ipa` + SHA256SUMS with Sigstore bundles |
 
 Both workflows use pinned action SHAs and minimal permissions.
 The `id-token: write` permission is required for Sigstore's Fulcio OIDC flow.
