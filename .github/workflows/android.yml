@@ -136,7 +136,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate the Gradle wrapper
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Action pin comments match their SHAs
         env:
@@ -175,7 +175,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate the Gradle wrapper
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Set up JDK
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -255,7 +255,7 @@ jobs:
           persist-credentials: false
 
       - name: Validate the Gradle wrapper
-        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Set up JDK
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -521,7 +521,8 @@ jobs:
       # files cargo-ndk and the Xray provisioning wrote (label android).
       # BUILDINFO.txt records the runner image and toolchain, and names the
       # lines a rebuild is not expected to match yet (not_expected_to_match_yet:
-      # the APK and AAB lines, the source-built libxray.so). Both go into
+      # the APK and AAB lines; two stripped/ lines are in Android CI's list
+      # only). Both go into
       # SHA256SUMS.txt below, so its Sigstore bundle covers them. Additive:
       # this never fails the release (continue-on-error), and nothing else
       # reads these files. The script's self-test runs in android-ci.yml's r8
@@ -705,7 +706,7 @@ jobs:
       # Latest. It used to read `contains(tag, '-')`, which is true for every
       # tag here ("android-v...") and looked like a semver-suffix test.
       - name: Create / update draft GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
@@ -831,7 +832,7 @@ jobs:
           echo "Source release tag: xray-source-$TAG"
 
       - name: Create / update the public source release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: xray-source-${{ steps.tag.outputs.tag }}
           target_commitish: ${{ github.sha }}

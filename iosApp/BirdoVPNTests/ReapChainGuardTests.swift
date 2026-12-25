@@ -208,7 +208,7 @@ final class ReapChainGuardTests: XCTestCase {
                       "reap chain, 4: the FAST rule's clock is not started again")
         // A deny-list of the teardown helpers known today: a new teardown
         // helper must be added here, or this check will not see it.
-        for teardown in ["cancelTunnelWithError", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
+        for teardown in ["cancelTunnelWithError", "endTunnel", "handleDataPlaneFailure", "stopHeartbeat", "adapter.stop",
                          "stopTunnel", "recordFailure"] {
             XCTAssertFalse(keep.contains(teardown),
                            "reap chain, 4: the tunnel is torn down before the host can rebuild it: \(teardown)")

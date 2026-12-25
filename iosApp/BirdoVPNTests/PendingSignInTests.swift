@@ -3,9 +3,9 @@ import XCTest
 /// MR-1041: the one-time secret of a web sign-in does not stay in the app's
 /// settings after the app was killed in the middle of it.
 ///
-/// The settings are a throwaway suite. That the app clears them at its start,
-/// and that SSOService keeps nothing of its own, is read from the source:
-/// neither file can be compiled into this bundle.
+/// The settings are a throwaway suite. Where the app clears them, and that
+/// SSOService keeps nothing of its own, is read from the source: those files
+/// cannot be compiled into this bundle.
 final class PendingSignInTests: XCTestCase {
 
     /// The names that installed versions have used. They may not change: a
@@ -32,15 +32,34 @@ final class PendingSignInTests: XCTestCase {
             .replacingOccurrences(of: "\r\n", with: "\n")
     }
 
-    /// Before this fix only the next web sign-in looked at a leftover.
+    /// What stands between `head` and the end of that function.
+    private func body(of head: String, in text: String) throws -> Substring {
+        let from = try XCTUnwrap(text.range(of: head), head)
+        let to = try XCTUnwrap(text.range(of: "\n    }\n", range: from.upperBound..<text.endIndex))
+        return text[from.upperBound..<to.lowerBound]
+    }
+
+    /// Before MR-1041 only the next web sign-in looked at a leftover. The app
+    /// clears it once at its start: behind the look at the install, and only
+    /// when the settings can be read.
     func testTheAppClearsALeftoverAtItsStart() throws {
-        let app = try source("iosApp/BirdoVPNApp.swift")
-        let from = try XCTUnwrap(app.range(of: "    init() {\n"), "the app has no init")
-        let to = try XCTUnwrap(app.range(of: "\n    }\n", range: from.upperBound..<app.endIndex))
-        let lines = app[from.upperBound..<to.lowerBound].split(separator: "\n")
+        let model = try source("iosApp/ViewModels/AuthViewModel.swift")
+        let launch = try body(of: "    init(api: APIClient = .shared, keychain: KeychainService = .shared) {\n", in: model)
+        let look = try XCTUnwrap(launch.range(of: "InstallIdentity.checkOnLaunch("))
+        let clear = try XCTUnwrap(launch.range(of: "\n        if Self.protectedDataAvailable { PendingSignIn.clear() }\n"),
+                                  "a sign-in that was cut off leaves its secret in the settings")
+        XCTAssertLessThan(look.upperBound, clear.lowerBound)
+        XCTAssertEqual(model.components(separatedBy: "PendingSignIn.clear()").count, 2, "it is cleared in a second place")
+    }
+
+    /// iOS can run the App's init before the first unlock (prewarming), when
+    /// neither the settings nor the keychain can be read. The list is exact:
+    /// whatever is added there is red here.
+    func testTheAppsInitOnlyStylesTheTabBar() throws {
+        let statements = try body(of: "    init() {\n", in: source("iosApp/BirdoVPNApp.swift")).split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }
-        XCTAssertTrue(lines.contains("PendingSignIn.clear()"),
-                      "a sign-in that was cut off leaves its secret in the settings")
+            .filter { !$0.hasPrefix("//") }
+        XCTAssertEqual(statements, ["Self.styleTabBar()"])
     }
 
     func testClearRemovesWhatAnInstalledVersionLeft() {

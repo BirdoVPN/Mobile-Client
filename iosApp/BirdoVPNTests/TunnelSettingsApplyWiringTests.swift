@@ -124,11 +124,13 @@ final class TunnelSettingsApplyWiringTests: XCTestCase {
         let entry = try method("private func handleDataPlaneFailure(", in: provider)
         XCTAssertTrue(entry.contains("guard let record = chargeBreaker(kind, nodeId: breakerNodeId) else { return }"),
                       "a dead tunnel is no longer charged through chargeBreaker")
-        // Every session opens a new one, and nothing else does: the start,
-        // before the adapter starts (no detector runs before that), and a
-        // reconfigure to a new peer, as it stamps the new peer's tunnelStartedAt.
-        XCTAssertEqual(provider.components(separatedBy: "chargeLatch.reset()").count - 1, 2,
-                       "the latch is reset outside a session start")
+        // Every session opens a new one: the start, before the adapter starts
+        // (no detector runs before that), and a reconfigure to a new peer, as
+        // it stamps the new peer's tunnelStartedAt. So does a held tunnel that
+        // carries traffic again (HeldTunnelTests). Nothing else does.
+        XCTAssertEqual(provider.components(separatedBy: "chargeLatch.reset()").count - 1, 3,
+                       "the latch is reset outside a session start and a held tunnel's return")
+        XCTAssertTrue(try method("private func takeBackHeldTunnel(", in: provider).contains("chargeLatch.reset()"))
         let start = try XCTUnwrap(
             provider.components(separatedBy: "override func startTunnel(").dropFirst().first?
                 .components(separatedBy: "override func stopTunnel(").first,

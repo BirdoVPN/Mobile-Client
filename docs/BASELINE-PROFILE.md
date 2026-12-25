@@ -98,9 +98,38 @@ The committed recording was made while the app still started its crash reporter.
 Its lines about that name code that no longer runs at start. They are few (under
 2 % of the file), and the next recording drops them.
 
-It deliberately does **not** sign in, connect a tunnel or navigate deeper.
-Padding a profile with screens most launches never reach is precisely the
-mechanism by which a profile makes startup worse.
+It deliberately does **not** connect a tunnel or navigate deeper. Padding a
+profile with screens most launches never reach is precisely the mechanism by
+which a profile makes startup worse.
+
+### The start of a signed-in user
+
+Every later launch of a signed-in user opens on Connect, not on the sign-in
+screen. `BaselineProfileGenerator.signedInStartup` records that start as well,
+and needs a test account for it. Without one it skips itself, and the committed
+recording has only the fresh install so far.
+
+- **In CI:** the repository secrets `BIRDO_PROFILE_EMAIL` and
+  `BIRDO_PROFILE_PASSWORD` hold the account's sign-in. The monthly run passes
+  them on when both are set.
+- **By hand:** set the same two names in the environment of
+  `scripts/generate-baseline-profile.sh`.
+
+Use an e-mail account on the free plan, made for this and used for nothing else,
+with its address confirmed and without two-step sign-in. Its password has at
+least 16 characters, only letters, digits, dots, hyphens and underscores. Never
+write it into a file, a commit, an issue or a log; if it gets out, change it and
+the secret. Every recording is a new device for the account, so its login alerts
+are best switched off.
+
+If the account stops working, the run fails with "The Connect screen did not
+open". Run it once more first, because a slow network gives the same message. If
+it fails again, sign in with the account once by hand, and repair it or replace
+it and the secrets.
+
+The first run with the secrets is expected to fail at the comparison, because
+the signed-in start is new to the profile. Commit the recording it uploads, and
+the next run compares against that.
 
 ## Measuring
 

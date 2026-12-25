@@ -284,7 +284,7 @@ class MobileMiscRowsGuardTest {
     }
 
     @Test
-    fun `iOS gates Multi-Hop and Port Forwarding on the plan table and lists them only on Sovereign`() {
+    fun `iOS gates Multi-Hop and Port Forwarding on the plan table and lists Multi-Hop only on Sovereign`() {
         // The pure gate is PlanGateTests' (Apple CI); its built-in table is the decided one.
         val gate = source("$ios/Services/BirdoShieldGate.swift")
         assertTrue("case stealthMode, multiHop, portForwarding" in gate)
@@ -325,10 +325,28 @@ class MobileMiscRowsGuardTest {
             assertTrue("no paywall card for $plan", card.length < paywall.length)
             val features = serverTable.getValue(plan)
             assertEquals("$plan card and Multi-Hop", features.getValue("multiHop"), "\"Multi-hop routing\"" in card)
-            assertEquals("$plan card and Port Forwarding", features.getValue("portForwarding"), "\"Port forwarding\"" in card)
+            assertFalse("$plan card sells port forwarding, which Birdo does not offer", card.contains("port forward", ignoreCase = true))
             assertEquals("$plan card and Custom DNS", features.getValue("customDns"), "\"Custom DNS\"" in card)
             assertFalse("$plan card sells Stealth, which iOS does not have", "Stealth" in card)
             assertFalse("$plan card sells split tunnelling, which iOS does not have", "Split" in card)
+        }
+    }
+
+    /**
+     * Owner, 24 December 2026: port forwarding goes out of the plan. Its screen
+     * and its plan gate stay in the app for a later version; nothing opens them.
+     */
+    @Test
+    fun `iOS offers port forwarding nowhere`() {
+        val row = Regex("""\bportForwardingRow\b""")
+        assertEquals("the row is declared, and shown nowhere", 1, row.findAll(source("$ios/Views/SettingsView.swift")).count())
+        val screens = File(repoRoot, "$ios/Views").listFiles { f -> f.extension == "swift" }!!
+        assertTrue("found only ${screens.size} screens", screens.size > 10)
+        assertEquals("another way opens the screen", listOf("SettingsView.swift"),
+            screens.filter { "PortForwardView()" in it.readText() }.map { it.name })
+        val shown = Regex(""""[^"\n]*port.forward[^"\n]*"""", RegexOption.IGNORE_CASE)
+        listOf("$ios/Views/SubscriptionView.swift", "$ios/Views/ServerListView.swift", "iosApp/BirdoVPN.storekit").forEach {
+            assertEquals("$it names port forwarding", null, shown.find(source(it))?.value)
         }
     }
 }

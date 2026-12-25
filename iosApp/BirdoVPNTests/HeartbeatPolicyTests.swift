@@ -482,6 +482,9 @@ final class HeartbeatPolicyTests: XCTestCase {
             let stop = try XCTUnwrap(path.range(of: "vpnManager.disconnect()"), name)
             XCTAssertLessThan(fence.lowerBound, stop.lowerBound, "\(name): a user who acted is overridden")
             XCTAssertTrue(path.contains("isTearingDownForRedial = true"), name)
+            // Asked for before the stop: iOS wants to be asked early.
+            let time = try XCTUnwrap(path.range(of: "keepRunningUntilRedialled()"), name)
+            XCTAssertLessThan(time.lowerBound, stop.lowerBound, "\(name): stopped without the time to dial again")
             XCTAssertTrue(path.contains("await self?.awaitTeardown()"), name)
             XCTAssertTrue(path.contains("guard generation == self.relayRetryGeneration else { return }"), name)
             XCTAssertTrue(path.contains("self.connect(userInitiated: false)"), name)

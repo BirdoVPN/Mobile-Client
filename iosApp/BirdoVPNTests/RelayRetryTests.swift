@@ -505,6 +505,12 @@ final class RelayRetryTests: XCTestCase {
         let probe = try XCTUnwrap(verdict.range(of: "diagnoseUnansweredRelay(host: host)"))
         XCTAssertLessThan(retry.lowerBound, probe.lowerBound)
         XCTAssertTrue(verdict.contains("activeMultiHop == nil, let host = lastDialRelayHost"))
+        // Without a retry and without a probe (a pair) the attempt is over:
+        // Home must not go on saying "Reconnecting…" with the VPN off.
+        let over = try XCTUnwrap(verdict.range(of: "relayRecovery = nil"))
+        let stop = try XCTUnwrap(verdict.range(of: "vpnManager.disconnect()"))
+        XCTAssertLessThan(probe.lowerBound, over.lowerBound)
+        XCTAssertLessThan(over.lowerBound, stop.lowerBound)
         let retryBody = slice(vm, from: "private func retryOnAnotherRelay() -> Bool {", to: "\n    }\n")
         XCTAssertTrue(retryBody.contains(
             "RelayRetry.plan(after: failedId, in: servers, origin: origin, budget: &relayRetryBudget)"))

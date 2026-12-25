@@ -10,10 +10,10 @@ import UIKit
 ///     `.preferredColorScheme(.dark)`), so its Light and System options
 ///     changed nothing. They are removed rather than kept as dead choices; a
 ///     theme control returns with a light palette, if one is ever built.
-///   - No Notifications toggle (MR-1615). The iOS app posts no notifications
-///     at all (it never imports UserNotifications), so the toggle switched
-///     nothing. Show IP Address and Show Server Location are absent for the
-///     same reason: they detail notifications that do not exist.
+///   - No Notifications toggle (MR-1615). The app has one notification, the
+///     VPN that ended by itself with nothing to dial it again
+///     (`TunnelEndNotice`), and iOS's own page for the app turns it on and off.
+///     Show IP Address and Show Server Location are absent: it names neither.
 ///   - "Notification Settings" deep-links to the app's page in the system
 ///     Settings app, which is a destination, not a display preference.
 ///   - Split Tunneling: per-app VPN is MDM-only on iOS, so the section is
@@ -123,7 +123,7 @@ struct SettingsView: View {
             // Android's copy minus its trailing "Always-on VPN" sentence
             // (Android-only system setting; an iOS-equivalent clause is
             // pending owner review — spec-secondary-screens warning 4).
-            message: "If the VPN drops while the kill switch is off, your apps fall back to your normal, unencrypted connection and can expose your real IP address and DNS queries until it reconnects. For the strongest protection, keep it on.",
+            message: "If the VPN drops while the kill switch is off, your apps fall back to your normal, unencrypted connection and can expose your real IP address and DNS queries until you connect again. For the strongest protection, keep it on.",
             confirmLabel: "Turn off anyway",
             onConfirm: { settingsVM.confirmDisableKillSwitch() },
             onCancel: { settingsVM.cancelDisableKillSwitch() }
@@ -203,6 +203,8 @@ struct SettingsView: View {
 
     // MARK: - Port Forwarding (plan-gated) — promoted from VPN Settings
 
+    /// Not shown: Birdo does not offer port forwarding (owner, 2026-12-24). The
+    /// row, its screen and its plan gate stay for a later version.
     /// MR-1517: the plan table (the server's, else SOVEREIGN only); locked
     /// while the plan is not loaded, as before.
     @ViewBuilder
@@ -291,15 +293,20 @@ struct SettingsView: View {
         // Switch keeps its T2 binding (`killSwitchToggleBinding`, never
         // `killSwitchEnabled`) and the confirm-before-disable dialog attached
         // to this screen's body.
-        // No description under either row (owner 2026-11-07). The kill
-        // switch's limits (REMEDIATION-DECISIONS §2, second-pass #5: the block
-        // is released when the re-dial breaker trips, and the app says so only
-        // when it next runs) and the PQ caveat (the key reaches the server
-        // over TLS that is not yet post-quantum) belong on birdo.app and in
-        // the store text. If a description ever returns, it must not claim more.
+        // No description under either row (owner 2026-11-07), with one
+        // exception: the kill switch's limits stand under it (MR-1072, owner
+        // 2026-12-22; `KillSwitchLimits`). They say what it does not do and
+        // must not claim more. The PQ caveat (the key reaches the server over
+        // TLS that is not yet post-quantum) belongs on birdo.app and in the
+        // store text.
         SettingsToggleRow(icon: "checkmark.shield.fill", iconColor: BirdoTheme.green,
                           title: "Kill Switch",
                           isOn: settingsVM.killSwitchToggleBinding)
+        Text(KillSwitchLimits.note)
+            .font(BirdoTheme.Fonts.bodySmall)
+            .foregroundStyle(BirdoTheme.onSurfaceMuted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 4)
         SettingsToggleRow(icon: "lock.fill", iconColor: BirdoTheme.accent,
                           title: "Quantum Protection",
                           isOn: $settingsVM.quantumProtectionEnabled)
@@ -307,8 +314,8 @@ struct SettingsView: View {
 
     // MARK: - VPN
 
-    /// The sub-page link plus the two rows promoted out of it: Custom DNS
-    /// Servers (every plan, owner item 40) and Port Forwarding (SOVEREIGN).
+    /// The sub-page link plus the row promoted out of it: Custom DNS Servers
+    /// (every plan, owner item 40).
     @ViewBuilder
     private var vpnSection: some View {
         SectionHeader("VPN")
@@ -325,7 +332,6 @@ struct SettingsView: View {
         if customDnsAvailable && settingsVM.customDnsEnabled {
             dnsFields
         }
-        portForwardingRow
     }
 
     // MARK: - Diagnostics (MR-2287, owner decisions 2026-11-19)

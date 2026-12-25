@@ -8,7 +8,8 @@ changes this repository's own android.yml in one way and expects the guard to
 refuse it. The last cases run the Key Vault step and the clean-up step themselves,
 with `az` and `keytool` replaced by shell functions, and read what they wrote,
 printed and removed. The upload jobs' conditions are changed the same way, and their
-upload steps run with `xcrun` replaced.
+upload steps run with `xcrun` replaced. Who uploads is worked out for every start of both
+workflows: an android-v* tag uploads no iPhone build by itself (MR-3152).
 Run: python3 scripts/tests/check_release_workflow_gates_test.py
 """
 from __future__ import annotations
@@ -395,6 +396,38 @@ class UploadTest(unittest.TestCase):
                     got, out = self.run_step(rel, head, file, event, attempt, answer, rc)
                     self.assertEqual(got, wanted, out)
                     self.assertIn(words, out)
+
+
+class StartTest(unittest.TestCase):
+    """The `if:` of both upload jobs, worked out for every start that can occur."""
+
+    def uploads(self, rel: str, job: str, event: str, ref: str, variable: str, box: bool) -> bool:
+        text = read(os.path.join(ROOT, rel)).split(f"\n  {job}:\n", 1)[1]
+        found = re.search(r"^    if: >-\n((?:      [^\n]*\n)+)", text, re.M)
+        self.assertIsNotNone(found, f"{rel}: {job} has no if:")
+        parts = {  # any other part is a KeyError: add it here together with its starts below
+            "github.event_name == 'push'": event == "push",
+            "github.event_name == 'workflow_dispatch'": event == "workflow_dispatch",
+            "startsWith(github.ref, 'refs/tags/android-v')": ref.startswith("refs/tags/android-v"),
+            "startsWith(github.ref, 'refs/tags/mac-v')": ref.startswith("refs/tags/mac-v"),
+            "vars.TESTFLIGHT_ON_TAG == 'true'": variable.lower() == "true",  # GitHub ignores case
+            "inputs.upload_testflight": box,
+            "inputs.upload_appstore": box,
+        }
+        ways = " ".join(found.group(1).split()).split(" || ")
+        return any([all([parts[part] for part in way[1:-1].split(" && ")]) for way in ways])
+
+    def test_who_uploads_to_apple(self) -> None:
+        for rel, job, tag, by_variable in ((".github/workflows/ios.yml", "release-ios", "refs/tags/android-v1.4.42", True),
+                                           (".github/workflows/macos.yml", "release-macos", "refs/tags/mac-v1.4.42", False)):
+            for variable in ("", "false", "1", "true", "TRUE"):
+                with self.subTest(rel=rel, start="a pushed release tag", variable=variable):
+                    wanted = variable.lower() == "true" if by_variable else True
+                    self.assertEqual(self.uploads(rel, job, "push", tag, variable, False), wanted)
+                for ref in (tag, "refs/heads/main"):
+                    for box in (False, True):
+                        with self.subTest(rel=rel, start="a manual run", ref=ref, variable=variable, box=box):
+                            self.assertEqual(self.uploads(rel, job, "workflow_dispatch", ref, variable, box), box)
 
 
 if __name__ == "__main__":
