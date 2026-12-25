@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951)
-and the two uploads to Apple (MR-3152).
+the two uploads to Apple (MR-3152) and the version in the tag (MR-3159).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
@@ -8,7 +8,8 @@ changes this repository's own android.yml in one way and expects the guard to
 refuse it. The last cases run the Key Vault step and the clean-up step themselves,
 with `az` and `keytool` replaced by shell functions, and read what they wrote,
 printed and removed. The upload jobs' conditions are changed the same way, and their
-upload steps run with `xcrun` replaced.
+upload steps run with `xcrun` replaced. Who uploads is worked out for every start of both
+workflows: an android-v* tag uploads no iPhone build by itself (MR-3152).
 Run: python3 scripts/tests/check_release_workflow_gates_test.py
 """
 from __future__ import annotations
@@ -226,6 +227,42 @@ class GuardTest(unittest.TestCase):
                     self.refused("must run only if `(github.event_name == 'push' && startsWith(github.ref, ")
             self.write(rel, text)
 
+    def test_a_tag_that_need_not_name_its_version(self) -> None:
+        for name, prefix, other in (("android.yml", "android-v", "mac-v"), ("ios.yml", "android-v", "mac-v"),
+                                    ("macos.yml", "mac-v", "android-v")):
+            rel = f".github/workflows/{name}"
+            text = read(os.path.join(ROOT, rel))
+            found = re.search(r"^      - name: Require the tag to name the version of this commit\n(?:        .*\n)+", text, re.M)
+            self.assertIsNotNone(found, rel)
+            step = found.group(0)
+            call = f"        run: bash .github/scripts/require-tag-matches-version.sh {prefix}\n"
+            by_hand = " || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')"
+            for why, new in (("no step", ""),
+                             ("the step commented out", re.sub(r"^", "#", step.rstrip("\n"), flags=re.M) + "\n"),
+                             ("a step that may fail", step + "        continue-on-error: true\n"),
+                             ("the call cannot fail", step.replace(call, call.rstrip("\n") + " || true\n")),
+                             ("another program's prefix", step.replace(call, call.replace(prefix, other))),
+                             ("another program's tags", step.replace(f"refs/tags/{prefix}", f"refs/tags/{other}")),
+                             ("a run by hand is not checked", step.replace(by_hand, "")),
+                             ("the typed-in tag is not passed on", step.replace("          RELEASE_TAG: ", "          TAG: "))):
+                if new == step:
+                    self.assertEqual(name, "macos.yml", why)  # it has no release_tag input
+                    continue
+                with self.subTest(rel=rel, why=why):
+                    self.write(rel, text.replace(step, new))
+                    self.refused(f"{name}: job tag-on-main must have this step, unchanged:")
+            with self.subTest(rel=rel, why="the step in another job"):
+                head = "\n  tag-on-main:\n"
+                self.assertEqual(text.count(head), 1)
+                self.write(rel, text.replace(head, "\n  another-job:\n"))
+                self.refused(f"{name}: job tag-on-main must have this step, unchanged:")
+            for line in ("    if: github.event_name == 'push'\n", "    continue-on-error: true\n"):
+                with self.subTest(rel=rel, why=line.strip()):
+                    self.write(rel, text.replace("    name: Release commit must be on main\n",
+                                                 "    name: Release commit must be on main\n" + line))
+                    self.refused(f"{name}: job tag-on-main must always run")
+            self.write(rel, text)
+
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""
         step = textwrap.indent(textwrap.dedent(step), "      ")
@@ -395,6 +432,38 @@ class UploadTest(unittest.TestCase):
                     got, out = self.run_step(rel, head, file, event, attempt, answer, rc)
                     self.assertEqual(got, wanted, out)
                     self.assertIn(words, out)
+
+
+class StartTest(unittest.TestCase):
+    """The `if:` of both upload jobs, worked out for every start that can occur."""
+
+    def uploads(self, rel: str, job: str, event: str, ref: str, variable: str, box: bool) -> bool:
+        text = read(os.path.join(ROOT, rel)).split(f"\n  {job}:\n", 1)[1]
+        found = re.search(r"^    if: >-\n((?:      [^\n]*\n)+)", text, re.M)
+        self.assertIsNotNone(found, f"{rel}: {job} has no if:")
+        parts = {  # any other part is a KeyError: add it here together with its starts below
+            "github.event_name == 'push'": event == "push",
+            "github.event_name == 'workflow_dispatch'": event == "workflow_dispatch",
+            "startsWith(github.ref, 'refs/tags/android-v')": ref.startswith("refs/tags/android-v"),
+            "startsWith(github.ref, 'refs/tags/mac-v')": ref.startswith("refs/tags/mac-v"),
+            "vars.TESTFLIGHT_ON_TAG == 'true'": variable.lower() == "true",  # GitHub ignores case
+            "inputs.upload_testflight": box,
+            "inputs.upload_appstore": box,
+        }
+        ways = " ".join(found.group(1).split()).split(" || ")
+        return any([all([parts[part] for part in way[1:-1].split(" && ")]) for way in ways])
+
+    def test_who_uploads_to_apple(self) -> None:
+        for rel, job, tag, by_variable in ((".github/workflows/ios.yml", "release-ios", "refs/tags/android-v1.4.42", True),
+                                           (".github/workflows/macos.yml", "release-macos", "refs/tags/mac-v1.4.42", False)):
+            for variable in ("", "false", "1", "true", "TRUE"):
+                with self.subTest(rel=rel, start="a pushed release tag", variable=variable):
+                    wanted = variable.lower() == "true" if by_variable else True
+                    self.assertEqual(self.uploads(rel, job, "push", tag, variable, False), wanted)
+                for ref in (tag, "refs/heads/main"):
+                    for box in (False, True):
+                        with self.subTest(rel=rel, start="a manual run", ref=ref, variable=variable, box=box):
+                            self.assertEqual(self.uploads(rel, job, "workflow_dispatch", ref, variable, box), box)
 
 
 if __name__ == "__main__":
