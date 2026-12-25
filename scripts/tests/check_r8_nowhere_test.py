@@ -4,7 +4,7 @@
 The R8 job runs the script on the real minified DEX, where every class is
 accounted for, so a check that could never fail would look the same. Here it
 runs on a made-up app/build: DEX files, mapping.txt, configuration.txt and an
-android.jar with one class. No Android tooling needed.
+android.jar with a few classes. No Android tooling needed.
 Run: python3 scripts/tests/check_r8_nowhere_test.py
 """
 from __future__ import annotations
@@ -14,10 +14,12 @@ import importlib.util
 import io
 import os
 import re
+import struct
 import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,6 +43,49 @@ lib.Gone -> R8$$REMOVED$$CLASS$$7:
 """
 
 
+OBJECT = "Ljava/lang/Object;"
+
+
+def class_file(name: str, parents: tuple[str, ...] = ("java/lang/Object",), fields=(), methods=()) -> bytes:
+    """A class file as in android.jar: fields and methods are (name, descriptor)."""
+    pool = [b"\x05" + bytes(8), None]  # a long first: it takes two places
+    index = {}
+
+    def text(value: str) -> int:
+        if value not in index:
+            pool.append(b"\x01" + struct.pack(">H", len(value)) + value.encode())
+            index[value] = len(pool)
+        return index[value]
+
+    def of_class(value: str) -> int:
+        pool.append(b"\x07" + struct.pack(">H", text(value)))
+        return len(pool)
+
+    def members(listed) -> bytes:
+        # Each with two attributes, to be passed over.
+        attributes = struct.pack(">HI", text("Code"), 3) + b"abc" + struct.pack(">HI", text("Deprecated"), 0)
+        return struct.pack(">H", len(listed)) + b"".join(
+            struct.pack(">HHHH", 1, text(member), text(kind), 2) + attributes for member, kind in listed
+        )
+
+    superclass = of_class(parents[0]) if parents else 0
+    interfaces = [of_class(parent) for parent in parents[1:]]
+    body = struct.pack(f">HHHH{len(interfaces)}H", 1, of_class(name), superclass, len(interfaces), *interfaces)
+    body += members(fields) + members(methods)
+    return b"\xca\xfe\xba\xbe" + struct.pack(">HHH", 0, 52, len(pool) + 1) + b"".join(filter(None, pool)) + body
+
+
+ANDROID = {
+    "java/lang/Object": class_file("java/lang/Object", (), methods=[("hashCode", "()V")]),
+    "java/lang/invoke/MethodHandle": class_file("java/lang/invoke/MethodHandle"),
+    "android/Shape": class_file(
+        "android/Shape", ("java/lang/Object", "android/Named"), [("size", "I")], [("draw", "(I)V")]
+    ),
+    "android/Circle": class_file("android/Circle", ("android/Shape",)),
+    "android/Named": class_file("android/Named", methods=[("name", "()V")]),
+}
+
+
 class NowhereTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -52,7 +97,8 @@ class NowhereTest(unittest.TestCase):
         os.makedirs(self.reports)
         self.jar = os.path.join(self.root, "android.jar")
         with zipfile.ZipFile(self.jar, "w") as jar:
-            jar.writestr("java/lang/Object.class", b"")
+            for name, data in ANDROID.items():
+                jar.writestr(f"{name}.class", data)
             jar.writestr("resources.arsc", b"")
         self.write("mapping.txt", MAPPING)
 
@@ -60,11 +106,12 @@ class NowhereTest(unittest.TestCase):
         with open(os.path.join(self.reports, name), "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
 
-    def run_check(self, *named: str, rules: str = "", args: tuple[str, ...] = ()) -> int:
-        """The check on an app whose class a.a names the descriptors `named`;
-        its second DEX file holds lib.Kept."""
-        first = build_dex({"La/a;": [("a", ("Ljava/lang/Object;", "I", *named), 1)]})
-        second = build_dex({"Llib/Kept;": [("b", ("La/a;",), 1)]})
+    def run_check(self, *named: str, rules="", args: tuple[str, ...] = (), calls=(), reads=(), **second) -> int:
+        """The check on an app whose class a.a names the descriptors `named`,
+        and the methods and fields `calls` and `reads`. Its second DEX file
+        holds lib.Kept, or what `second` says."""
+        first = build_dex({"La/a;": [("a", (OBJECT, "I", *named), 1)]}, {"La/a;": (OBJECT,)}, calls=calls, reads=reads)
+        second = build_dex(**{"classes": {"Llib/Kept;": [("b", ("La/a;",), 1)]}, **second})
         for name, data in (("classes.dex", first), ("classes2.dex", second)):
             with open(os.path.join(self.dex_dir, name), "wb") as handle:
                 handle.write(data)
@@ -108,6 +155,77 @@ class NowhereTest(unittest.TestCase):
         self.assertEqual(45, self.report.count("no rule: "))
         self.assertEqual(40, self.out.count("no rule: "))
         self.assertIn("... and 5 more", self.out)
+
+    # -- a method or a field that no class declares -------------------------
+
+    # lib.Kept extends lib.Old, which is an android.Shape and a lib.Can.
+    FAMILY = {
+        "classes": {
+            "Llib/Kept;": [("b", ("La/a;",), 1)],
+            "Llib/Old;": [(f"m{i}", (), 9) for i in range(200)],
+            "Llib/Can;": [("can", (), 1)],
+        },
+        "parents": {
+            "Llib/Kept;": ("Llib/Old;",),
+            "Llib/Old;": ("Landroid/Shape;", "Llib/Can;"),
+            "Llib/Can;": (OBJECT,),
+        },
+        "fields": {"Llib/Kept;": [("x", "I"), ("y", "La/a;")], "Llib/Old;": [("z", "J")]},
+    }
+
+    def test_what_the_class_or_a_parent_declares_is_fine(self):
+        calls = [("Llib/Kept;", name, ()) for name in ("m0", "m199", "can", "name", "hashCode")]
+        calls += [("Llib/Kept;", "b", ("La/a;",)), ("Llib/Kept;", "draw", ("I",)), ("Llib/Can;", "hashCode", ())]
+        calls += [("Landroid/Circle;", "draw", ("I",)), ("Landroid/Circle;", "name", ())]
+        reads = [("Llib/Kept;", *field) for field in (("x", "I"), ("y", "La/a;"), ("z", "J"), ("size", "I"))]
+        self.assertEqual(0, self.run_check(calls=calls, reads=reads, **self.FAMILY), self.out)
+        self.assertEqual("", self.report)
+        self.assertIn("Every method and field it names is declared", self.out)
+
+    def test_a_missing_method_or_field_fails_by_name(self):
+        for call, line in (
+            (("Llib/Kept;", "gone", ()), "lib.Kept.gone()V"),
+            (("Llib/Kept;", "b", ("I",)), "lib.Kept.b(I)V"),  # it has b(La/a;)V
+            (("La/a;", "gone", ("Llib/Old;",)), "app.Main.gone(Llib/Old;)V"),
+            (("Landroid/Shape;", "erase", ()), "android.Shape.erase()V"),
+        ):
+            with self.subTest(line):
+                self.assertEqual(1, self.run_check(calls=[call], **self.FAMILY))
+                self.assertEqual(f"no member: {line}\n", self.report)
+                self.assertIn(f"    no member: {line}\n", self.out)
+                self.assertIn("ERROR: 1 method(s) or field(s) named by the release DEX", self.out)
+        for read, line in (
+            (("Llib/Kept;", "gone", "I"), "lib.Kept.gone I"),
+            (("Llib/Kept;", "x", "J"), "lib.Kept.x J"),  # it has x I
+            (("Landroid/Shape;", "colour", "I"), "android.Shape.colour I"),
+        ):
+            with self.subTest(line):
+                self.assertEqual(1, self.run_check(reads=[read], **self.FAMILY))
+                self.assertEqual(f"no member: {line}\n", self.report)
+
+    def test_no_rule_excuses_a_missing_member(self):
+        rules = "-dontwarn lib.Kept"
+        self.assertEqual(1, self.run_check(calls=[("Llib/Kept;", "gone", ())], rules=rules, **self.FAMILY))
+
+    def test_the_class_of_android_counts_and_not_its_stand_in(self):
+        stand_in = {
+            "classes": {"Landroid/Shape;": [("<clinit>", (), 1), ("extra", (), 1)]},
+            "parents": {"Landroid/Shape;": (OBJECT,)},
+        }
+        self.assertEqual(1, self.run_check(calls=[("Landroid/Shape;", "draw", ("I",))], **stand_in))
+        self.assertEqual("no member: android.Shape.extra()V\n", self.report)
+
+    def test_arrays_and_method_handles_take_what_they_are_asked(self):
+        calls = [("[Llib/Kept;", "clone", ()), ("Ljava/lang/invoke/MethodHandle;", "invokeExact", ("I",))]
+        self.assertEqual(0, self.run_check(calls=calls, **self.FAMILY), self.out)
+
+    def test_a_member_of_a_class_that_is_nowhere_is_the_class_s_affair(self):
+        self.assertEqual(1, self.run_check(calls=[("Lfault/Gone;", "touch", ())]))
+        self.assertEqual("no rule: fault.Gone\n", self.report)
+        # So is one that a parent may have which is nowhere.
+        second = {"classes": {"Llib/Kept;": []}, "parents": {"Llib/Kept;": ("Lfault/Gone;",)}}
+        self.assertEqual(1, self.run_check(calls=[("Llib/Kept;", "touch", ())], **second))
+        self.assertEqual("no rule: fault.Gone\n", self.report)
 
     # -- the -dontwarn rules ------------------------------------------------
 
@@ -168,9 +286,9 @@ class NowhereTest(unittest.TestCase):
 
     # -- nothing to read is never a pass ------------------------------------
 
-    def assert_stops(self, words: str, *args: str) -> None:
+    def assert_stops(self, words: str, *args: str, calls=()) -> None:
         with self.assertRaises(SystemExit) as stopped:
-            self.run_check(args=args)
+            self.run_check(args=args, calls=calls)
         self.assertIn(words, str(stopped.exception))
         self.assertNotIn(stopped.exception.code, (0, None))
 
@@ -186,6 +304,14 @@ class NowhereTest(unittest.TestCase):
             with zipfile.ZipFile(self.jar, "w") as jar:
                 jar.writestr("resources.arsc", b"")
             self.assert_stops("so this would prove nothing")
+        with self.subTest("a class of Android that is not a class file"):
+            with zipfile.ZipFile(self.jar, "w") as jar:
+                jar.writestr("java/lang/Object.class", b"")
+            self.assert_stops("not a class file", calls=[("La/a;", "gone", ())])
+        with self.subTest("no method and no field"):
+            empty = build_dex({"La/a;": []})
+            with mock.patch(__name__ + ".build_dex", lambda *_, **__: empty):
+                self.assert_stops("no method and no field read")
         with self.subTest("no DEX file"):
             self.assert_stops("no DEX file under", "--build-dir", os.path.join(self.root, "elsewhere"))
 
