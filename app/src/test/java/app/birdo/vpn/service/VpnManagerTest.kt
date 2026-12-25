@@ -16,6 +16,7 @@ import app.birdo.vpn.data.network.NetworkMonitor
 import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.data.repository.ApiResult
 import app.birdo.vpn.data.repository.BirdoRepository
+import app.birdo.vpn.utils.PlayIntegrityManager
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -647,6 +648,125 @@ class VpnManagerTest {
         assertEquals(SessionCopy.QUANTUM_FAILED, (result as ApiResult.Error).message)
         assertEquals(FailureKind.QUANTUM_FAILED, (vpnManager.state.value as VpnState.Error).kind)
         coVerify(exactly = 0) { repository.connectMultiHop(any(), any(), any(), any(), any(), any()) }
+    }
+
+    // ── MR-997: the attestation has worked once our server answered it ──
+
+    /**
+     * An install whose check is due, on a Play build (the unit-test build is
+     * not one), and Google hands out a token for the server's nonce.
+     */
+    private fun attestationIsDue() {
+        mockkObject(PlayIntegrityManager)
+        every { PlayIntegrityManager.isAttestationDue(any()) } returns true
+        coEvery { PlayIntegrityManager.requestToken(any(), "nonce-1") } returns "token-1"
+        every { PlayIntegrityManager.markWorked(any()) } just Runs
+        coEvery { repository.getAttestationNonce() } returns "nonce-1"
+    }
+
+    /** What the server answers the single-hop connect that carries the token. */
+    private fun tokenConnectAnswers(answer: ApiResult<ConnectResponse>) {
+        coEvery {
+            repository.connectVpn(serverNodeId = any(), deviceName = any(), integrityToken = "token-1")
+        } returns answer
+    }
+
+    @Test
+    fun `MR-997 a connect the server accepts with the token marks the check as worked`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Success(makeConnectResponse()))
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Success)
+
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a connect the server refuses for another reason marks the check as worked too`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Success(makeConnectResponse(success = false, message = "Device limit reached")))
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        // Otherwise a phone over its device limit would ask Google every day.
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a token sent in a connect that failed has not worked`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Error("timeout"))
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        tokenConnectAnswers(ApiResult.Error("This VPN requires an official, unmodified BirdoVPN client.", 403))
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        // Both dials did carry it.
+        coVerify(exactly = 2) {
+            repository.connectVpn(serverNodeId = any(), deviceName = any(), integrityToken = "token-1")
+        }
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 the answer to a dial that a newer one replaced still counts`() = runTest {
+        attestationIsDue()
+        coEvery { PlayIntegrityManager.requestToken(any(), any()) } returnsMany listOf("token-1", null)
+        coEvery {
+            repository.connectVpn(serverNodeId = "srv-1", deviceName = any(), integrityToken = "token-1")
+        } coAnswers {
+            delay(4_000)
+            ApiResult.Success(makeConnectResponse())
+        }
+        coEvery { repository.connectVpn("srv-2", any()) } returns
+            ApiResult.Success(makeConnectResponse().copy(keyId = "key-2"))
+        try {
+            val first = async { vpnManager.connect("srv-1") }
+            advanceTimeBy(1_000) // the token is on its way; the answer is not back yet
+            val second = async { vpnManager.connect("srv-2") }
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            val replaced = first.await()
+            assertTrue(replaced is ApiResult.Error && replaced.message == VpnManager.SUPERSEDED)
+            assertTrue(second.await() is ApiResult.Success)
+            verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-997 a connect without a token never marks the check as worked`() = runTest {
+        attestationIsDue()
+        coEvery { PlayIntegrityManager.requestToken(any(), any()) } returns null
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Success)
+
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a Multi-Hop connect marks the check as worked too, once the server has answered`() = runTest {
+        attestationIsDue()
+        fun answers(answer: ApiResult<MultiHopConnectResponse>) = coEvery {
+            repository.connectMultiHop(
+                entryNodeId = any(), exitNodeId = any(), deviceName = any(), integrityToken = "token-1",
+            )
+        } returns answer
+
+        answers(ApiResult.Error("timeout"))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Error)
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+
+        answers(ApiResult.Success(makeMultiHopResponse().copy(success = false)))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Error)
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+
+        answers(ApiResult.Success(makeMultiHopResponse()))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Success)
+        verify(exactly = 2) { PlayIntegrityManager.markWorked(any()) }
     }
 
     // ── quickConnect() ──────────────────────────────────────────
