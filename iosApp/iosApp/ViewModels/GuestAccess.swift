@@ -73,7 +73,7 @@ enum AccountSession {
 ///
 /// Owner item 38 (2026-10-01): VERSIONED re-consent. The disclosure was
 /// rewritten on 29–30 Sep 2026 (audit 2026-09-29, P0-1 / B-1 / B-13: no
-/// "RAM-only" claim, both the Terms and the Privacy Policy accepted, the
+/// "RAM-only" claim, the Terms agreed to beside the Privacy Policy, the
 /// minimum age stated), so an acceptance of the old text no longer counts.
 /// Every user who accepted an older version sees the current screen ONCE on
 /// their next launch; accepting it records `currentVersion`, and they never
