@@ -15,8 +15,9 @@ pass=0
 # --- stub gh ---------------------------------------------------------------------------------------
 # State: $GH_STUB_STATE/releases has one line per release, "<tag> <draft 0|1> <prerelease 0|1>";
 # latest holds the Latest tag (empty = none); calls logs every call; dispatched one line per workflow
-# run; a file named fail_list, fail_make_latest or fail_dispatch makes `gh release list`, the make_latest
-# PATCH or `gh workflow run` fail like an API error.
+# run; a file named fail_list, fail_view, fail_latest, fail_make_latest or fail_dispatch makes `gh release list`,
+# `gh release view`, the read of Latest, the make_latest PATCH or `gh workflow run` fail with the text in it, or
+# like an API error if it is empty.
 mkdir -p "$work/bin"
 cat >"$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -36,12 +37,15 @@ auto_latest() { # what GitHub does when Latest stops being a full release: the n
   done <"$S/releases"
   printf '%s\n' "$best" >"$S/latest"
 }
+api_error() { [ -e "$S/$1" ] || return 1; { [ -s "$S/$1" ] && cat "$S/$1" || echo "HTTP 502: Bad Gateway"; } >&2; }
 if [ "$1" = release ] && [ "$2" = list ]; then
   [ -e "$S/fail_list" ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
   awk '$2 == 0 && $3 == 0 { print $1 }' "$S/releases"; exit 0
 fi
 if [ "$1" = release ] && [ "$2" = view ]; then
-  grep -q "^$3 " "$S/releases"; exit $?
+  api_error fail_view && exit 1
+  grep -q "^$3 " "$S/releases" || { echo "release not found" >&2; exit 1; } # gh 2.90's own words
+  echo "$3"; exit 0
 fi
 if [ "$1" = release ] && [ "$2" = edit ]; then
   t="$3"; shift 3
@@ -65,7 +69,7 @@ if [ "$1" = api ] && [ "$2" = -X ]; then # api -X PATCH repos/R/releases/<id> -f
 fi
 if [ "$1" = api ]; then
   case "$2" in
-    */releases/latest) l=$(cat "$S/latest"); [ -n "$l" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; echo "$l"; exit 0 ;;
+    */releases/latest) api_error fail_latest && exit 1; l=$(cat "$S/latest"); [ -n "$l" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }; echo "$l"; exit 0 ;;
     */releases/tags/*) echo "id-${2##*/}"; exit 0 ;;
   esac
 fi
@@ -101,6 +105,7 @@ rc_is() { [ "$rc" -eq "$1" ]; }
 rc_nonzero() { [ "$rc" -ne 0 ]; }
 dispatched() { [ "$(wc -l <"$S/dispatched" | tr -d ' ')" -eq "$1" ]; }
 error_says() { grep -q "^::error::.*$1" "$S/out"; }
+says_not() { ! grep -qF "$1" "$S/out"; }
 no_edits() { ! grep -qE '^gh (release edit|api -X)' "$S/calls"; }
 
 P_40="production   completed    versionCodes=['10440'] userFraction=-"
@@ -229,7 +234,48 @@ run
 check "F-Droid dispatch fails: run fails" rc_nonzero
 check "F-Droid dispatch fails: the error names the command" error_says "gh workflow run fdroid.yml"
 
-# 14. The workflow runs this script, also on a hand-published release, and the old branch is gone.
+# 14. GitHub cannot say whether Play's build has a release: the run fails with the reason. It used to pass as "has no
+#     GitHub release" (MR-3032). An error that is not "release not found" is never taken for it, whatever it says.
+for why in "" "error connecting to api.github.com" "HTTP 403: API rate limit exceeded" "HTTP 404: Not Found"; do
+  setup "android-v1.4.39 0 0
+android-v1.4.40 0 1" "android-v1.4.39" "$P_40"
+  printf '%s' "$why" >"$S/fail_view"
+  run
+  what="${why:-HTTP 502: Bad Gateway}"
+  check "release cannot be read [$what]: run fails" rc_nonzero
+  check "release cannot be read [$what]: the error gives the reason" error_says "android-v1.4.40 could not be read from GitHub: $what"
+  check "release cannot be read [$what]: it is not called missing" says_not "has no GitHub release"
+  check "release cannot be read [$what]: no edits" no_edits
+done
+
+# 15. The same after step 1 set a release back: F-Droid is still re-indexed (MR-2941 L4).
+setup "android-v1.4.39 0 0
+android-v1.4.40 0 0
+android-v1.4.41 0 0" "android-v1.4.41" "$P_40_41"
+: >"$S/fail_view"
+run
+check "release cannot be read after a demotion: run fails" rc_nonzero
+check "release cannot be read after a demotion: 1.4.41 was set back" full_is "android-v1.4.39 android-v1.4.40"
+check "release cannot be read after a demotion: F-Droid re-indexed once" dispatched 1
+
+# 16. GitHub cannot say which release is Latest: the run fails, nothing is moved. It used to count as "none", so
+#     Latest was set again (MR-3032).
+setup "android-v1.4.39 0 0
+android-v1.4.40 0 0" "android-v1.4.40" "$P_40"
+: >"$S/fail_latest"
+run
+check "Latest cannot be read: run fails" rc_nonzero
+check "Latest cannot be read: the error gives the reason" error_says "Latest could not be read from GitHub: HTTP 502"
+check "Latest cannot be read: no edits" no_edits
+check "Latest cannot be read: no dispatch" dispatched 0
+
+# 17. There is no Latest at all (GitHub answers 404): Play's build becomes Latest.
+setup "android-v1.4.40 0 1" "" "$P_40"
+run
+check "no Latest yet: exit 0" rc_is 0
+check "no Latest yet: Play's build becomes Latest" latest_is android-v1.4.40
+
+# 18. The workflow runs this script, also on a hand-published release, and the old branch is gone.
 S="$work/wiring"; mkdir -p "$S"; : >"$S/out"; : >"$S/releases"; : >"$S/latest"
 check "workflow calls latest-follows-play.sh" grep -q 'bash .github/scripts/latest-follows-play.sh "$RUNNER_TEMP/out.txt"' "$workflow"
 check "workflow also runs on a published/edited release" grep -qE '^ +types: \[published, released, edited\]' "$workflow"

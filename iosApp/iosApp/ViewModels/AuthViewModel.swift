@@ -683,6 +683,10 @@ final class AuthViewModel: ObservableObject {
             VPNManager.shared.scrubHeartbeatCredentials()
         }
 
+        // MR-1041: a web sign-in that was cut off when the app was killed left
+        // its one-time secret in the settings. No sign-in can be open yet.
+        if Self.protectedDataAvailable { PendingSignIn.clear() }
+
         // Owner item 38: consent is VERSIONED. An acceptance of an older
         // disclosure does not count, so its user sees the current one once.
         let defaults = UserDefaults.standard

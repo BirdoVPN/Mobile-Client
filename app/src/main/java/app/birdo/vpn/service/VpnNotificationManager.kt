@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.net.toUri
 import app.birdo.vpn.MainActivity
 import app.birdo.vpn.R
+import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.utils.FormatUtils
 
 /**
@@ -502,6 +503,18 @@ internal class VpnNotificationManager(private val context: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Failed to post alert", e)
         }
+    }
+
+    /**
+     * Android refused to let the VPN come back by itself: tell the user, once
+     * (MR-948). The next process tries again and is refused again; the user
+     * is told anew only after the service has run in between. With the app's
+     * notifications off nobody was told, so the next refusal still tells.
+     */
+    fun postStartRefused(prefs: AppPreferences) {
+        if (prefs.startRefusalTold) return
+        postAlert(stoppedUnexpectedlyAlert())
+        prefs.startRefusalTold = notificationManager.areNotificationsEnabled()
     }
 
     fun cancelAlert(id: Int = ALERT_NOTIFICATION_ID) {
