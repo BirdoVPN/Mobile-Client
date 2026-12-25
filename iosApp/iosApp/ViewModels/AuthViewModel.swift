@@ -139,7 +139,12 @@ final class AuthViewModel: ObservableObject {
     /// never blocked on the profile call, so treat nil as "unknown", not
     /// "logged out". Drives `hasPassword` (delete dialog) and the anonymous
     /// account-number card.
-    @Published private(set) var user: UserProfile?
+    @Published private(set) var user: UserProfile? {
+        didSet { userIsOld = false }
+    }
+    /// MR-3312: the last try to read `user` again failed, so what it says about
+    /// the plan may be old. Ends with the next profile and with the session.
+    @Published private(set) var userIsOld = false
     /// Canonical subscription/plan/bandwidth truth from `GET /vpn/stats`.
     /// Plan gating (multi-hop, port-forward, custom DNS locks) reads this —
     /// never StoreKit.
@@ -1380,13 +1385,20 @@ final class AuthViewModel: ObservableObject {
     // MARK: - Hydration
 
     /// Re-fetch `GET /auth/me` (Profile tab refetches on focus). Tolerant:
-    /// only a definitive 401 changes auth state.
+    /// only a definitive 401 changes auth state. Any other failure keeps the
+    /// profile and says that it may be old (MR-3312).
     func refreshProfile() async {
         guard isLoggedIn else { return }
+        let session = sessionEpoch
         do {
-            applyProfile(try await api.fetchProfile())
+            let profile = try await api.fetchProfile()
+            // Signed out meanwhile, or into another account: this answer is not
+            // about the account on screen.
+            guard session == sessionEpoch else { return }
+            applyProfile(profile)
         } catch {
-            logoutIfUnauthorized(error)
+            guard session == sessionEpoch else { return }
+            if !logoutIfUnauthorized(error) { userIsOld = user != nil }
         }
     }
 

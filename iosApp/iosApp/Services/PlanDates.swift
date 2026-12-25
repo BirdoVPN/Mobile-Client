@@ -53,11 +53,16 @@ enum PlanDateLine {
     ///     plan and who sold it.
     ///   - web: from `/auth/me`. It counts only for a plan sold on the website: an
     ///     App Store or Google Play plan has its date in `endsAt` alone.
+    ///   - webIsOld: `/auth/me` could not be read again, and `/vpn/stats` could
+    ///     (MR-3312). Where the two disagree about whether the plan renews, `web`
+    ///     does not count then.
     static func text(plan: String, status: String?, source: String?, endsAt: String?,
-                     renewal: PlanRenewal?, web: BillingDates?, now: Date = Date()) -> String {
+                     renewal: PlanRenewal?, web: BillingDates?, webIsOld: Bool = false,
+                     now: Date = Date()) -> String {
         let isFree = plan.uppercased() == "RECON"
         let status = (status ?? "INACTIVE").uppercased()
         if !isFree, source == StorePurchaseGate.sourceWeb, let web,
+           !(webIsOld && disagree(web, renewal)),
            let line = webLine(web, status: status, now: now) {
             return line
         }
@@ -73,6 +78,19 @@ enum PlanDateLine {
             if renewal?.cancelAtPeriodEnd == nil || renewal?.renews != nil { return "Renews \(date)" }
         }
         return status == "ACTIVE" && !isFree ? "Active subscription" : "Free tier — upgrade for premium"
+    }
+
+    /// Does the newer `renewal` say something else than `web` about whether the plan
+    /// renews? An answer that does not say contradicts nothing.
+    private static func disagree(_ web: BillingDates, _ renewal: PlanRenewal?) -> Bool {
+        guard let renewsNow = renews(renewal?.cancelAtPeriodEnd, renewal?.renews) else { return false }
+        // `web` without the field counts as renewing, as in `webLine`.
+        return renewsNow != (renews(web.cancelAtPeriodEnd, web.renews) ?? true)
+    }
+
+    /// Is anything charged at the plan's date? Nil when the backend did not say.
+    private static func renews(_ cancelAtPeriodEnd: Bool?, _ renews: Bool?) -> Bool? {
+        cancelAtPeriodEnd == true ? false : renews
     }
 
     private static func webLine(_ web: BillingDates, status: String, now: Date) -> String? {
