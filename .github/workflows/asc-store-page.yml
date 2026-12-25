@@ -1,0 +1,76 @@
+# Compare the Mac App Store page with store-assets/mac-app-store/, and fill it.
+#
+# Texts, pictures, build, release type and privacy link, by
+# scripts/asc_store_page.py. IT NEVER SUBMITS AND NEVER RELEASES: the script
+# refuses every request that could, and there is no mode for it here. A person
+# hands the version in, in App Store Connect.
+#
+# This log is public. The script prints no text of the page, about the review
+# notes only SAME or DIFFERENT, and never asks for the contact beside them.
+#
+#   plan       reads the page and says what differs (the default)
+#   apply      writes what differs, then reads the page again
+#   read-back  fails unless the whole page is as in our files
+#
+# Start with plan. If the version is not on the page yet, "ASC — create version"
+# makes it. Uses the same three secrets altool already uses.
+name: ASC — Mac store page
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: plan and read-back change nothing
+        required: true
+        type: choice
+        options: [plan, apply, read-back]
+        default: plan
+      version:
+        description: Marketing version, e.g. 1.4.42
+        required: true
+        type: string
+      replace_notes:
+        description: With apply, write the review notes, too, over empty notes or ours. A line added to ours by hand is lost
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # One at a time: two runs that fill the same page would undo each other.
+  group: asc-store-page
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  page:
+    name: ${{ inputs.mode }}, Mac ${{ inputs.version }}
+    # Only what was reviewed and merged may write to the store.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the page, and fill it only with apply
+        env:
+          APPSTORE_API_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          # Inputs reach the shell as data, never as script text.
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          REPLACE_NOTES: ${{ inputs.replace_notes }}
+        run: |
+          set -euo pipefail
+          args=(--mode "$MODE" --version "$VERSION")
+          if [ "$REPLACE_NOTES" = "true" ]; then args+=(--replace-notes); fi
+          python3 scripts/asc_store_page.py "${args[@]}"

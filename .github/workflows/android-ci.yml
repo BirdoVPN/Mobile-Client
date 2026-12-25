@@ -394,7 +394,9 @@ jobs:
       # from the manifest, which does too (MR-2379), and the month the Gradle
       # cache lineage turns over, with its wiring into every Gradle job
       # (MR-2536), and the build asc-create-version.yml attaches to a version,
-      # which runs only by hand (MR-2691), and the release signing values, which
+      # which runs only by hand (MR-2691), and that asc-store-page.yml, which
+      # fills the Mac's store page by hand, never submits, releases or prints a
+      # word of that page (MR-2230), and the release signing values, which
       # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
@@ -418,6 +420,7 @@ jobs:
           bash .github/scripts/gradlew-retry-transient-test.sh
           bash .github/scripts/sdk-install-test.sh
           python3 scripts/tests/play_listing_test.py
+          python3 scripts/tests/asc_store_page_test.py
           python3 scripts/tests/repo_files_test.py
 
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
