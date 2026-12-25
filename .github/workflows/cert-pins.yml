@@ -24,11 +24,17 @@ on:
       - 'app/src/main/res/xml/network_security_config.xml'
       - 'iosApp/iosApp/Services/APIClient.swift'
       - 'iosApp/PacketTunnel/PacketTunnelProvider.swift'
+      - 'third_party/released-cert-pins.json'
+      - 'scripts/cert_pins_released.py'
+      - 'scripts/test_cert_pins_released.py'
       - '.github/workflows/cert-pins.yml'
   push:
     branches: [main]
   schedule:
     - cron: '17 6 * * *'   # daily 06:17 UTC — catches a CA migration we did not make
+    # 18:17 UTC: the live chains and the CT logs once more (job liveness only;
+    # the other jobs skip this schedule by its cron string, below).
+    - cron: '17 18 * * *'
   workflow_dispatch: {}
 
 permissions: {}
@@ -46,6 +52,8 @@ defaults:
 jobs:
   divergence:
     name: Pin sets agree with the SSOT
+    # The 18:17 schedule is for the live and CT checks only.
+    if: github.event.schedule != '17 18 * * *'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -56,6 +64,12 @@ jobs:
           persist-credentials: false
       - name: check-cert-pins.sh --offline
         run: bash scripts/check-cert-pins.sh --offline
+      # The released-lists checker against known-bad input (no network): a chain
+      # that matches main's list but not a released one must FAIL, so must an
+      # address that never answered and a recorded list that differs from its tag.
+      - name: test_cert_pins_released.py (the released-lists checker against known-bad input)
+        if: success() || failure()
+        run: python3 scripts/test_cert_pins_released.py
 
   liveness:
     name: Live chains still satisfy the pins
@@ -64,12 +78,61 @@ jobs:
     # The daily run happens only in this repository, never in a fork.
     if: ${{ (github.event_name == 'schedule' && github.repository == 'BirdoVPN/Mobile-Client') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # The tags, the live look, the RSA-only look and the CT read (with its
+    # one 30 s retry): 15 minutes.
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The release tags: cert_pins_released.py reads each version's lists from its tag.
+          fetch-depth: 0
       - name: check-cert-pins.sh (full, incl. live chains)
         run: bash scripts/check-cert-pins.sh
+      # Every released version still in use, read from its tag (hence
+      # fetch-depth: 0 above), against the same live chains and against the
+      # certificates CT logs for the names the apps dial (a new issuer shows
+      # there days before it is served). Runs even when the step above is
+      # red: the two answer different questions.
+      - name: cert_pins_released.py (every released version in use)
+        if: success() || failure()
+        run: python3 scripts/cert_pins_released.py
+
+  # A red scheduled run used to be a red mark in the Actions tab and nothing
+  # else. This opens an issue, or comments on the one still open, so the
+  # people who watch this repository are told. It holds no checkout and no
+  # other permission.
+  alert:
+    name: A red scheduled run opens an issue
+    needs: [divergence, liveness]
+    # failure() is false when a job ran out of time (it ends as cancelled),
+    # so the results are tested by name. A scheduled run cancelled by hand
+    # also opens or comments on the issue.
+    if: >-
+      always() && github.event_name == 'schedule' && github.repository == 'BirdoVPN/Mobile-Client' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    # Two red runs at once make one issue, not two.
+    concurrency:
+      group: cert-pins-alert
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title='Scheduled cert-pins check failed'
+          number=$(gh issue list --state open --limit 200 --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "Failed again: $RUN_URL"
+          else
+            gh issue create --title "$title" --body "Scheduled cert-pins check failed: $RUN_URL"
+          fi

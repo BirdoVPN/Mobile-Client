@@ -275,12 +275,19 @@ echo "=== 3. live chain liveness (per host) ==="
 # was written on, where cloudflare-dns.com resolved to an ISP landing page.
 connect_addr() {
   case "$1" in
-    birdo.app)          echo "api.birdo.app:443" ;;
     cloudflare-dns.com) echo "1.1.1.1:443" ;;
     *)                  echo "$1:443" ;;
   esac
 }
-sni_for() { [ "$1" = "birdo.app" ] && echo "api.birdo.app" || echo "$1"; }
+# The names to dial for a pinned host. The apps call two names under birdo.app
+# with the same pins, and either could get a certificate of its own:
+# api.birdo.app, and birdo.app for the client settings.
+names_for() {
+  case "$1" in
+    birdo.app) echo "api.birdo.app birdo.app" ;;
+    *)         echo "$1" ;;
+  esac
+}
 
 # WHICH HOSTS TO DIAL. Not every host in the SSOT -- only the ones THIS repo
 # actually pins.
@@ -373,8 +380,9 @@ for _h in $ALL_HOSTS; do
   esac
 done
 
-for host in $HOSTS; do
-  addr=$(connect_addr "$host"); sni=$(sni_for "$host")
+PLACES=$(for host in $HOSTS; do for name in $(names_for "$host"); do echo "$host/$name"; done; done)
+for place in $PLACES; do
+  host=${place%%/*}; sni=${place#*/}; addr=$(connect_addr "$sni")
   chain=$(echo | openssl s_client -connect "$addr" -servername "$sni" -showcerts 2>/dev/null)
   if ! echo "$chain" | grep -q "BEGIN CERTIFICATE"; then
     fail "$host: could not retrieve a certificate chain from $addr"
@@ -405,9 +413,9 @@ print('\n'.join(p['hash'] for p in d['hosts'][sys.argv[2]]['pins']))" "$SSOT" "$
   done <<< "$live"
 
   if [ -n "$match" ]; then
-    ok "$host: live chain satisfies pin $match"
+    ok "$host at $sni: live chain satisfies pin $match"
   else
-    fail "$host: NO pinned SPKI is present in the live chain — clients pinning this host CANNOT CONNECT."
+    fail "$host at $sni: NO pinned SPKI is present in the live chain — clients pinning this host CANNOT CONNECT."
     info "  live chain:  $(echo "$live" | tr '\n' ' ')"
     info "  pinned:      $(echo "$pinned" | tr '\n' ' ')"
     info "  Fix by ADDING the new chain pin to birdo-shared/cert-pins.json and every"

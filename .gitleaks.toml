@@ -109,4 +109,8 @@ regexes = [
   # first nonce. The same three are in Android's SignupPowTest.
   '''p1\.70c42181\.signup\.\d+\.1767225900\.[0-9a-f]{32}\.[A-Za-z0-9_-]{43}''',
   '''^c2VydmVyLXN1cHBsaWVkLWNsYXNzaWNhbC1wc2s=$''',
+  # MR-3192: the SHA-256 of the public key in Let's Encrypt's intermediate
+  # certificate E7 (http://e7.i.lencr.org/), in third_party/released-cert-pins.json.
+  # A public fingerprint, not a key: generic-api-key goes by the field name "key".
+  '''^y7xVm0TVJNahMr2sZydE2jQH8SquXV9yLF9seROHHHU=$''',
 ]
