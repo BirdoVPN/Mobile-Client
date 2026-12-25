@@ -42,6 +42,43 @@ final class RefreshAnswerTests: XCTestCase {
         }
     }
 
+    /// MR-3300: a 401 may say why the server ended the session, in `error`.
+    /// Before, nothing read it: the app dropped to the guest shell in silence.
+    func testA401NamesItsReasonByCodeOnly() {
+        func body(_ error: String) -> Data {
+            Data(#"{"statusCode":401,"error":"\#(error)","message":"You were signed out because your account signed in on another app."}"#.utf8)
+        }
+        XCTAssertEqual(SignedOutReason.named(in: body("signed_out_session_limit")), .sessionLimit)
+        XCTAssertEqual(SignedOutReason.named(in: body("signed_out_device_conflict")), .deviceConflict)
+        XCTAssertEqual(SignedOutReason.allCases.count, 2, "a reason without a case here")
+        // The same wording under another code, a code this build does not
+        // know, no code, a code that is no string, no JSON, no body.
+        let none: [Data?] = [
+            body("UNAUTHORIZED"), body("signed_out_by_moon_phase"), body("SIGNED_OUT_SESSION_LIMIT"),
+            Data(#"{"statusCode":401,"message":"Invalid refresh token"}"#.utf8),
+            Data(#"{"error":401}"#.utf8), Data(#"{"error":null}"#.utf8),
+            Data("signed_out_session_limit".utf8), Data(), nil,
+        ]
+        for (i, unnamed) in none.enumerated() {
+            XCTAssertNil(SignedOutReason.named(in: unnamed), "body \(i)")
+        }
+        // Whatever it names, a 401 stays the token's death.
+        XCTAssertEqual(RefreshAnswer.classify(status: 401, retryAfterHeader: nil, body: body("signed_out_session_limit")), .dead)
+    }
+
+    /// MR-3300: said once, of the session it ended.
+    func testTheReasonIsTakenOnceAndNeverOutlivesTheNext401() {
+        let ended = EndedSessionReason()
+        XCTAssertNil(ended.take())
+        ended.record(.deviceConflict)
+        XCTAssertEqual(ended.take(), .deviceConflict)
+        XCTAssertNil(ended.take())
+        // A sign-in, or a later session's 401 that names nothing.
+        ended.record(.sessionLimit)
+        ended.record(nil)
+        XCTAssertNil(ended.take())
+    }
+
     func testA403KeepsTheSession() {
         // MR-1771: it was `.dead` (lead decision 2026-10-23) and signed out.
         XCTAssertEqual(RefreshAnswer.classify(status: 403, retryAfterHeader: nil), .refused)

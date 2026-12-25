@@ -15,6 +15,31 @@ private struct SignInSheetSizing: ViewModifier {
     }
 }
 
+/// MR-3300: the server ended the session and said why (the plan's limit on
+/// signed-in apps, or the free plan's one connection). A guest keeps the whole
+/// shell, so nothing else would say it. "Sign in" opens the sheet with the same
+/// sentence on it.
+private struct SignedOutNoticeAlert: ViewModifier {
+    @EnvironmentObject private var authVM: AuthViewModel
+
+    func body(content: Content) -> some View {
+        content.alert("Signed out",
+                      isPresented: Binding(
+                          get: { authVM.signedOutNotice != nil },
+                          set: { presented in
+                              if !presented { authVM.dismissSignedOutNotice() }
+                          }),
+                      presenting: authVM.signedOutNotice,
+                      actions: { notice in
+                          Button("Sign in") { authVM.requestSignIn(.generic, saying: notice) }
+                          Button("Not now", role: .cancel) { authVM.dismissSignedOutNotice() }
+                      },
+                      message: { notice in
+                          Text(notice)
+                      })
+    }
+}
+
 /// App-wide reachability probe backing the offline banner (spec §0.4).
 ///
 /// `NWPathMonitor` delivers updates on a private background queue; the update
@@ -152,7 +177,7 @@ struct ContentView: View {
             // logout wipes the keychain the tunnel extension reads.
             vpnVM.onUnauthorized = { [weak vpnVM, weak authVM] in
                 vpnVM?.disconnect()
-                authVM?.logout()
+                authVM?.logoutAfterUnauthorized()
             }
             // VpnViewModel.hasSession: account calls only while signed in,
             // never on tokens a failed fresh-install clean-up left behind.
@@ -245,6 +270,8 @@ struct ContentView: View {
                message: {
                    Text(authVM.storeBillingNoticeMessage)
                })
+        // MR-3300: why the server ended the session, if it said.
+        .modifier(SignedOutNoticeAlert())
         // S1 FIX: loadServers() was previously reachable ONLY from the manual
         // refresh button, so a fresh launch showed "0 servers" and Connect
         // yielded "Select a server first". Fire on the login flip AND on cold

@@ -1,5 +1,7 @@
 package app.birdo.vpn
 
+import app.birdo.vpn.data.repository.SignedOutReason
+import app.birdo.vpn.testing.StringsXml
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -144,6 +146,68 @@ class IosRefreshWiringTest {
         // A rotation and a 401 start the backoff over.
         assertTrue("$apiClientPath: a rotation does not reset the backoff", branch(".rotated:").contains("refreshActor.reset()"))
         assertTrue("$apiClientPath: a 401 does not reset the backoff", branch(".dead:").contains("refreshActor.reset()"))
+    }
+
+    /**
+     * MR-3300: the server says why it ended a session (`error` of the
+     * refresh's 401) and the iPhone app dropped to the guest shell without a
+     * word. The reason goes from the 401 branch through `AuthViewModel` into an
+     * alert at the root, and "Sign in" opens the sheet with the same sentence.
+     * RefreshAnswerTests pins how the body is read.
+     */
+    @Test
+    fun `the reason a refresh 401 names is recorded, said after the sign-out and forgotten by a sign-in`() {
+        val dead = branch(".dead:")
+        val fenced = dead.indexOf("keychain.refreshToken == refresh")
+        val recorded = dead.indexOf("endedSessionReason.record(SignedOutReason.named(in: data))")
+        assertTrue("$apiClientPath: a 401's reason is not recorded", recorded >= 0)
+        assertTrue("$apiClientPath: the reason is recorded for a session that is not the stored one", fenced in 0 until recorded)
+        assertTrue("$apiClientPath: the reason is recorded after the throw", recorded < dead.lastIndexOf("throw APIError.unauthorized"))
+        val begin = apiClient.substringAfter("func beginSession() async {").substringBefore("\n    }\n")
+        assertTrue("$apiClientPath: a sign-in keeps the last session's reason", begin.contains("endedSessionReason.record(nil)"))
+
+        val vmPath = "iosApp/iosApp/ViewModels/AuthViewModel.swift"
+        val vm = source(vmPath)
+        fun member(signature: String): String {
+            assertTrue("$vmPath: `$signature` not found", vm.contains(signature))
+            return vm.substringAfter(signature).substringBefore("\n    }\n")
+        }
+        for ((signature, signOut) in listOf(
+            "func logoutIfUnauthorized(_ error: Error) -> Bool {" to "completeLocalLogout()",
+            "func logoutAfterUnauthorized() {" to "logout()",
+        )) {
+            val body = member(signature)
+            val out = body.indexOf(signOut)
+            assertTrue("$vmPath: `$signature` does not sign out", out >= 0)
+            assertTrue("$vmPath: `$signature` does not say why after the sign-out", body.indexOf("noteSignedOutReason()") > out)
+        }
+        assertTrue("$vmPath: the reason is not shown", member("private func noteSignedOutReason() {").contains("signedOutNotice = reason.sentence"))
+        assertTrue("$vmPath: the sheet drops the sentence", member("func requestSignIn(").contains("error = notice ?? signedOutNotice"))
+        assertTrue(
+            "$vmPath: a sign-in keeps the notice",
+            vm.substringAfter("@Published var isLoggedIn = false {").substringBefore("\n    }\n").contains("if isLoggedIn { signedOutNotice = nil }"),
+        )
+
+        val content = source("iosApp/iosApp/ContentView.swift")
+        val unauthorized = content.substringAfter("vpnVM.onUnauthorized = {").substringBefore("\n            }\n")
+        assertTrue("ContentView: a 401 of the VPN model does not say why", unauthorized.contains("authVM?.logoutAfterUnauthorized()"))
+        assertTrue("ContentView: the shell has no alert for the reason", content.contains("        .modifier(SignedOutNoticeAlert())\n"))
+        assertTrue("ContentView: SignedOutNoticeAlert not found", content.contains("struct SignedOutNoticeAlert: ViewModifier {"))
+        val alert = content.substringAfter("struct SignedOutNoticeAlert: ViewModifier {").substringBefore("\n}\n")
+        assertTrue("ContentView: the alert is not up for a notice", alert.contains("get: { authVM.signedOutNotice != nil }"))
+        assertTrue("ContentView: the alert does not say the sentence", alert.contains("Text(notice)"))
+        assertTrue("ContentView: Sign in opens the sheet without the sentence", alert.contains("authVM.requestSignIn(.generic, saying: notice)"))
+    }
+
+    /** MR-3300: one code, one sentence, on both platforms. */
+    @Test
+    fun `Android and iPhone know the same reasons and say them in the same words`() {
+        val swift = refreshAnswer.substringAfter("enum SignedOutReason: String").substringBefore("\n}\n")
+        val codes = Regex("""case (\w+) = "([a-z_]+)"""").findAll(swift).associate { it.groupValues[2] to it.groupValues[1] }
+        val sentences = Regex("""case \.(\w+):\n\s+return "([^"]+)"""").findAll(swift).associate { it.groupValues[1] to it.groupValues[2] }
+        val android = SignedOutReason.entries.associate { it.wire to StringsXml.get(it.text) }
+        assertEquals("$refreshAnswerPath: the codes", android.keys, codes.keys)
+        for ((code, sentence) in android) assertEquals(code, sentence, sentences[codes.getValue(code)])
     }
 
     /**

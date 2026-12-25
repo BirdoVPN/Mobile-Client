@@ -8,6 +8,7 @@ import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.data.repository.ApiResult
 import app.birdo.vpn.data.repository.BirdoRepository
 import app.birdo.vpn.data.repository.FailureReason
+import app.birdo.vpn.data.repository.SignedOutReason
 import app.birdo.vpn.data.auth.TokenManager
 import app.birdo.vpn.testing.StringsXml
 import io.mockk.coEvery
@@ -65,6 +66,8 @@ class AuthViewModelTest {
         // Default: no deletion on hold (read at session start, MR-2367).
         coEvery { repository.pendingDeletion() } returns ApiResult.Success(null)
         io.mockk.every { tokenManager.getDeletionHoldFiledHere() } returns null
+        // No reason named by the server (MR-3300): the plain expiry.
+        io.mockk.every { repository.signedOutReason } returns null
     }
 
     @After
@@ -141,6 +144,60 @@ class AuthViewModelTest {
         // VPN so a tunnel from that session is not left up unexplained.
         assertTrue(state.sessionExpired)
         assertEquals("Your session has expired. Sign in again.", state.error)
+    }
+
+    /**
+     * MR-3300: the server said why it ended the session, and Login says it:
+     * one sentence per reason, in the app's own words. The VPN is told as for
+     * any other dead session.
+     */
+    @Test
+    fun `a session the server ended for a reason says that reason on Login`() = runTest {
+        val sentences = mapOf(
+            SignedOutReason.SESSION_LIMIT to "You were signed out because your account signed in on another app " +
+                "and your plan's limit on signed-in apps was reached. Sign in again. If this wasn't you, set a new password.",
+            SignedOutReason.DEVICE_CONFLICT to "You were signed out because another device on your account " +
+                "kept using the free plan's connection. Sign in again. If this wasn't you, set a new password.",
+        )
+        assertEquals("a reason without a sentence here", SignedOutReason.entries.toSet(), sentences.keys)
+        for ((reason, sentence) in sentences) {
+            coEvery { repository.getProfile() } returns ApiResult.Success(profile)
+            viewModel = createViewModel()
+            assertNull(viewModel.uiState.value.error)
+            io.mockk.every { repository.signedOutReason } returns reason
+
+            viewModel.onSessionExpired()
+
+            val state = viewModel.uiState.value
+            assertFalse(state.isLoggedIn)
+            assertTrue(state.sessionExpired)
+            assertEquals(sentence, state.error)
+            io.mockk.every { repository.signedOutReason } returns null
+        }
+    }
+
+    /**
+     * MR-3300: the VPN heartbeat's refresh can get the 401 while no screen
+     * exists. The tokens are gone by the time the app is opened, so nothing
+     * expires any more: Login still says why. Without a reason it stays the
+     * plain sign-in screen, and an unsaved account number goes first.
+     */
+    @Test
+    fun `a reason met with no screen open is on Login when the app opens`() = runTest {
+        io.mockk.every { tokenManager.isLoggedIn() } returns false
+        io.mockk.every { repository.signedOutReason } returns SignedOutReason.SESSION_LIMIT
+
+        val state = createViewModel().uiState.value
+        assertFalse(state.isLoggedIn)
+        assertFalse(state.sessionExpired)
+        assertEquals(StringsXml.text("error_signed_out_session_limit"), state.error)
+
+        io.mockk.every { tokenManager.getPendingAnonymousId() } returns "123456789012345678901234"
+        assertNull(createViewModel().uiState.value.error)
+
+        io.mockk.every { tokenManager.getPendingAnonymousId() } returns null
+        io.mockk.every { repository.signedOutReason } returns null
+        assertNull(createViewModel().uiState.value.error)
     }
 
     /**
