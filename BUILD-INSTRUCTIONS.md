@@ -16,8 +16,9 @@ We do **not** claim bit-for-bit reproducible release artefacts today. What you c
   iOS/macOS: the unsigned build products). Each Android release publishes their
   SHA-256 in `UNSIGNED-SHA256SUMS.txt`, next to `BUILDINFO.txt` (the runner image and
   toolchain); see [Expected outputs](#expected-outputs).
-- Rebuild the Rust engine `librosenpass_jni.so` and compare it bit for bit with the
-  published lines: [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare).
+- Rebuild the native engines (`librosenpass_jni.so` and `libxray.so`) and compare them bit
+  for bit with the published lines:
+  [Rebuild the native engines and compare](#rebuild-the-native-engines-and-compare).
 - Check the native engines against the hashes in the repository.
 
 The reasons a byte-for-byte match is not expected are in
@@ -159,10 +160,10 @@ App Signing key.
    Google Play's re-signed, split APKs are not comparable to your build at all; compare
    the AAB.
 
-### Rebuild the native engine and compare
+### Rebuild the native engines and compare
 
-`librosenpass_jni.so` holds no secret, so it is the Android bit-for-bit target. Its
-release lines are `android/jniLibs/<abi>/librosenpass_jni.so` in the release's
+`librosenpass_jni.so` and `libxray.so` hold no secret, so they are the Android bit-for-bit
+targets. Their release lines are the eight `android/jniLibs/<abi>/...` lines in the release's
 `UNSIGNED-SHA256SUMS.txt`. For a commit pushed to `main`, the same lines are in the
 artifact `unsigned-sums-reference-android` of Android CI's R8 job. That artifact uses
 the label `reference-android` and also lists AGP's stripped copies under `stripped/`.
@@ -183,12 +184,13 @@ sdkmanager --install "ndk;$(cat native/ndk-version.txt)"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(cat native/ndk-version.txt)"
 export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
 ROSENPASS_ISA_GATE_REQUIRED=1 bash native/build.sh release
+bash scripts/provision_xray_engines.sh              # needs Go 1.25.14 on PATH
 args=()
-for so in app/src/main/jniLibs/*/librosenpass_jni.so; do
+for so in app/src/main/jniLibs/*/*.so; do
   args+=("jniLibs/${so#app/src/main/jniLibs/}=$so")
 done
 python3 scripts/unsigned_payload_sums.py sums android mine.txt "${args[@]}"
-grep -E '  android/jniLibs/[^/]+/librosenpass_jni\.so$' UNSIGNED-SHA256SUMS.txt | diff - mine.txt && echo MATCH
+grep '  android/jniLibs/' UNSIGNED-SHA256SUMS.txt | diff - mine.txt && echo MATCH
 ```
 
 To compare against the CI artifact, use the label `reference-android` in the last two
@@ -309,10 +311,10 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
 
 | Part | Reproducible by a third party | Why not |
 |---|---|---|
-| `librosenpass_jni.so` (Android) | Yes, bit for bit: the target of [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare). The first third-party rebuild is still to be recorded (MR-2359) | Only a toolchain that differs from the pins |
+| `librosenpass_jni.so` (Android) | Yes, bit for bit: [rebuilt and matched](#android-native-engines) (MR-2359) | Only a toolchain that differs from the pins |
 | `BirdoPQNative` (iOS, macOS) | Expected; see the Mac measurement below | Embedded paths (the Apple build does not remap them), linker versions |
 | `libxray.so` arm64-v8a, x86_64 | Yes at the input level: the upstream zip hash is pinned | Upstream's own build |
-| `libxray.so` armeabi-v7a, x86 | Built from the pinned commit with the pinned NDK clang and Go 1.25.14, `-trimpath -buildid=`. Their lines are published, but no rebuild has matched them yet | The cgo objects from the NDK clang (not measured) |
+| `libxray.so` armeabi-v7a, x86 | Yes, bit for bit: [rebuilt and matched](#android-native-engines) (MR-2359). Built from the pinned commit with the pinned NDK clang and Go 1.25.14, `-trimpath -buildid=` | Only a toolchain that differs from the pins |
 | Android APK, AAB | Content after removing the signature, modulo the sources of non-determinism below | R8, resource ordering, signature |
 | Play-served APKs | No | Play App Signing |
 | iOS / macOS App Store binary | No | Apple signs and re-processes it |
@@ -351,7 +353,7 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   | `android/aab/<entry>` | every AAB entry except the jarsigner files (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`, `*.DSA`, `*.EC`) | **Not yet** (R8) |
   | `android/jniLibs/<abi>/librosenpass_jni.so` | the Rust engine as `native/build.sh` wrote it, before AGP strips it | Yes, bit for bit |
   | `android/jniLibs/{arm64-v8a,x86_64}/libxray.so` | the upstream release binary, pinned by its zip hash | Yes (upstream's bytes) |
-  | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | **Not yet**: no rebuild has matched them |
+  | `android/jniLibs/{armeabi-v7a,x86}/libxray.so` | built from the pinned commit with cgo | Yes, bit for bit |
 
   Next to it, `BUILDINFO.txt` records:
   - the runner image, the commit, the run that built it (`ci_ref`: event and ref) and
@@ -360,10 +362,13 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   - the NDK revision; the build-tools and platform that `app/build.gradle.kts` names
     (`buildToolsVersion`, `compileSdk`, `compileSdkMinor`), with their revisions;
   - rustc, cargo-ndk and Go;
-  - `not_expected_to_match_yet`: the lines marked "Not yet" above, as `fnmatch`
-    patterns over the names in the sums file, and `not_expected_to_match_yet_why`.
+  - `not_expected_to_match_yet`: the lines marked "Not yet" above and two
+    `stripped/` lines that only Android CI's list has, as `fnmatch` patterns over the names
+    in the sums file, and `not_expected_to_match_yet_why`.
     A line no pattern matches is a rebuild target. A pattern comes out only with a
-    recorded rebuild that matched it.
+    recorded rebuild that matched it. The `BUILDINFO.txt` of `android-v1.4.41`, and of any
+    later release built before the rebuild below was recorded, still names the two
+    `libxray.so` that are built from source.
 
   Both are written by one call of `scripts/unsigned_payload_sums.py both`: `BUILDINFO.txt`
   first, then the sums. That step is best-effort. If it fails, the release has neither
@@ -372,14 +377,37 @@ sandbox). The steps are the iOS ones with these changes (copy the exact lines fr
   `reference-android` and holds the `jniLibs/` lines, AGP's `stripped/` copies, and
   build info. Only an artifact from a push to `main` is a reference. On a pull request
   the job builds a temporary merge commit with the pull request's own code: see
-  [Rebuild the native engine and compare](#rebuild-the-native-engine-and-compare).
+  [Rebuild the native engines and compare](#rebuild-the-native-engines-and-compare).
 - iOS: `SHA256SUMS-ios.txt` (+ `.sigstore`) beside the unsigned `.ipa`.
 
 ## Verification of this page
 
-The Rust crate below was rebuilt on a Mac; see the result.
+The Android native engines and one Rust crate for Apple were rebuilt outside CI; see the results.
 
-### Verification result
+### Android native engines
+
+`android-v1.4.41` (commit `b09486e0dfd446dcc5cb703398abde3c188f3048`), rebuilt on 24 December 2026 on Ubuntu 24.04
+x86-64, a machine of our own, outside CI, by the steps in
+[Rebuild the native engines and compare](#rebuild-the-native-engines-and-compare), in a checkout and with a
+`CARGO_HOME` at other paths than CI's. The NDK, Rust 1.96.0, cargo-ndk 4.1.2 and Go 1.25.14 came from
+their publishers and were checked against pinned hashes. Every line equals the release's published
+`UNSIGNED-SHA256SUMS.txt`:
+
+| File | SHA-256, published and rebuilt |
+|---|---|
+| `arm64-v8a/librosenpass_jni.so` | `2340fab8bd23d1d8260e18573746d986557c41723239316a7463d48ba4ac29a9` |
+| `armeabi-v7a/librosenpass_jni.so` | `52539dc4aa6901e291f893b76bb952967dae5f039ce82e52010088171116bde9` |
+| `x86/librosenpass_jni.so` | `def168b9154da58c22950b066e6f2445fa3fc079dd7814045227d71eca147c69` |
+| `x86_64/librosenpass_jni.so` | `cb5be4207e0e898ef683a42f63afa06c6d457e89383eb420ab790af0939486ff` |
+| `arm64-v8a/libxray.so` | `d3dab5cf776d8619cea6f5317027c2a59004602cffb195dd9acb067038171287` |
+| `armeabi-v7a/libxray.so` | `a25cf0f79f3fd4880faa7ee8f5487b190f4e69669f818896d24799dc5d03d69f` |
+| `x86/libxray.so` | `8af9a8e6f882fe60b541558719cc19bda5aff7d98961261564703a9d0f7e87e9` |
+| `x86_64/libxray.so` | `9f65dfead7efe30cd3e0cc69a892caff2195c1cc01d767be6c8ed3457f67b31a` |
+
+All 8 are identical. The two 64-bit `libxray.so` are the upstream release binaries; the other six
+were compiled.
+
+### Apple post-quantum crate
 
 Rust crate `native/birdo-pq-ios` (the iOS and macOS post-quantum engine) built on macOS 26.5.2 (arm64,
 Apple M3, Xcode 26.6) with rustc 1.96.0, `cargo build --locked --release --lib` for the host target
@@ -391,16 +419,17 @@ Apple M3, Xcode 26.6) with rustc 1.96.0, `cargo build --locked --release --lib` 
 | 2 | A | `56f9cacb4efa6a85bccdeb6e83b1098f021eee6394a8ddf0a663e4acadd2f452` |
 | 3 | B (a different path, copied tree) | `56f9cacb4efa6a85bccdeb6e83b1098f021eee6394a8ddf0a663e4acadd2f452` |
 
-All identical. This is one crate for one host target on one machine. The Android `.so`, the
-other Apple targets (iOS device, simulator, x86_64), the Go `libwg-go.a`, any Xcode or Gradle
-output were **not** rebuilt for this page.
+All identical. This is one crate for one host target on one machine. The other Apple targets
+(iOS device, simulator, x86_64), the Go `libwg-go.a`, any Xcode or Gradle output were **not**
+rebuilt for this page.
 
 ## Gaps we know about
 
-- The first third-party rebuild of `librosenpass_jni.so` against the published lines
-  is still to be recorded here (MR-2359). The APK and AAB lines are published, but a
-  rebuild is not expected to match them yet (R8, and the unsigned APK
-  was never measured); `BUILDINFO.txt` names them in `not_expected_to_match_yet`.
+- The recorded rebuild of the native engines ([android-v1.4.41](#android-native-engines)) is
+  our own, on another machine. Nobody outside has reported one yet.
+- The APK and AAB lines are published, but a rebuild is not expected to match them yet
+  (R8, and the unsigned APK was never measured); `BUILDINFO.txt` names them in
+  `not_expected_to_match_yet`.
 - Runner images and the SDK platform package revision are never pinned, only
   recorded in `BUILDINFO.txt`.
 - There is no path remapping in the Apple Rust and Go builds, or in `native/build.ps1`
