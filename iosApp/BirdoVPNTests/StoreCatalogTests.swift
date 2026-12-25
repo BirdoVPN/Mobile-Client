@@ -513,8 +513,11 @@ final class PendingPurchaseResumeTests: XCTestCase {
                        "on the Birdo website")
     }
 
-    func testThePlanUnknownNoticeSaysToTapAgain() {
+    /// The banner stands on the subscription screen, where Subscribe may be
+    /// gone too (`PurchaseOffer.planUnreadable`): it names no button.
+    func testThePlanUnknownNoticeSaysThatNothingWasCharged() {
         let text = PendingPurchaseResume.notice(for: .planUnknown, source: nil, liveSources: nil)
-        XCTAssertTrue(text?.contains("tap Subscribe again") == true, String(describing: text))
+        XCTAssertEqual(text, "Birdo could not read your plan, so the App Store purchase was not started. "
+            + "Nothing was charged. Check your connection and try again.")
     }
 }
