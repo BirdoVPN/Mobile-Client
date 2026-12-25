@@ -56,7 +56,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Tag name for the draft release (e.g. android-v0.1.0). If empty, uses run id.'
+        description: 'Tag name for the draft release: android-v and the version in version.properties. Empty for a test build (uses run id).'
         required: false
         default: ''
       play_track:
@@ -95,7 +95,8 @@ jobs:
   # MA-MAC-002). A pushed android-v* tag, or a dispatch, used to sign and publish from ANY commit.
   # This job fails the run unless the commit being released is an ancestor of
   # origin/main, BEFORE any job that builds, signs or uploads starts: lint, test, native, pq-cpu-proof and release (draft-release, xray-source-release and play-upload need release)
-  # `needs` it. Runs that do not release (a push to main) pass
+  # `needs` it. It also fails if the tag does not name the version in this commit's
+  # version.properties, which is what the builds use (MR-3159). Runs that do not release (a push to main) pass
   # through it with the check skipped, so they work as before. The tag ruleset
   # (mac-v*) and environment reviewers are owner settings, not this file.
   # ══════════════════════════════════════════════════════════════════════
@@ -115,6 +116,12 @@ jobs:
       - name: Require the released commit to be an ancestor of origin/main
         if: startsWith(github.ref, 'refs/tags/android-v') || github.event_name == 'workflow_dispatch'
         run: bash .github/scripts/require-tag-on-main.sh "$GITHUB_SHA"
+
+      - name: Require the tag to name the version of this commit
+        if: startsWith(github.ref, 'refs/tags/android-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: bash .github/scripts/require-tag-matches-version.sh android-v
 
   # -- Release gates ----------------------------------------------------------
   # Nothing is published unless lint, the unit tests, the native crate gates and

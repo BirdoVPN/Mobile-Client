@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951)
-and the two uploads to Apple (MR-3152).
+the two uploads to Apple (MR-3152) and the version in the tag (MR-3159).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
@@ -225,6 +225,42 @@ class GuardTest(unittest.TestCase):
                 with self.subTest(rel=rel, why=why):
                     self.write(rel, text.replace(tag_arm, new))
                     self.refused("must run only if `(github.event_name == 'push' && startsWith(github.ref, ")
+            self.write(rel, text)
+
+    def test_a_tag_that_need_not_name_its_version(self) -> None:
+        for name, prefix, other in (("android.yml", "android-v", "mac-v"), ("ios.yml", "android-v", "mac-v"),
+                                    ("macos.yml", "mac-v", "android-v")):
+            rel = f".github/workflows/{name}"
+            text = read(os.path.join(ROOT, rel))
+            found = re.search(r"^      - name: Require the tag to name the version of this commit\n(?:        .*\n)+", text, re.M)
+            self.assertIsNotNone(found, rel)
+            step = found.group(0)
+            call = f"        run: bash .github/scripts/require-tag-matches-version.sh {prefix}\n"
+            by_hand = " || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')"
+            for why, new in (("no step", ""),
+                             ("the step commented out", re.sub(r"^", "#", step.rstrip("\n"), flags=re.M) + "\n"),
+                             ("a step that may fail", step + "        continue-on-error: true\n"),
+                             ("the call cannot fail", step.replace(call, call.rstrip("\n") + " || true\n")),
+                             ("another program's prefix", step.replace(call, call.replace(prefix, other))),
+                             ("another program's tags", step.replace(f"refs/tags/{prefix}", f"refs/tags/{other}")),
+                             ("a run by hand is not checked", step.replace(by_hand, "")),
+                             ("the typed-in tag is not passed on", step.replace("          RELEASE_TAG: ", "          TAG: "))):
+                if new == step:
+                    self.assertEqual(name, "macos.yml", why)  # it has no release_tag input
+                    continue
+                with self.subTest(rel=rel, why=why):
+                    self.write(rel, text.replace(step, new))
+                    self.refused(f"{name}: job tag-on-main must have this step, unchanged:")
+            with self.subTest(rel=rel, why="the step in another job"):
+                head = "\n  tag-on-main:\n"
+                self.assertEqual(text.count(head), 1)
+                self.write(rel, text.replace(head, "\n  another-job:\n"))
+                self.refused(f"{name}: job tag-on-main must have this step, unchanged:")
+            for line in ("    if: github.event_name == 'push'\n", "    continue-on-error: true\n"):
+                with self.subTest(rel=rel, why=line.strip()):
+                    self.write(rel, text.replace("    name: Release commit must be on main\n",
+                                                 "    name: Release commit must be on main\n" + line))
+                    self.refused(f"{name}: job tag-on-main must always run")
             self.write(rel, text)
 
     def in_other_files(self, step: str):
