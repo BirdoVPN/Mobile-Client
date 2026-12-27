@@ -255,6 +255,21 @@ class BirdoRepository @Inject constructor(
      */
     private val sessionGeneration = AtomicLong(0)
 
+    /** Counts the sign-ins stored ([storeSignInTokens]), under [sessionLock]. */
+    private val signIns = AtomicLong(0)
+
+    /**
+     * Which session is stored: a clear moves [generation], a sign-in moves
+     * [signIns]. A token refresh moves neither, whoever asked for it.
+     */
+    private data class SessionStamp(val generation: Long, val signIns: Long)
+
+    private fun sessionStamp(): SessionStamp =
+        synchronized(sessionLock) { SessionStamp(sessionGeneration.get(), signIns.get()) }
+
+    /** Whether a sign-in was stored after [started]. A sign-out alone is not one. */
+    private fun signedInSince(started: SessionStamp): Boolean = signIns.get() != started.signIns
+
     private val _accountErasures = MutableStateFlow(0L)
 
     /**
@@ -274,10 +289,15 @@ class BirdoRepository @Inject constructor(
      * signed in (review of #463). BirdoRepositoryTest pins that each sign-in path holds
      * the lock while it writes. A new session owes nothing to a hold the last
      * one earned ([forgetRefreshState], L1), with or without a sign-out first.
+     *
+     * [onlyIn]: store nothing unless that session is still the one here. A
+     * number change renews its own session, never one that came after it.
      */
-    private fun storeSignInTokens(accessToken: String, refreshToken: String) {
+    private fun storeSignInTokens(accessToken: String, refreshToken: String, onlyIn: SessionStamp? = null) {
         synchronized(sessionLock) {
+            if (onlyIn != null && sessionStamp() != onlyIn) return
             tokenManager.setTokens(accessToken, refreshToken)
+            signIns.incrementAndGet()
             forgetRefreshState()
             // MR-2613 (D-2): the next sign-in is what ends a sign-out's latch.
             signingOut = false
@@ -548,6 +568,18 @@ class BirdoRepository @Inject constructor(
         // not wait on the lock behind a refresh on the wire either.
         if (signingOut) return RefreshOutcome.TRANSIENT
         return refreshScope.async { lockedRefresh(staleAccessToken, caller) }.await()
+    }
+
+    /**
+     * [refreshToken] for a request that belongs to ONE session: a deletion or
+     * its hold, a number change, a purchase, a voucher. SUCCESS, the word to
+     * send it again, only while the session is still the one it [started] in.
+     * After a sign-out or another sign-in it is TRANSIENT: the caller reports
+     * a temporary failure and nothing is sent again (MR-3373).
+     */
+    private suspend fun refreshInSession(started: SessionStamp, staleAccessToken: String?): RefreshOutcome {
+        val outcome = refreshToken(staleAccessToken)
+        return if (outcome == RefreshOutcome.SUCCESS && sessionStamp() != started) RefreshOutcome.TRANSIENT else outcome
     }
 
     private suspend fun lockedRefresh(staleAccessToken: String?, caller: Job?): RefreshOutcome = refreshMutex.withLock {
@@ -1075,13 +1107,16 @@ class BirdoRepository @Inject constructor(
      */
     private suspend fun sendDeletion(request: DeleteAccountRequest): DeletionAnswer {
         val isHold = request.stepUpMethod == DeletionHoldWire.METHOD_HOLD
-        val response = when (val sent = send { api.deleteAccount(request, AroundTunnel) }) {
+        val started = sessionStamp()
+        val response = when (val sent = send(sameSession = true) { api.deleteAccount(request, AroundTunnel) }) {
             is Sent.Failed -> return DeletionAnswer.Refused(sent.error)
             is Sent.Answered -> sent.response
         }
         if (response.isSuccessful) {
             val body = response.body()
             if (DeletionHoldWire.isHoldAnswer(response.code(), body)) {
+                // The hold of an earlier session is not shown in this one.
+                if (signedInSince(started)) return DeletionAnswer.Refused(errors.temporarilyUnavailable())
                 val held = DeletionHoldWire.holdOf(body?.stepUp)
                     ?: return DeletionAnswer.Refused(errors.unexpected().copy(code = response.code()))
                 return DeletionAnswer.Held(DeletionHoldResult.Held(held, alreadyPending = false))
@@ -1090,7 +1125,7 @@ class BirdoRepository @Inject constructor(
             // erasure, so `{}`, an empty or an odd 2xx assumes nothing.
             if (isHold) return DeletionAnswer.Refused(errors.unexpected().copy(code = response.code()))
             body ?: return DeletionAnswer.Refused(errors.unexpected())
-            clearAfterErasure()
+            if (!clearAfterErasure(started)) return DeletionAnswer.Refused(errors.temporarilyUnavailable())
             return DeletionAnswer.Deleted(body)
         }
         val raw = runCatching { response.errorBody()?.string() }.getOrNull()
@@ -1123,14 +1158,19 @@ class BirdoRepository @Inject constructor(
      * What a CONFIRMED deletion (a 2xx erasure answer) clears. Never run from
      * an inference such as a session dying after a hold's applyAfter (review
      * of #616): that hold may have been cancelled elsewhere.
+     *
+     * False, clearing nothing, when somebody has signed in since the request
+     * [started]: what is stored then belongs to that session (MR-3373). After
+     * a sign-out alone it still clears, the device identity included.
      */
-    private fun clearAfterErasure() {
+    private fun clearAfterErasure(started: SessionStamp): Boolean {
         // Clear local state — account no longer exists on the server.
         // Bump the generation to fence any in-flight refresh (finding #6),
         // and invalidate BOTH caches so the next account on this device can
         // never briefly read the deleted account's plan (finding #15) — the
         // server cache was already cleared, the subscription cache was not.
         synchronized(sessionLock) {
+            if (signedInSince(started)) return false
             sessionGeneration.incrementAndGet()
             tokenManager.clearAll()
             forgetRefreshState()
@@ -1151,6 +1191,7 @@ class BirdoRepository @Inject constructor(
         forgetPostQuantumKeypair()
         // Last, once the credentials are gone: the session ends now (MR-2338).
         _accountErasures.update { it + 1 }
+        return true
     }
 
     /**
@@ -1221,8 +1262,12 @@ class BirdoRepository @Inject constructor(
      * route used to hand-roll their own, and the copies drifted: one reported
      * a failed retry after a SUCCESSFUL refresh as "Session expired" (A2-038),
      * the other skipped the refresh altogether (A2-027).
+     *
+     * [sameSession]: retry only in the session the call started in
+     * ([refreshInSession]).
      */
-    private suspend fun <T> send(call: suspend () -> Response<T>): Sent<T> = try {
+    private suspend fun <T> send(sameSession: Boolean = false, call: suspend () -> Response<T>): Sent<T> = try {
+        val started = sessionStamp()
         // The token THIS request carries, so a refresh can tell whether another
         // caller already answered our 401 (see refreshToken's single-flight).
         val presented = tokenManager.getAccessToken()
@@ -1230,7 +1275,7 @@ class BirdoRepository @Inject constructor(
         if (response.code() != 401) {
             Sent.Answered(response)
         } else {
-            when (refreshToken(presented)) {
+            when (if (sameSession) refreshInSession(started, presented) else refreshToken(presented)) {
                 // The session is demonstrably valid now, so whatever the retry
                 // answers is reported with ITS status. Hard-coding a 401 here
                 // made checkSession() sign users out of a good session over a
@@ -1261,7 +1306,7 @@ class BirdoRepository @Inject constructor(
         @StringRes fallback: Int,
         context: ErrorContext = ErrorContext.GENERAL,
         call: suspend () -> Response<T>,
-    ): ApiResult<T> = when (val sent = send(call)) {
+    ): ApiResult<T> = when (val sent = send(call = call)) {
         is Sent.Failed -> sent.error
         is Sent.Answered -> {
             val response = sent.response
@@ -1280,7 +1325,7 @@ class BirdoRepository @Inject constructor(
     private suspend fun withAutoRefreshNoBody(
         @StringRes fallback: Int,
         call: suspend () -> Response<Unit>,
-    ): ApiResult<Unit> = when (val sent = send(call)) {
+    ): ApiResult<Unit> = when (val sent = send(call = call)) {
         is Sent.Failed -> sent.error
         is Sent.Answered ->
             if (sent.response.isSuccessful) ApiResult.Success(Unit)
@@ -1385,7 +1430,7 @@ class BirdoRepository @Inject constructor(
      * error" on every retry until some other screen happened to refresh.
      */
     suspend fun redeemVoucher(code: String): ApiResult<RedeemVoucherResponse> =
-        when (val sent = send { api.redeemVoucher(RedeemVoucherRequest(code = code)) }) {
+        when (val sent = send(sameSession = true) { api.redeemVoucher(RedeemVoucherRequest(code = code)) }) {
             is Sent.Failed -> sent.error
             is Sent.Answered -> {
                 val response = sent.response
@@ -1736,7 +1781,8 @@ class BirdoRepository @Inject constructor(
         twoFactorCode: String?,
     ): RotationResult<RotatePrepareResponse> {
         val body = RotatePrepareRequest(currentNumber, password?.takeIf { it.isNotEmpty() }, twoFactorCode?.takeIf { it.isNotEmpty() })
-        return sendRotationCall(tokenManager.getAccessToken(), { refreshToken(it) }) { api.rotateNumberPrepare(body) }
+        val started = sessionStamp()
+        return sendRotationCall(tokenManager.getAccessToken(), { refreshInSession(started, it) }) { api.rotateNumberPrepare(body) }
     }
 
     /** On success the response's fresh tokens are stored here, like a sign-in's. */
@@ -1751,7 +1797,8 @@ class BirdoRepository @Inject constructor(
             platformVersion = device.platformVersion,
             appVersion = device.appVersion,
         )
-        return when (val r = sendRotationCall(tokenManager.getAccessToken(), { refreshToken(it) }) { api.rotateNumberConfirm(body) }) {
+        val started = sessionStamp()
+        return when (val r = sendRotationCall(tokenManager.getAccessToken(), { refreshInSession(started, it) }) { api.rotateNumberConfirm(body) }) {
             is RotationResult.Refused -> r
             is RotationResult.Ok -> {
                 val tokens = r.data.tokens
@@ -1760,7 +1807,7 @@ class BirdoRepository @Inject constructor(
                     // the flow keeps the number and the user can retry.
                     RotationResult.Refused(RotationFailure.NETWORK)
                 } else {
-                    storeSignInTokens(tokens.accessToken, tokens.refreshToken)
+                    storeSignInTokens(tokens.accessToken, tokens.refreshToken, onlyIn = started)
                     RotationResult.Ok(Unit)
                 }
             }
@@ -1806,6 +1853,7 @@ class BirdoRepository @Inject constructor(
     suspend fun linkGooglePurchase(purchaseToken: String, origin: StoreLinkOrigin): StoreLinkOutcome {
         val body = GooglePlayLinkRequest(purchaseToken = purchaseToken, origin = origin.wire)
         return try {
+            val started = sessionStamp()
             val presented = tokenManager.getAccessToken()
             val (first, parsed) = postGoogleLink(body)
             if (first.isSuccessful) {
@@ -1815,7 +1863,7 @@ class BirdoRepository @Inject constructor(
 
             // ONLY an UNCODED 401 is a session problem. See the doc comment.
             if (first.code() == 401 && parsed.code == null) {
-                return when (refreshToken(presented)) {
+                return when (refreshInSession(started, presented)) {
                     RefreshOutcome.SUCCESS -> {
                         val (retry, retryParsed) = postGoogleLink(body)
                         if (retry.isSuccessful) {
