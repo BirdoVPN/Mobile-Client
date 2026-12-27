@@ -118,7 +118,8 @@ object AroundTunnel
  * for "tunnel" calls long after the tunnel came up (and the reverse into a dead
  * tunnel). Each client has its own pool. On a change of path the pool that is
  * no longer used drops its idle connections, so nothing is left open around the
- * tunnel, or inside one that is going away.
+ * tunnel, or inside one that is going away. A connection that still carries a
+ * call is not idle; the bypass client's are dropped when its last call ends.
  *
  * The bypass client's lookups open connections of their own, to the DoH
  * provider ([DohResolver], its bootstrap client's pool), and those are
@@ -137,6 +138,13 @@ class RoutingCallFactory(
 
     @Volatile private var lastBypass: Boolean? = null
 
+    init {
+        // evictAll() skips a connection that still carries a call. Without this,
+        // one whose call ends after the change of path would stay in the pool
+        // until OkHttp's keep-alive of five minutes is over.
+        bypass.dispatcher.idleCallback = Runnable { if (!useBypass()) dropAroundTunnel() }
+    }
+
     override fun newCall(request: Request): Call {
         // Tagged [AroundTunnel]: the bypass client whatever the path. It is
         // recorded as a bypass use, nothing more: the next ordinary call on
@@ -152,10 +160,14 @@ class RoutingCallFactory(
             if (bypassNow) {
                 tunnel.connectionPool.evictAll()
             } else {
-                bypass.connectionPool.evictAll()
-                alsoAroundTunnel.forEach { it.evictAll() }
+                dropAroundTunnel()
             }
         }
         return (if (bypassNow) bypass else tunnel).newCall(request)
+    }
+
+    private fun dropAroundTunnel() {
+        bypass.connectionPool.evictAll()
+        alsoAroundTunnel.forEach { it.evictAll() }
     }
 }
