@@ -15,6 +15,7 @@ import io.mockk.verify
 import kotlinx.coroutines.test.runTest
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -75,6 +76,7 @@ class AroundTunnelWiringTest {
             call(answer(), if (record === bypassRequests) bypassStatus else 200)
         }
         every { connectionPool } returns mockk(relaxed = true)
+        every { dispatcher } returns Dispatcher()
     }
 
     private val api: BirdoApi = Retrofit.Builder()
