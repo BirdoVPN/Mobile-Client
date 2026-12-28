@@ -452,13 +452,13 @@ struct ServerListView: View {
                     // the disclosure — accepting loads the list at once.
                     VStack(spacing: 0) {
                         ServersEmptyState(
-                            title: "Locations load after you accept the privacy notice",
+                            title: "Locations load after you agree to the Terms of Service",
                             description: "The list comes from Birdo's servers, and the app asks "
                                 + "them for nothing until you accept.",
                             showRetry: false,
                             onRetry: {}
                         )
-                        PrimaryButton("Review the privacy notice", variant: .secondary, height: 48) {
+                        PrimaryButton("Review the terms and privacy policy", variant: .secondary, height: 48) {
                             authVM.requestSignIn(.servers)
                         }
                         .frame(maxWidth: 280)
