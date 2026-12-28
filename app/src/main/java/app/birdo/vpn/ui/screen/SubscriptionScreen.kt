@@ -377,8 +377,10 @@ fun SubscriptionScreen(
                     // offer resolved; in a non-Play build the CTA is the
                     // web-billing link it has always been.
                     showManageButton = !isPlayBuild,
-                    showPurchaseButton = isPlayBuild && playPrice != null && !isCurrent &&
-                        !purchaseManagedElsewhere,
+                    // And only once the plan is known: until /vpn/stats has answered,
+                    // the account may be one that pays somewhere else.
+                    showPurchaseButton = isPlayBuild && currentSubscription != null && playPrice != null &&
+                        !isCurrent && !purchaseManagedElsewhere,
                     isChangingPlan = currentSubscription?.plan?.equals("RECON", true) == false,
                     onSelect = { onSelectPlan(plan.id, billingPeriod) },
                 )

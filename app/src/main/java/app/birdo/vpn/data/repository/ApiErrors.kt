@@ -44,6 +44,8 @@ enum class FailureReason {
     UPDATE_REQUIRED,
     /** The plan's device cap is reached. */
     DEVICE_LIMIT,
+    /** Buying in a store: a subscription bought somewhere else still renews, so a second one would bill twice. */
+    SUBSCRIBED_ELSEWHERE,
     /** 5xx, or a refresh that could not reach a verdict. The session is intact. */
     SERVER_UNAVAILABLE,
     /** Sign-in: the credentials were wrong. Delete: the confirmation password was wrong. */
@@ -189,6 +191,9 @@ class ApiErrorMapper(private val strings: StringLookup) {
             isEmailNotVerified(status, envelope, context) ->
                 FailureReason.REFUSED to
                     (server ?: strings.get(R.string.error_email_not_verified))
+            // The code decides; the server's own sentence can name the website.
+            status == 409 && envelope?.code?.endsWith(CODE_SUBSCRIPTION_ACTIVE) == true ->
+                FailureReason.SUBSCRIBED_ELSEWHERE.withText()
             else -> when (context) {
                 ErrorContext.SIGN_IN, ErrorContext.ANONYMOUS_SIGN_IN ->
                     signIn(status, server, anonymous = context == ErrorContext.ANONYMOUS_SIGN_IN)
@@ -440,6 +445,7 @@ class ApiErrorMapper(private val strings: StringLookup) {
             FailureReason.RATE_LIMITED -> R.string.error_rate_limited
             FailureReason.UPDATE_REQUIRED -> R.string.error_update_required
             FailureReason.DEVICE_LIMIT -> R.string.error_device_limit
+            FailureReason.SUBSCRIBED_ELSEWHERE -> R.string.subscription_managed_elsewhere
             FailureReason.SERVER_UNAVAILABLE -> R.string.error_server_unavailable
             FailureReason.INVALID_CREDENTIALS -> R.string.error_invalid_credentials
             FailureReason.ACCOUNT_LOCKED -> R.string.error_account_locked
@@ -463,6 +469,12 @@ class ApiErrorMapper(private val strings: StringLookup) {
 
         /** `details.code` of the 403 a sign-in on a never-verified e-mail account gets (MR-2210). */
         private const val CODE_EMAIL_NOT_VERIFIED = "email_not_verified"
+
+        /**
+         * How `details.code` ends in the 409 that `/purchase-token` answers while another subscription renews: WEB_ for one
+         * bought on the website, STORE_ for one from the other app store (birdo-web's store-entitlement.writer.ts).
+         */
+        private const val CODE_SUBSCRIPTION_ACTIVE = "_SUBSCRIPTION_ACTIVE"
         private const val REGISTRATION_REFUSAL_MAX_LENGTH = 500
 
         /** The longest `account_restricted` message shown whole (the server's is about 454). */

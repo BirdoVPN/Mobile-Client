@@ -321,6 +321,8 @@
     <string name="subscription_restore">Restore purchases</string>
     <string name="subscription_retry">Try again</string>
     <string name="subscription_loading_prices">Loading subscription prices…</string>
+    <string name="subscription_checking_plan">Checking your plan…</string>
+    <string name="subscription_plan_not_read">Birdo could not read your plan, so nothing can be bought here right now.</string>
     <string name="subscription_play_manage">Manage or cancel your subscription in the Google Play Store.</string>
     <!-- A-9 / A-16: shown instead of purchase buttons when the account's paid
          plan was bought outside Google Play. Names no other purchase route:
