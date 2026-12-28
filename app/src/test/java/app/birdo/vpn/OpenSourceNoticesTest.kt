@@ -297,7 +297,6 @@ class OpenSourceNoticesTest {
             "Permission is hereby granted, free of charge", // MIT
             "Redistribution and use in source and binary forms", // BSD 3-Clause
             "Copyright (C) 2017-2025 WireGuard LLC",
-            "Copyright (c) 2019 Sentry",
         ).forEach { assertTrue("the notices lost: $it", it in notices) }
     }
 

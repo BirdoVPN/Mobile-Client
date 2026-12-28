@@ -9,10 +9,8 @@ import java.io.File
  * The app sends no crash or error reports (owner decision, December 2026).
  *
  * Up to 1.4.41 it could send them to Sentry, for users who switched them on.
- * The reporter is out of the code, and no build knows an address for it. The
- * library itself is still in the APK until the next pull request, and that is
- * the one exception written down here: one line in the build file, and the three
- * manifest entries that keep it from starting on its own.
+ * The reporter is out of the code, no build knows an address for it, and the
+ * library is out of the build.
  *
  * `FaultReporterTest` holds the other half: the class that the failure paths
  * call cannot reach the network or a file.
@@ -79,28 +77,50 @@ class CrashReporterOffTest {
     }
 
     /**
-     * The library brings three ContentProviders, and Android runs them BEFORE
-     * Application.onCreate: one starts it, one measures the start, one can load
-     * its native half. Once the library is gone, both halves of this test change
-     * together: no line in the build file, no line in the manifest.
+     * The lock file names every library of every classpath, also the ones that
+     * only come along with another one. So a second library that brings the
+     * crash reporter back shows here, not only a line in our own build file.
+     * `com.abovevacant` is a small library that only the reporter needed.
      */
     @Test
-    fun `while the library is in the build, the manifest keeps it from starting on its own`() {
-        val inBuild = text("app/build.gradle.kts").lines().map { it.trim() }.filter { "io.sentry" in it }
-        assertEquals("the build file names the library in more than its one line: $inBuild", 1, inBuild.size)
-        assertTrue(inBuild[0], Regex("""^implementation\("io\.sentry:sentry-android:[\d.]+"\)$""").matches(inBuild[0]))
+    fun `the library is in no classpath, no build file, no manifest, no shrinker rule and no notice`() {
+        val lock = text("app/gradle.lockfile")
+        assertTrue("the lock file does not look like one", lock.lines().count { "releaseRuntimeClasspath" in it } >= 100)
+        val modules = listOf(repoRoot) + listOf("app", "shared", "baselineprofile").map { File(repoRoot, it) }
+        val files = modules.flatMap { module ->
+            module.listFiles { f -> f.extension in setOf("kts", "lockfile", "pro", "properties") && f.name != "local.properties" }!!.toList()
+        } + filesUnder("app/src", "shared/src", "baselineprofile/src", "gradle", extensions = setOf("xml", "toml", "properties")) +
+            File(repoRoot, "app/src/main/assets/third_party_notices.txt")
+        val mustBeRead = listOf(
+            "app/build.gradle.kts", "app/gradle.lockfile", "app/proguard-rules.pro", "app/src/main/AndroidManifest.xml",
+            "app/src/main/assets/third_party_notices.txt", "build.gradle.kts", "settings.gradle.kts", "shared/build.gradle.kts",
+            "gradle/verification-metadata.xml",
+        )
+        assertEquals("files that this test no longer reads", emptyList<String>(), mustBeRead - files.map { relative(it) }.toSet())
+        assertEquals(emptyList<String>(), mentions(files, Regex("sentry|abovevacant", RegexOption.IGNORE_CASE)))
+    }
 
-        val manifest = text("app/src/main/AndroidManifest.xml")
-        for (provider in listOf("android.core.SentryInitProvider", "android.core.SentryPerformanceProvider", "ndk.SentryNdkPreloadProvider")) {
-            assertTrue(
-                "$provider is no longer removed from the merged manifest",
-                Regex("""android:name="io\.sentry\.${Regex.escape(provider)}"[^>]*tools:node="remove"""").containsMatchIn(manifest),
-            )
-        }
+    /** The tests run with the libraries of the debug app. Under whatever name it came in, its classes would be there. */
+    @Test
+    fun `the library cannot be loaded`() {
+        fun there(name: String) = runCatching { Class.forName(name, false, javaClass.classLoader) }.isSuccess
+        assertTrue("no library class can be loaded, so this proves nothing", there("okhttp3.OkHttpClient"))
+        val reporter = listOf("io.sentry.Sentry", "io.sentry.android.core.SentryAndroid", "io.sentry.android.core.SentryInitProvider")
+        assertEquals(emptyList<String>(), reporter.filter { there(it) })
+    }
+
+    /** The names of the two old settings stay in the code for one reason: to delete what an update finds. */
+    @Test
+    fun `the stored choice of an earlier version is deleted and never read`() {
+        val sources = filesUnder("app/src/main", "shared/src", extensions = setOf("kt", "java"))
         assertEquals(
-            "the manifest says more about the library than the three removals",
-            3,
-            Regex("""android:name="io\.sentry""").findAll(manifest).count(),
+            listOf(
+                "if (!prefs.contains(KEY_CRASH_REPORTS) && !prefs.contains(KEY_CRASH_REPORTS_SINCE)) return",
+                "prefs.edit { remove(KEY_CRASH_REPORTS).remove(KEY_CRASH_REPORTS_SINCE) }",
+                "private const val KEY_CRASH_REPORTS = \"crash_reports_enabled\"",
+                "private const val KEY_CRASH_REPORTS_SINCE = \"crash_reports_enabled_since\"",
+            ),
+            mentions(sources, Regex("KEY_CRASH_REPORTS|crash_reports_enabled")).map { it.substringAfter(": ") },
         )
     }
 

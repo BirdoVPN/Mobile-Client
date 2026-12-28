@@ -46,27 +46,6 @@
         tools:targetApi="35">
 
         <!--
-            The app sends no crash reports and never starts Sentry. While the
-            library is still in the APK these three removals must stay: without
-            them the library's own ContentProviders would run before
-            Application.onCreate() and could start it (CrashReporterOffTest).
-        -->
-        <provider
-            android:name="io.sentry.android.core.SentryInitProvider"
-            android:authorities="${applicationId}.SentryInitProvider"
-            tools:node="remove" />
-        <provider
-            android:name="io.sentry.android.core.SentryPerformanceProvider"
-            android:authorities="${applicationId}.SentryPerformanceProvider"
-            tools:node="remove" />
-        <!-- MissingClass: this class is in a part of the library that only the finished app gets (sentry-native-ndk), and lint does not look there. -->
-        <provider
-            android:name="io.sentry.ndk.SentryNdkPreloadProvider"
-            android:authorities="${applicationId}.SentryNdkPreloadProvider"
-            tools:ignore="MissingClass"
-            tools:node="remove" />
-
-        <!--
             MR-2379: Play Billing brings in Google's transport-runtime, whose log
             uploader runs from these two scheduler components and posts to
             firebaselogging*.googleapis.com. It resolves that host with the

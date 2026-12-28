@@ -271,8 +271,7 @@ configure<com.android.build.api.dsl.ApplicationExtension> {
             // on the duplicate. Until MR-1687 these two paths were EXCLUDED,
             // which dropped any copy of those two files and nothing else: the
             // other licence and notice files under META-INF (androidx's
-            // LICENSE.txt files, NOTICE.md, Sentry's third-party notices) were
-            // packaged either way (MR-1871).
+            // LICENSE.txt files, NOTICE.md) were packaged either way (MR-1871).
             pickFirsts += listOf("/META-INF/AL2.0", "/META-INF/LGPL2.1")
         }
         jniLibs {
@@ -1056,11 +1055,6 @@ dependencies {
     // Custom Tabs for the SSO broker (SsoLauncher): sign-in stays in this task
     // and the redirect closes the tab, instead of leaving a stray browser tab.
     implementation("androidx.browser:browser:1.10.0")
-    // The crash reporter of earlier versions. Nothing starts it and no build
-    // knows an address for it (CrashReporterOffTest): the app sends no crash
-    // reports. The library goes in the next pull request, with its manifest
-    // entries, shrinker rule, checksums and notices.
-    implementation("io.sentry:sentry-android:8.66.0")
 
     // ── Glance (Home Screen Widget) ──────────────────────────────
     implementation("androidx.glance:glance-appwidget:1.1.1")
