@@ -1,0 +1,18 @@
+THE CONNECTION
+- When a connection stops working, the app notices it sooner. It brings the connection back or tells you.
+- While it brings a connection back, the app says "Reconnecting" and not "Protected".
+- When a server cannot be reached, the app says whether your network or the server is the likely reason.
+- If you have turned off the block on traffic outside the VPN, your iPhone or iPad can send you a notification when the VPN has ended by itself.
+
+EASIER TO USE
+- Text in the whole app follows the text size that you set on your iPhone or iPad.
+- VoiceOver says when the VPN connects, disconnects or reconnects while the app is open.
+- On iPad, the window buttons no longer cover the top of a screen.
+- E-mail sign-in has a link for a forgotten password.
+- The plan card says when your plan renews, or until when you can use it.
+
+GOOD TO KNOW
+- If BirdoVPN is connected, tap Disconnect in the app before you update it. If your iPhone or iPad has no internet after an update, restart it, then open BirdoVPN.
+- While you are connected, printers and other devices at home can be reached only if Local Network Sharing is on (Settings, VPN Settings). Disconnect first, then change it.
+- If the sign-in page of a hotel or café Wi-Fi does not open, disconnect first, sign in there, then connect again.
+- If your account has no e-mail address, keep your 24-digit account number somewhere safe (Profile). The app does not keep it once you are signed out.

@@ -1,0 +1,35 @@
+BirdoVPN gives your iPhone and iPad an encrypted connection to a server that you choose. Open the app, pick a location and tap Connect.
+
+EASY TO START
+- No e-mail address needed. The app can set up an account for you and shows you a 24-digit account number. Save it: it is the only way back into that account.
+- Or sign in with Apple, Google, GitHub or your e-mail address.
+- The app says "Protected" only after the server has answered.
+
+WHAT THE APP DOES
+- WireGuard®. Every connection uses this modern VPN protocol.
+- Quantum Protection. Adds a second key to the connection, agreed with ML-KEM, a post-quantum method. It is on by default and you can turn it off. It is an extra layer, not a complete answer to future computers. With Multi-Hop it covers the way to the first server only.
+- Block traffic outside the VPN. A switch in Settings, on by default. It does not cover your carrier's own services, such as Wi-Fi Calling, or your local network if you allow it. When the app restarts the VPN, for example after you change a setting while connected, traffic can go outside the VPN for a moment. If the VPN cannot reconnect, traffic stays blocked and your device has no internet until you open the app. The app then turns the block off, and traffic leaves outside the VPN until you connect again.
+- Your own DNS servers, on every plan.
+- Local Network Sharing. Choose whether printers and other devices at home can be reached while you are connected.
+- App Lock with Face ID, Touch ID or your passcode.
+- Auto-Connect when you open the app.
+
+PLANS
+- Recon, free: 1 device, 50 GB of data a month, core locations.
+- Operative: 3 devices, all locations, no data cap.
+- Sovereign: 5 devices, all locations, no data cap, and Multi-Hop through two servers.
+Fair use applies to the paid plans. Some ports are blocked. See birdo.app/terms.
+
+YOUR DATA
+Our VPN servers do not record the sites you visit, your DNS queries or your traffic. While you are connected, our account system keeps a live record of the session: server, device, tunnel address, connect time and last check-in. It is deleted when you disconnect, or within 15 minutes of the last contact (a check-in from the app, or a sign of life from the VPN tunnel itself), and in any case after 7 days without a check-in from the app. Cloudflare carries every request to our website and our API, and keeps a log of them, with the IP address, for at least 31 days. This includes the app's requests to connect and to check in. The log does not show what you do through the VPN. Your account holds your e-mail address or account number, your plan, your devices and, on the free plan, how much data you used in the billing period. We do not sell your data, and the app has no advertising and no analytics. You can delete your account in the app, under Profile.
+
+BirdoVPN is made by Birdo Networks Ltd, a small independent company in the United Kingdom. You must be 18 or over to use it.
+
+SUBSCRIPTIONS
+Birdo Operative and Birdo Sovereign are auto-renewing subscriptions, monthly or yearly. Payment is charged to your Apple Account at confirmation of purchase. A subscription renews automatically unless auto-renew is turned off at least 24 hours before the end of the current period; your account is charged for renewal within 24 hours of the end of that period. You can manage your subscription and turn off auto-renewal in your Apple Account settings after purchase.
+
+Terms of Use (EULA): https://www.apple.com/legal/internet-services/itunes/dev/stdeula/
+Privacy Policy: https://birdo.app/privacy
+Birdo Terms of Service: https://birdo.app/terms
+
+WireGuard is a registered trademark of Jason A. Donenfeld.
