@@ -62,11 +62,16 @@ class ConsentCopyTest {
         "Our VPN servers don't record the sites you visit, your DNS queries or your traffic. " +
             "While you're connected, our account system keeps a live record of your session " +
             "(server, device, connect time). It is deleted when you disconnect and is left out " +
-            "of our nightly backups. We also count your data use per billing period."
+            "of our nightly backups. For accounts on the free plan we also count data use per billing period."
 
     private val accountHolds =
-        "Your email (or anonymous account number), plan, the devices you add, and your usage " +
-            "totals. Full list: birdo.app/privacy."
+        "Your email (or anonymous account number), plan, the devices you add, and, on the free " +
+            "plan, your usage totals. Full list: birdo.app/privacy."
+
+    /** MR-3424: the Terms are agreed to; the Privacy Policy informs. */
+    private val termsNotice =
+        "By tapping \"I Agree & Continue\" you agree to the Terms of Service and acknowledge that " +
+            "you have read the Privacy Policy."
 
     @Test
     fun `android consent items use the approved wording`() {
@@ -108,16 +113,48 @@ class ConsentCopyTest {
         assertTrue(android.contains("https://birdo.app/terms"))
         assertTrue(android.contains("https://birdo.app/privacy"))
         assertEquals("You must be 18 or over to use BirdoVPN.", androidStrings["consent_age_notice"])
-        assertTrue(
-            androidStrings["consent_terms_notice"].orEmpty()
-                .contains("accept the Terms of Service and the Privacy Policy"),
+        assertEquals(termsNotice, androidStrings["consent_terms_notice"])
+        assertEquals(
+            "To use BirdoVPN, you must agree to the Terms of Service and acknowledge that you " +
+                "have read the Privacy Policy.",
+            androidStrings["consent_required_notice"],
         )
 
         val ios = swiftLiterals(consentView)
         assertTrue(ios.contains("https://birdo.app/terms"))
         assertTrue(ios.contains("https://birdo.app/privacy"))
         assertTrue(ios.contains("You must be 18 or over to use BirdoVPN."))
-        assertTrue(ios.any { it.contains("accept the Terms of Service and the Privacy Policy") })
+        assertTrue(termsNotice in ios)
+    }
+
+    /** MR-2185: data use is counted for the free plan's limit. Said as on birdo.app/privacy, in the apps and in both stores. */
+    @Test
+    fun `only the free plan's data use is counted, in both apps and both store texts`() {
+        val texts = mapOf(
+            "Android" to androidStrings.filterKeys { it.startsWith("consent_") }.values.joinToString(" "),
+            "iOS" to swiftLiterals(consentView).joinToString(" "),
+            "Google Play" to source("store-assets/listing/en-US/full-description.txt"),
+            "F-Droid" to source("fdroid/metadata/app.birdo.vpn.yml").replace(Regex("""\s+"""), " "),
+        )
+        val sentence = "For accounts on the free plan we also count data use per billing period."
+        assertEquals("texts without the sentence", emptySet<String>(), texts.filterValues { sentence !in it }.keys)
+        val everybody = texts.filterValues { it.contains("count your data use", ignoreCase = true) }.keys
+        assertEquals("texts that say it of every account", emptySet<String>(), everybody)
+    }
+
+    @Test
+    fun `no consent text asks anybody to accept the Privacy Policy`() {
+        val accepts = Regex("""\b(accept|agree to)\b[^.]*Privacy Policy""", RegexOption.IGNORE_CASE)
+        assertTrue(accepts.containsMatchIn("you accept the Terms of Service and the Privacy Policy."))
+        val android = androidStrings.filterKeys { it.startsWith("consent_") }.values
+        val texts = (android + swiftLiterals(consentView))
+            .map { it.replace("and acknowledge that you have read the Privacy Policy", "") }
+        assertEquals(emptyList<String>(), texts.filter { accepts.containsMatchIn(it) })
+        // The iPhone's locations before the tap say what they wait for.
+        val locations = swiftLiterals("iosApp/iosApp/Views/ServerListView.swift")
+        assertTrue("Locations load after you agree to the Terms of Service" in locations)
+        assertTrue("Review the terms and privacy policy" in locations)
+        assertFalse(locations.any { it.contains("privacy notice") })
     }
 
     @Test
