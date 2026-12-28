@@ -83,11 +83,23 @@ enum TunnelRetry {
 /// How often one session may go through `TunnelRetry.run`. A server that
 /// completes the handshake but carries no traffic is judged dead again right
 /// away; without a limit the phone would stay behind that tunnel for good.
+///
+/// Only such a server uses the rounds up. A tunnel that carries data again has
+/// them all back (`read`), so a train ride with many short dead zones does not
+/// end the VPN.
 struct TunnelRetryBudget: Equatable, Sendable {
     static let rounds = 3
     static let window: TimeInterval = 10 * 60
+    /// Data that arrives this long after the server's answer proves the tunnel.
+    /// The first seconds do not: some networks let a new connection through and
+    /// drop it soon after.
+    static let provenAfter: TimeInterval = 30
 
     private var started: [TimeInterval] = []
+    /// When the server last answered a round, nil once data has proven it.
+    private var answeredAt: TimeInterval?
+    /// The received bytes of the first reading `provenAfter` later.
+    private var receivedThen: Int64?
 
     init() {}
 
@@ -99,5 +111,36 @@ struct TunnelRetryBudget: Equatable, Sendable {
         guard started.count < Self.rounds else { return false }
         started.append(now)
         return true
+    }
+
+    /// How the round just admitted ended.
+    mutating func ended(_ outcome: TunnelRetry.Outcome, now: TimeInterval) {
+        switch outcome {
+        case .answered:
+            answeredAt = now
+            receivedThen = nil
+        case .paused:
+            // The phone went offline: that says nothing about the server.
+            if !started.isEmpty { started.removeLast() }
+        case .silent, .stopped:
+            break
+        }
+    }
+
+    /// A reading of a live tunnel. All rounds are there again once bytes have
+    /// arrived between two readings that both came `provenAfter` or more after
+    /// the answer. An idle tunnel is read every 30 s only, so with one of them
+    /// earlier the bytes could be those of the first seconds.
+    mutating func read(received: Int64, now: TimeInterval) {
+        guard let answered = answeredAt, now - answered >= Self.provenAfter else { return }
+        guard let earlier = receivedThen, received >= earlier else {
+            // The first of the two, or WireGuard has started anew at zero.
+            receivedThen = received
+            return
+        }
+        guard received > earlier else { return }
+        started = []
+        answeredAt = nil
+        receivedThen = nil
     }
 }

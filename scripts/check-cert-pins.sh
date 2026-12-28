@@ -202,9 +202,10 @@ if not seen_any:
 #
 # The extractor list is hand-maintained, which is the same weakness that
 # produced the drift in the first place: a new file carrying pins is simply
-# never looked at, and the check reports green. This sweep walks the repo for
-# any file containing a hash the SSOT knows about and fails on any that no
-# extractor reads. A pin site the checker cannot see is a pin site that rots.
+# never looked at, and the check reports green. This sweep reads every file of
+# the repo (scripts/repo_files.py) and fails on any that holds a hash the SSOT
+# knows about and that no extractor reads. A pin site the checker cannot see is
+# a pin site that rots.
 #
 # It is how iosApp/PacketTunnel/PacketTunnelProvider.swift was found: a second,
 # FAIL-CLOSED pinning delegate carrying its own stale copy of the pin set.
@@ -224,23 +225,24 @@ TEXT_EXT = {".rs", ".kt", ".kts", ".java", ".swift", ".xml", ".json", ".m",
             ".mm", ".h", ".c", ".cpp", ".ts", ".js", ".py", ".sh", ".yml",
             ".yaml", ".toml", ".md", ".plist", ".gradle", ".properties"}
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(root, "scripts"))
+from repo_files import repo_files
+
 unregistered = []
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-    for fn in filenames:
-        if os.path.splitext(fn)[1].lower() not in TEXT_EXT:
-            continue
-        full = os.path.join(dirpath, fn)
-        rel = os.path.normpath(os.path.relpath(full, root))
-        if rel in covered:
-            continue
-        try:
-            body = open(full, encoding="utf-8", errors="ignore").read()
-        except OSError:
-            continue
-        hits = sorted(h for h in known_hashes if h in body)
-        if hits:
-            unregistered.append((rel, hits))
+for name in repo_files(root, SKIP_DIRS):
+    if os.path.splitext(name)[1].lower() not in TEXT_EXT:
+        continue
+    rel = os.path.normpath(name)
+    if rel in covered:
+        continue
+    try:
+        body = open(os.path.join(root, rel), encoding="utf-8", errors="ignore").read()
+    except OSError:
+        continue
+    hits = sorted(h for h in known_hashes if h in body)
+    if hits:
+        unregistered.append((rel, hits))
 
 for rel, hits in unregistered:
     print("FAIL  " + rel + ": contains " + str(len(hits)) + " known certificate "
@@ -273,12 +275,19 @@ echo "=== 3. live chain liveness (per host) ==="
 # was written on, where cloudflare-dns.com resolved to an ISP landing page.
 connect_addr() {
   case "$1" in
-    birdo.app)          echo "api.birdo.app:443" ;;
     cloudflare-dns.com) echo "1.1.1.1:443" ;;
     *)                  echo "$1:443" ;;
   esac
 }
-sni_for() { [ "$1" = "birdo.app" ] && echo "api.birdo.app" || echo "$1"; }
+# The names to dial for a pinned host. The apps call two names under birdo.app
+# with the same pins, and either could get a certificate of its own:
+# api.birdo.app, and birdo.app for the client settings.
+names_for() {
+  case "$1" in
+    birdo.app) echo "api.birdo.app birdo.app" ;;
+    *)         echo "$1" ;;
+  esac
+}
 
 # WHICH HOSTS TO DIAL. Not every host in the SSOT -- only the ones THIS repo
 # actually pins.
@@ -312,20 +321,22 @@ import io, json, os, sys
 ssot = json.load(open(sys.argv[1]))
 root = sys.argv[2]
 
-# The files that can carry a pin. Same surface check 2 walks.
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(root, "scripts"))
+from repo_files import repo_files
+
+# The files that can carry a pin. Same surface check 2 reads.
 SRC_EXT = (".kt", ".swift", ".xml", ".java")
 SKIP_DIRS = {".git", "build", ".gradle", "node_modules", "third_party", "scripts"}
 
 blob = []
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-    for fn in filenames:
-        if fn.endswith(SRC_EXT):
-            try:
-                blob.append(io.open(os.path.join(dirpath, fn), encoding="utf-8",
-                                    errors="replace").read())
-            except Exception:
-                pass
+for name in repo_files(root, SKIP_DIRS):
+    if name.endswith(SRC_EXT):
+        try:
+            blob.append(io.open(os.path.join(root, name), encoding="utf-8",
+                                errors="replace").read())
+        except Exception:
+            pass
 text = "\n".join(blob)
 
 # A hash can belong to MORE THAN ONE host: GTS Root R4 was pinned for birdo.app
@@ -369,8 +380,9 @@ for _h in $ALL_HOSTS; do
   esac
 done
 
-for host in $HOSTS; do
-  addr=$(connect_addr "$host"); sni=$(sni_for "$host")
+PLACES=$(for host in $HOSTS; do for name in $(names_for "$host"); do echo "$host/$name"; done; done)
+for place in $PLACES; do
+  host=${place%%/*}; sni=${place#*/}; addr=$(connect_addr "$sni")
   chain=$(echo | openssl s_client -connect "$addr" -servername "$sni" -showcerts 2>/dev/null)
   if ! echo "$chain" | grep -q "BEGIN CERTIFICATE"; then
     fail "$host: could not retrieve a certificate chain from $addr"
@@ -401,9 +413,9 @@ print('\n'.join(p['hash'] for p in d['hosts'][sys.argv[2]]['pins']))" "$SSOT" "$
   done <<< "$live"
 
   if [ -n "$match" ]; then
-    ok "$host: live chain satisfies pin $match"
+    ok "$host at $sni: live chain satisfies pin $match"
   else
-    fail "$host: NO pinned SPKI is present in the live chain — clients pinning this host CANNOT CONNECT."
+    fail "$host at $sni: NO pinned SPKI is present in the live chain — clients pinning this host CANNOT CONNECT."
     info "  live chain:  $(echo "$live" | tr '\n' ' ')"
     info "  pinned:      $(echo "$pinned" | tr '\n' ' ')"
     info "  Fix by ADDING the new chain pin to birdo-shared/cert-pins.json and every"

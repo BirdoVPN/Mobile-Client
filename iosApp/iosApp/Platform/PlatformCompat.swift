@@ -204,6 +204,32 @@ enum Haptics {
     }
 }
 
+// MARK: - Background time
+
+/// Asking iOS to let the app run on for a moment after it has left the screen.
+///
+/// `BackgroundTime` decides how long and gives it back on every way out. macOS
+/// does not suspend an app because another one is in front, so there is no
+/// time to ask for there.
+@MainActor
+enum SystemBackgroundTime {
+    /// The grant's number, or nil when iOS gives no time.
+    static func begin(_ expired: @escaping @MainActor () -> Void) -> Int? {
+        #if os(iOS)
+        let id = UIApplication.shared.beginBackgroundTask(withName: "vpn-redial") { expired() }
+        return id == .invalid ? nil : id.rawValue
+        #else
+        return nil
+        #endif
+    }
+
+    static func end(_ grant: Int) {
+        #if os(iOS)
+        UIApplication.shared.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: grant))
+        #endif
+    }
+}
+
 // MARK: - Clipboard
 
 enum Clipboard {

@@ -49,7 +49,9 @@ class SessionRecoveryContractTest {
         assertTrue(resume.contains("BirdoVpnService.ACTION_RESUME_SESSION"))
         // A refused start never leaves the dead service's "Protected" up unanswered.
         assertTrue(resume.contains("retractStaleStatus()"))
-        assertTrue(resume.contains("stoppedUnexpectedlyAlert()"))
+        // …and tells the user once, not at every new process (MR-948).
+        assertTrue(resume.contains("postStartRefused(appPreferences)"))
+        assertFalse("a refused start alerts at every new process again", resume.contains("postAlert("))
         assertTrue(
             "the service no longer classifies the resume as a system start",
             service.contains("ACTION_RESUME_SESSION -> SystemStartKind.PROCESS_RESTART"),

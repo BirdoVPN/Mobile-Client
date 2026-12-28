@@ -66,10 +66,10 @@ Each Android release also carries `UNSIGNED-SHA256SUMS.txt` and `BUILDINFO.txt`
   without its signature block, every APK and AAB entry, and the native libraries.
 - `BUILDINFO.txt` records the runner image and toolchain, and names the lines a
   rebuild is **not expected to match yet** (`not_expected_to_match_yet`: the APK and
-  AAB lines, and the source-built `libxray.so` for armeabi-v7a and x86).
+  AAB lines, and two `stripped/` lines that only Android CI's list has).
 
 Use them to compare a rebuild, not to check a download; see
-[`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md#rebuild-the-native-engine-and-compare).
+[`BUILD-INSTRUCTIONS.md`](../BUILD-INSTRUCTIONS.md#rebuild-the-native-engines-and-compare).
 Compare only against a release's files or a CI artifact from a push to `main`
 (`BUILDINFO.txt` says which run made it, in `ci_ref`). A pull request's CI run builds a
 temporary merge commit with the pull request's own code, so its artifacts prove nothing

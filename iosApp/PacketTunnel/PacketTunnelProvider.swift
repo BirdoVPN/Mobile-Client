@@ -1223,7 +1223,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // starts anew. A handshake that existed and went quiet is the
         // NAT-rebind / node-restart shape, where re-dialling usually works.
         switch verdict {
-        case .alive, .skippedAfterSuspend:
+        case .alive:
+            retries.read(received: sample.rx, now: Date().timeIntervalSince1970)
+            return
+        case .skippedAfterSuspend:
             return
         case .neverHandshook:
             guard DeadTunnelDetector.neverHandshookIsDead(
@@ -1257,7 +1260,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if TunnelRetry.applies(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed,
                                answer: answer, decision: decision),
            retries.admit(now: Date().timeIntervalSince1970) {
-            switch await askServerAgain() {
+            let outcome = await askServerAgain()
+            retries.ended(outcome, now: Date().timeIntervalSince1970)
+            switch outcome {
             case .answered, .paused:
                 // It works again, or there is nothing to judge. A fresh reading
                 // either way: the byte counters began again with the attempt.
@@ -1554,7 +1559,7 @@ enum TunnelError: Error, LocalizedError {
 /// `sharedAccessGroup` above — this is a deliberate per-target copy of the
 /// host's `APIClient.PinningDelegate`, and the PIN SET below MUST stay in
 /// lockstep with it (and with Android's `NetworkModule.kt` /
-/// `network_security_config.xml`). Pin-set expiration: 2027-06-01.
+/// `network_security_config.xml`). Pin-set expiration: 2028-06-01.
 ///
 /// Fails CLOSED on every uncertain path: standard CA validation for the host
 /// first, then at least one certificate in the chain must match a pinned SPKI

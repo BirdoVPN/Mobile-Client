@@ -372,6 +372,11 @@ enum DeadTunnelProbe {
     /// status flap), so they re-dial without spending the budget. A live key
     /// is answered outside the tunnel, so it says nothing about the data plane:
     /// the verdict stands.
+    ///
+    /// A tunnel that never handshook is no flap, whatever the server says about
+    /// its node: that node is down. Left out of the budget too, it was dialled
+    /// again without end; with the kill switch on nothing got through, and the
+    /// app found no trip that let it free the phone.
     static func decision(verdict: DeadTunnelDetector.Verdict, answer: Answer) -> Decision {
         switch answer {
         case .ended, .stale:
@@ -383,7 +388,7 @@ enum DeadTunnelProbe {
             // charges, as it did before MR-1622.
             return verdict == .unanswered ? .keepWatching : withoutAnswer(verdict)
         case .keyLive(let nodeOffline):
-            return nodeOffline ? .redialOnly : withoutAnswer(verdict)
+            return nodeOffline && verdict != .neverHandshook ? .redialOnly : withoutAnswer(verdict)
         case .noReply:
             return withoutAnswer(verdict)
         }

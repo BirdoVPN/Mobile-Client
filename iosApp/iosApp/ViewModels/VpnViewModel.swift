@@ -415,7 +415,8 @@ final class VpnViewModel: ObservableObject {
     /// deletion and (MR-2624) a live switch of the user's own.
     private var relayRetryGeneration = 0
     /// MR-2212: Home's "Trying another server…" / "Checking the connection…"
-    /// (`RelayRecovery`). Never a reason to dial or not; only what is shown.
+    /// (`RelayRecovery`). Never a reason to dial or not; only what is shown,
+    /// and how long iOS is asked to let the app run (`isRedialling`).
     @Published private(set) var relayRecovery: RelayRecovery?
     /// MR-2493 (design §3.2 step 4): the one tap Home offers beside `error`
     /// after a location the user picked did not answer and no relay in its
@@ -1282,6 +1283,9 @@ final class VpnViewModel: ObservableObject {
             } else {
                 error = RelayProbeVerdict.unprobedMessage
             }
+            // Nothing is being brought back any more. `.disconnected` cannot
+            // say so: it finds a session that is over already.
+            relayRecovery = nil
             vpnManager.disconnect()
             releaseServerSlot()
             resetSessionState()
@@ -1453,8 +1457,14 @@ final class VpnViewModel: ObservableObject {
             failOpenAppliedFor = nil
             return
         }
-        // The banner is published unconditionally — the user must be told even
-        // on a pass where the teardown cannot run yet.
+        // As above for a lapsed trip: while the app's own rebuild, switch or
+        // disconnect owns the session, failing open would stop the VPN and turn
+        // the kill switch off in the middle of it. The new peer has no
+        // handshake yet, so the extension cannot say yes either. The next pass
+        // asks again; a switch that succeeds has cleared the trip by then.
+        guard !(isRebuildingLive || isTearingDownForRedial) else { return }
+        // The banner is published on every other pass — the user must be told
+        // even on one where the teardown cannot run yet.
         breakerTrip = record
         // The TEARDOWN, though, is latched separately from the banner. Latching
         // on `breakerTrip` would mean a pass that failed to act (cold start:
@@ -3087,6 +3097,7 @@ final class VpnViewModel: ObservableObject {
         relayRecovery = .reconnecting
         setActiveKeyId(nil)
         isTearingDownForRedial = true
+        keepRunningUntilRedialled()
         vpnManager.disconnect()
         Task { [weak self] in
             await self?.awaitTeardown()
@@ -3187,6 +3198,7 @@ final class VpnViewModel: ObservableObject {
         relayRecovery = .tryingAnotherServer
         setActiveKeyId(nil)
         isTearingDownForRedial = true
+        keepRunningUntilRedialled()
         vpnManager.disconnect()
         Task { [weak self] in
             await self?.awaitTeardown()
@@ -3203,6 +3215,24 @@ final class VpnViewModel: ObservableObject {
             self.selectionOrigin = origin
             self.connect(userInitiated: false)
         }
+    }
+
+    /// The two paths above stop the tunnel, and only this app dials it again.
+    /// iOS lets the app run on until that is done, should the user leave it
+    /// meanwhile (`BackgroundTime`). It covers this one dial, not a second one
+    /// on another server after it.
+    private func keepRunningUntilRedialled() {
+        let time = BackgroundTime(begin: SystemBackgroundTime.begin, end: SystemBackgroundTime.end)
+        Task { [weak self] in
+            await time.hold(while: { [weak self] in self?.isRedialling ?? false },
+                            pause: { try? await Task.sleep(for: .seconds(1)) })
+        }
+    }
+
+    /// From the stop to the new tunnel's first bytes, which arm the kill switch
+    /// in the same step, or to the dial's failure: `relayRecovery` ends with either.
+    private var isRedialling: Bool {
+        isTearingDownForRedial || isConnecting || relayRecovery != nil
     }
 
     // MARK: - MR-2525: the heartbeat's rebuild and move, in place

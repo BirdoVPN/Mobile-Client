@@ -178,8 +178,11 @@ class TokenManager @VisibleForTesting internal constructor(
         // commit (synchronous) instead of apply — the caller reads tokens
         // immediately after this call (e.g. fetchProfileAfterLogin), so the
         // write must be visible before we return.
-        store.put(KEY_ACCESS_TOKEN, accessToken, commit = true)
-        store.put(KEY_REFRESH_TOKEN, refreshToken, commit = true)
+        //
+        // ONE write (MR-3126): a process kill between two would leave the new
+        // access token beside the old refresh token, which the server has
+        // consumed. Presenting that one later reads as theft.
+        store.putAll(mapOf(KEY_ACCESS_TOKEN to accessToken, KEY_REFRESH_TOKEN to refreshToken), commit = true)
     }
 
     // ── WireGuard Key ────────────────────────────────────────────

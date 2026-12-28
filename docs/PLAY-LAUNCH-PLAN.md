@@ -78,7 +78,7 @@ The app was already hardened across previous work; verified this pass:
 | **Permissions** |  `QUERY_ALL_PACKAGES` already replaced with a targeted `<queries>` (launcher intent) for the split-tunnel app picker. No sensitive-permission over-ask. |
 | **Foreground service** |  `specialUse` FGS with a written `PROPERTY_SPECIAL_USE_FGS_SUBTYPE` justification + `SUPPORTS_ALWAYS_ON`. `BIND_VPN_SERVICE` declared. |
 | **Data at rest** |  Auth tokens sealed with an Android Keystore AES-256-GCM key (`KeystoreSecureStore`, with corruption recovery). |
-| **Transport** |  Cleartext blocked (`networkSecurityConfig`), SPKI cert-pinning (OkHttp + manifest pin-set, ISRG backup pin, expiry 2027-06-01). |
+| **Transport** |  Cleartext blocked (`networkSecurityConfig`), SPKI cert-pinning (OkHttp + manifest pin-set, ISRG backup pin, expiry 2028-06-01). |
 | **Native integrity** |  SHA-256 hash-gate on wg-go/xray/rosenpass-jni; signing-cert fingerprint runtime tamper check. |
 | **Crash reporting** |  None: after 1.4.41 the app sends no crash or error reports; no analytics or ad SDKs. Play Console still shows the crashes that Android itself reports to Google. |
 | **Self-update** |  None — the app does **not** download/sideload APKs (that would be a Device-and-Network-Abuse violation). Updates come through Play. |
@@ -273,7 +273,7 @@ accounts) -> production (staged).
 | Review can't get past login | Medium | Provide reviewer account with an active plan (§3) |
 | 16 KB gate flags prebuilt Go libs | Low | Bump wg-go/xray to current builds (CI will name the file) |
 | In-app **voucher** redemption seen as alt-payment | **Settled — see below** | Vouchers are sold only on birdo.app; the app redeems, never sells. Redemption stays enabled in the Play build. |
-| Cert-pin expiry 2027-06-01 | Low (far off) | Lint Check (pull requests) and the release pipeline's lint job (`scripts/check_pin_expiry.sh`) warn from 90 days and fail from 30 days before it. Past it Android stops enforcing the network_security_config pin-set and falls back to CA validation for what it covers; the OkHttp CertificatePinner (`NetworkModule.kt`) has no expiry and keeps pinning API calls in release builds; connections do not fail. Ship an update that moves the date before then |
+| Cert-pin expiry 2028-06-01 | Low (far off) | Lint Check (pull requests) and the release pipeline's lint job (`scripts/check_pin_expiry.sh`) warn from 90 days and fail from 30 days before it. Past it Android stops enforcing the network_security_config pin-set and falls back to CA validation for what it covers; the OkHttp CertificatePinner (`NetworkModule.kt`) has no expiry and keeps pinning API calls in release builds; connections do not fail. Ship an update that moves the date before then |
 
 ### Vouchers and Play's payments policy — settled
 

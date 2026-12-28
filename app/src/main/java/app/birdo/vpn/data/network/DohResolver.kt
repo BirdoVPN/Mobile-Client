@@ -357,10 +357,15 @@ object DohResolver {
             e
         }
         val stealth = stealthActive()
-        // A PINNER failure means the pin set no longer matches the live chain:
-        // leak protection is off for every user on this build and only a
-        // release can restore it. That is worth waking up for, in either mode
-        // (one call site: a fault code belongs to one place).
+        // A PINNER failure, or a certificate that does not name the host:
+        // OkHttp throws SSLPeerUnverifiedException for both. A stale pin set
+        // hits every user of this build until a release ships new pins.
+        // Outside Stealth the lookup then goes to the system resolver (below);
+        // in Stealth it does not (a remembered answer, or no answer).
+        // Reported in either mode, from one call site (a fault code belongs to
+        // one place), but only a release build has the pinner
+        // (bootstrapClient) and FaultReporter logs only in a debug build: a
+        // pin cliff on a released build shows only from outside the app.
         val pinRejected = dohFailure is javax.net.ssl.SSLPeerUnverifiedException
         if (pinRejected) {
             FaultReporter.report(
@@ -414,7 +419,7 @@ object DohResolver {
         // The two causes are NOT equally interesting and must not be reported
         // at the same weight:
         //
-        //  * A PINNER failure (reported above). That is worth waking up for.
+        //  * A PINNER failure: reported above, as an error.
         //  * Anything else is usually DoH blocked or unreachable on this
         //    network — expected, exactly what the system fallback is for, and
         //    it would fire on every lookup behind a captive portal. Reporting

@@ -106,7 +106,8 @@ final class TunnelBreakerStore: @unchecked Sendable {
     /// The extension cannot read `NETunnelProviderManager.isOnDemandEnabled`
     /// (host-app API), yet that flag decides whether an extension-side teardown
     /// is a RECOVERY or a RE-DIAL. So the host mirrors it here on every
-    /// arm/disarm and the extension reads the mirror.
+    /// arm/disarm, corrects it from every fresh reading of the system's copy
+    /// (`OnDemandMark`), and the extension reads the mirror.
     ///
     /// FAIL OPEN: absent/unreadable reads as `false`, i.e. "cancelling is safe",
     /// which preserves the pre-existing behaviour rather than inventing a new

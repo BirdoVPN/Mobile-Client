@@ -18,7 +18,8 @@
 #   4. a step-1 demotion fails the run (exit 1): the deviation is corrected AND shown, never silently.
 # No completed production release on Play: nothing to compare against, nothing is changed (exit 0).
 # A Play track list that could not be read fails the run, never "nothing to do" (MR-2941).
-# A GitHub API failure fails the run (set -e), never "nothing to do".
+# A GitHub API failure fails the run, never "nothing to do". Only GitHub's own "there is none" counts as a
+# missing release or a missing Latest (MR-3032).
 #
 # To hold this rule off on purpose, see "Holding the rule off" in docs/RELEASE-LOG.md.
 #
@@ -96,9 +97,29 @@ done <<EOF
 $full
 EOF
 
+# Runs gh and prints its answer. If gh fails with the text $1, GitHub says there is no such thing: prints nothing.
+# Any other failure (no network, 5xx, rate limit, no permission) ends the run with gh's reason.
+answer_or_none() { # <text that means "there is none"> <what is read> <gh arguments...>
+  local none="$1" what="$2" out err
+  shift 2
+  err=$(mktemp)
+  if out=$(gh "$@" 2>"$err"); then
+    rm -f "$err"
+    printf '%s\n' "$out"
+  elif grep -qF "$none" "$err"; then
+    rm -f "$err"
+  else
+    echo "::error::$what could not be read from GitHub: $(head -1 "$err")" >&2
+    rm -f "$err"
+    return 1
+  fi
+}
+
 # 2. Play's 100% build is a full release and Latest.
-if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
-  latest=$(gh api "repos/$repo/releases/latest" --jq .tag_name 2>/dev/null || echo none)
+found=$(answer_or_none 'release not found' "The release $tag" release view "$tag" -R "$repo" --json tagName --jq .tagName)
+if [ -n "$found" ]; then
+  latest=$(answer_or_none 'HTTP 404' "Which release is Latest" api "repos/$repo/releases/latest" --jq .tag_name)
+  latest="${latest:-none}"
   if [ "$latest" = "$tag" ]; then
     echo "$tag is already Latest."
   else

@@ -1,5 +1,6 @@
 package app.birdo.vpn.data.auth
 
+import android.content.SharedPreferences
 import android.util.Base64
 import app.birdo.vpn.security.AesGcmSealer
 import app.birdo.vpn.security.FakeSharedPreferences
@@ -215,16 +216,54 @@ class TokenManagerTest {
         tokenManager.setRefreshToken("r")
         assertEquals(1, prefs.commits)
         tokenManager.setTokens("a", "r2")
-        assertEquals(3, prefs.commits)
+        assertEquals("the pair is one commit (MR-3126)", 2, prefs.commits)
         tokenManager.setPendingAnonymousId("id")
         tokenManager.clearPendingAnonymousId()
-        assertEquals(5, prefs.commits)
+        assertEquals(4, prefs.commits)
         assertEquals(0, prefs.applies)
 
         tokenManager.setAccessToken("a2")
         tokenManager.setLastKeyId("k")
         assertEquals(2, prefs.applies)
-        assertEquals(5, prefs.commits)
+        assertEquals(4, prefs.commits)
+    }
+
+    /** The process dies in a commit, before it has written anything, once [survives] more of them have landed. */
+    private class KilledInCommit(private val disk: FakeSharedPreferences) : SharedPreferences by disk {
+        var survives = Int.MAX_VALUE
+
+        override fun edit(): SharedPreferences.Editor {
+            val editor = disk.edit()
+            return object : SharedPreferences.Editor by editor {
+                override fun commit(): Boolean {
+                    check(survives-- > 0) { "killed" }
+                    return editor.commit()
+                }
+            }
+        }
+    }
+
+    /**
+     * MR-3126. The server consumes the old refresh token before it answers, so
+     * the new access token beside the old refresh token is a session that ends
+     * as theft at the next refresh. Old pair or new pair, never a mix.
+     */
+    @Test
+    fun `a process kill while the rotated pair is stored never leaves a mix of old and new`() {
+        for (survives in 0..2) {
+            val disk = FakeSharedPreferences()
+            val sealer = AesGcmSealer(JceKeySource())
+            val dying = KilledInCommit(disk)
+            tokenManager = TokenManager(FakeBackend(legacy) { KeystoreSecureStore(dying, sealer) })
+            tokenManager.setTokens("a1", "r1")
+
+            dying.survives = survives
+            runCatching { tokenManager.setTokens("a2", "r2") }
+
+            val next = TokenManager(FakeBackend(legacy) { KeystoreSecureStore(disk, sealer) })
+            val expected = if (survives == 0) "a1" to "r1" else "a2" to "r2"
+            assertEquals("killed after $survives commits", expected, next.getAccessToken() to next.getRefreshToken())
+        }
     }
 
     // ── Length validation ────────────────────────────────────────

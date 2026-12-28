@@ -42,16 +42,34 @@ def _uleb(value: int) -> bytes:
             return bytes(out)
 
 
-def build_dex(classes: dict[str, list[tuple[str, tuple[str, ...], int]]]) -> bytes:
+def build_dex(
+    classes: dict[str, list[tuple[str, tuple[str, ...], int]]],
+    parents: dict[str, tuple[str, ...]] | None = None,
+    fields: dict[str, list[tuple[str, str]]] | None = None,
+    calls: tuple[tuple[str, str, tuple[str, ...]], ...] = (),
+    reads: tuple[tuple[str, str, str], ...] = (),
+) -> bytes:
     """A DEX holding `classes`: descriptor -> [(method name, parameter descriptors, access)].
 
-    Only what check_r8_keeps.Dex reads: the string, type, proto and method ids,
-    class defs and class data. No code, no checksum.
+    parents: class -> (its superclass, then its interfaces). fields: class ->
+    [(field name, type)]. calls and reads: a method or a field of any class
+    that is only named here: (class, name, parameters) and (class, name, type).
+
+    Only what check_r8_keeps.Dex and check_r8_nowhere.Dex read: the string,
+    type, proto, field and method ids, class defs and class data. No code, no
+    checksum.
     """
-    methods = [(cls, name, params, access) for cls, ms in classes.items() for name, params, access in ms]
-    protos = sorted({params for _, _, params, _ in methods})
-    types = sorted({"V"} | set(classes) | {t for p in protos for t in p})
-    strings = sorted(set(types) | {name for _, name, _, _ in methods} | {"V" + "L" * len(p) for p in protos})
+    parents, fields = parents or {}, fields or {}
+    methods = [(cls, name, params) for cls, ms in classes.items() for name, params, _ in ms] + list(calls)
+    all_fields = [(cls, name, kind) for cls in classes for name, kind in fields.get(cls, ())] + list(reads)
+    protos = sorted({params for _, _, params in methods})
+    types = sorted(
+        {"V"} | set(classes) | {t for p in protos for t in p} | {t for ps in parents.values() for t in ps}
+        | {cls for cls, _, _ in methods + all_fields} | {kind for _, _, kind in all_fields}
+    )
+    strings = sorted(
+        set(types) | {name for _, name, _ in methods + all_fields} | {"V" + "L" * len(p) for p in protos}
+    )
     s_idx = {value: i for i, value in enumerate(strings)}
     t_idx = {value: i for i, value in enumerate(types)}
     p_idx = {value: i for i, value in enumerate(protos)}
@@ -60,7 +78,8 @@ def build_dex(classes: dict[str, list[tuple[str, tuple[str, ...], int]]]) -> byt
     string_ids = header
     type_ids = string_ids + 4 * len(strings)
     proto_ids = type_ids + 4 * len(types)
-    method_ids = proto_ids + 12 * len(protos)
+    field_ids = proto_ids + 12 * len(protos)
+    method_ids = field_ids + 8 * len(all_fields)
     class_defs = method_ids + 8 * len(methods)
     data_start = class_defs + 32 * len(classes)
 
@@ -74,17 +93,25 @@ def build_dex(classes: dict[str, list[tuple[str, tuple[str, ...], int]]]) -> byt
         return offset
 
     string_offs = [place(_uleb(len(v)) + v.encode() + b"\x00") for v in strings]
-    params_offs = [
-        place(struct.pack("<I", len(p)) + b"".join(struct.pack("<H", t_idx[t]) for t in p), 4) if p else 0
-        for p in protos
-    ]
-    # class_data_item: no fields, every method in the direct list (the reader
-    # treats both lists alike). A class's methods have consecutive ids, so the
-    # first method_idx_diff is its id and each later one is 1.
+    def type_list(listed: tuple[str, ...]) -> int:
+        if not listed:
+            return 0
+        return place(struct.pack("<I", len(listed)) + b"".join(struct.pack("<H", t_idx[t]) for t in listed), 4)
+
+    params_offs = [type_list(p) for p in protos]
+    interfaces_offs = [type_list(parents.get(cls, ())[1:]) for cls in classes]
+    # class_data_item: every field in the static list, every method in the
+    # direct list (the readers treat both lists alike). A class's fields and
+    # its methods have consecutive ids, so the first difference is the id and
+    # each later one is 1.
     class_data_offs = []
-    method_index = 0
-    for ms in classes.values():
-        blob = bytearray(_uleb(0) + _uleb(0) + _uleb(len(ms)) + _uleb(0))
+    field_index = method_index = 0
+    for cls, ms in classes.items():
+        own = fields.get(cls, ())
+        blob = bytearray(_uleb(len(own)) + _uleb(0) + _uleb(len(ms)) + _uleb(0))
+        for i in range(len(own)):
+            blob += _uleb(field_index if i == 0 else 1) + _uleb(PUBLIC)
+            field_index += 1
         for i, (_, _, access) in enumerate(ms):
             blob += _uleb(method_index if i == 0 else 1) + _uleb(access) + _uleb(0)
             method_index += 1
@@ -95,6 +122,7 @@ def build_dex(classes: dict[str, list[tuple[str, tuple[str, ...], int]]]) -> byt
     struct.pack_into("<II", out, 0x38, len(strings), string_ids)
     struct.pack_into("<II", out, 0x40, len(types), type_ids)
     struct.pack_into("<II", out, 0x48, len(protos), proto_ids)
+    struct.pack_into("<II", out, 0x50, len(all_fields), field_ids)
     struct.pack_into("<II", out, 0x58, len(methods), method_ids)
     struct.pack_into("<II", out, 0x60, len(classes), class_defs)
     for i, off in enumerate(string_offs):
@@ -103,10 +131,15 @@ def build_dex(classes: dict[str, list[tuple[str, tuple[str, ...], int]]]) -> byt
         struct.pack_into("<I", out, type_ids + 4 * i, s_idx[t])
     for i, p in enumerate(protos):
         struct.pack_into("<III", out, proto_ids + 12 * i, s_idx["V" + "L" * len(p)], t_idx["V"], params_offs[i])
-    for i, (cls, name, params, _) in enumerate(methods):
+    for i, (cls, name, kind) in enumerate(all_fields):
+        struct.pack_into("<HHI", out, field_ids + 8 * i, t_idx[cls], t_idx[kind], s_idx[name])
+    for i, (cls, name, params) in enumerate(methods):
         struct.pack_into("<HHI", out, method_ids + 8 * i, t_idx[cls], p_idx[params], s_idx[name])
     for i, cls in enumerate(classes):
+        superclass = parents.get(cls, ())[:1]
         struct.pack_into("<I", out, class_defs + 32 * i, t_idx[cls])
+        struct.pack_into("<I", out, class_defs + 32 * i + 8, t_idx[superclass[0]] if superclass else 0xFFFFFFFF)
+        struct.pack_into("<I", out, class_defs + 32 * i + 12, interfaces_offs[i])
         struct.pack_into("<I", out, class_defs + 32 * i + 24, class_data_offs[i])
     return bytes(out) + bytes(data)
 

@@ -1166,7 +1166,7 @@ class BirdoVpnService : VpnService() {
                 "startForeground refused on a system start — the VPN cannot restore itself",
                 e,
             )
-            notifManager.postAlert(VpnNotificationManager.stoppedUnexpectedlyAlert())
+            notifManager.postStartRefused(appPrefs)
             stopSelfUnlessNewerStart()
             return START_NOT_STICKY
         }
@@ -1530,6 +1530,8 @@ class BirdoVpnService : VpnService() {
             statusNotificationLive = true
             startForeground(id, notification)
         }
+        // The service runs: a start that Android refuses later is news again (MR-948).
+        if (appPrefs.startRefusalTold) appPrefs.startRefusalTold = false
     }
 
     private fun leaveForeground() {

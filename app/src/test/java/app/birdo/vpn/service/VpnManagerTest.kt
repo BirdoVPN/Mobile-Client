@@ -16,6 +16,7 @@ import app.birdo.vpn.data.network.NetworkMonitor
 import app.birdo.vpn.data.preferences.AppPreferences
 import app.birdo.vpn.data.repository.ApiResult
 import app.birdo.vpn.data.repository.BirdoRepository
+import app.birdo.vpn.utils.PlayIntegrityManager
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -649,6 +650,125 @@ class VpnManagerTest {
         coVerify(exactly = 0) { repository.connectMultiHop(any(), any(), any(), any(), any(), any()) }
     }
 
+    // ── MR-997: the attestation has worked once our server answered it ──
+
+    /**
+     * An install whose check is due, on a Play build (the unit-test build is
+     * not one), and Google hands out a token for the server's nonce.
+     */
+    private fun attestationIsDue() {
+        mockkObject(PlayIntegrityManager)
+        every { PlayIntegrityManager.isAttestationDue(any()) } returns true
+        coEvery { PlayIntegrityManager.requestToken(any(), "nonce-1") } returns "token-1"
+        every { PlayIntegrityManager.markWorked(any()) } just Runs
+        coEvery { repository.getAttestationNonce() } returns "nonce-1"
+    }
+
+    /** What the server answers the single-hop connect that carries the token. */
+    private fun tokenConnectAnswers(answer: ApiResult<ConnectResponse>) {
+        coEvery {
+            repository.connectVpn(serverNodeId = any(), deviceName = any(), integrityToken = "token-1")
+        } returns answer
+    }
+
+    @Test
+    fun `MR-997 a connect the server accepts with the token marks the check as worked`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Success(makeConnectResponse()))
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Success)
+
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a connect the server refuses for another reason marks the check as worked too`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Success(makeConnectResponse(success = false, message = "Device limit reached")))
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        // Otherwise a phone over its device limit would ask Google every day.
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a token sent in a connect that failed has not worked`() = runTest {
+        attestationIsDue()
+        tokenConnectAnswers(ApiResult.Error("timeout"))
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        tokenConnectAnswers(ApiResult.Error("This VPN requires an official, unmodified BirdoVPN client.", 403))
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Error)
+
+        // Both dials did carry it.
+        coVerify(exactly = 2) {
+            repository.connectVpn(serverNodeId = any(), deviceName = any(), integrityToken = "token-1")
+        }
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 the answer to a dial that a newer one replaced still counts`() = runTest {
+        attestationIsDue()
+        coEvery { PlayIntegrityManager.requestToken(any(), any()) } returnsMany listOf("token-1", null)
+        coEvery {
+            repository.connectVpn(serverNodeId = "srv-1", deviceName = any(), integrityToken = "token-1")
+        } coAnswers {
+            delay(4_000)
+            ApiResult.Success(makeConnectResponse())
+        }
+        coEvery { repository.connectVpn("srv-2", any()) } returns
+            ApiResult.Success(makeConnectResponse().copy(keyId = "key-2"))
+        try {
+            val first = async { vpnManager.connect("srv-1") }
+            advanceTimeBy(1_000) // the token is on its way; the answer is not back yet
+            val second = async { vpnManager.connect("srv-2") }
+            advanceTimeBy(30_000)
+            runCurrent()
+
+            val replaced = first.await()
+            assertTrue(replaced is ApiResult.Error && replaced.message == VpnManager.SUPERSEDED)
+            assertTrue(second.await() is ApiResult.Success)
+            verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+        } finally {
+            quiesce()
+        }
+    }
+
+    @Test
+    fun `MR-997 a connect without a token never marks the check as worked`() = runTest {
+        attestationIsDue()
+        coEvery { PlayIntegrityManager.requestToken(any(), any()) } returns null
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+
+        assertTrue(vpnManager.connect("srv-1") is ApiResult.Success)
+
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+    }
+
+    @Test
+    fun `MR-997 a Multi-Hop connect marks the check as worked too, once the server has answered`() = runTest {
+        attestationIsDue()
+        fun answers(answer: ApiResult<MultiHopConnectResponse>) = coEvery {
+            repository.connectMultiHop(
+                entryNodeId = any(), exitNodeId = any(), deviceName = any(), integrityToken = "token-1",
+            )
+        } returns answer
+
+        answers(ApiResult.Error("timeout"))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Error)
+        verify(exactly = 0) { PlayIntegrityManager.markWorked(any()) }
+
+        answers(ApiResult.Success(makeMultiHopResponse().copy(success = false)))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Error)
+        verify(exactly = 1) { PlayIntegrityManager.markWorked(any()) }
+
+        answers(ApiResult.Success(makeMultiHopResponse()))
+        assertTrue(vpnManager.connectMultiHop("de-1", "nl-1") is ApiResult.Success)
+        verify(exactly = 2) { PlayIntegrityManager.markWorked(any()) }
+    }
+
     // ── quickConnect() ──────────────────────────────────────────
 
     @Test
@@ -861,6 +981,15 @@ class VpnManagerTest {
      */
     private suspend fun quiesce() {
         vpnManager.disconnect()
+    }
+
+    /** [runTest] that [quiesce]s also when a check fails: a red test would otherwise run until the memory is gone. */
+    private fun sessionTest(body: suspend TestScope.() -> Unit) = runTest {
+        try {
+            body()
+        } finally {
+            quiesce()
+        }
     }
 
     /** Connect to srv-1 and let the service report a real handshake. */
@@ -4375,6 +4504,236 @@ class VpnManagerTest {
         coVerify { repository.connectMultiHop("de-1", "nl-1", any(), any(), any(), any(), any(), any(), any()) }
         coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
         quiesce()
+    }
+
+    // ── MR-3460: the re-dials of a start keep its Multi-Hop pair ───────
+
+    /** A phone that Android started with Multi-Hop on, whose tries end as [answers] say. */
+    private fun multiHopStart(vararg answers: ApiResult<MultiHopConnectResponse>) {
+        armMultiHopPrefs()
+        keepLastServer("srv-1")
+        every { prefs.lastKnownPlan } returns "SOVEREIGN"
+        coEvery {
+            repository.connectMultiHop(any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } returnsMany answers.toList()
+        coEvery { repository.connectVpn(any(), any()) } returns ApiResult.Success(makeConnectResponse())
+        vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON)
+    }
+
+    private fun multiHopDials(times: Int) = coVerify(exactly = times) {
+        repository.connectMultiHop("de-1", "nl-1", any(), any(), any(), any(), any(), any(), any())
+    }
+
+    private val noNetwork = ApiResult.Error("Unable to resolve host", 0)
+    private val unavailable = ApiResult.Error("Service unavailable", 503)
+
+    @Test
+    fun `MR-3460 a Multi-Hop start without a network dials the pair again when it comes`() = sessionTest {
+        onlineFlow.value = false
+        runCurrent()
+        multiHopStart(noNetwork, ApiResult.Success(makeMultiHopResponse()))
+        runCurrent()
+        assertTrue((vpnManager.state.value as VpnState.Reconnecting).waitingForNetwork)
+
+        onlineFlow.value = true
+        advanceTimeBy(10_000)
+
+        multiHopDials(2)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+        assertEquals("de-1" to "nl-1", vpnManager.activeMultiHopRoute)
+    }
+
+    @Test
+    fun `MR-3460 a Multi-Hop start the server cannot answer yet dials the pair again`() = sessionTest {
+        multiHopStart(unavailable, unavailable, ApiResult.Success(makeMultiHopResponse()))
+        // 2 s and 4 s of backoff, and each re-dial's own teardown wait.
+        advanceTimeBy(20_000)
+
+        multiHopDials(3)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+    }
+
+    @Test
+    fun `MR-3460 a start's re-dial is a single hop once the user turned Multi-Hop off`() = sessionTest {
+        multiHopStart(unavailable, ApiResult.Success(makeMultiHopResponse()))
+        runCurrent()
+        every { prefs.multiHopEnabled } returns false
+        advanceTimeBy(10_000)
+
+        multiHopDials(1)
+        coVerify(exactly = 1) { repository.connectVpn("srv-1", any()) }
+    }
+
+    @Test
+    fun `MR-3460 a server the user picks while a start waits for the network ends the start's route`() = sessionTest {
+        onlineFlow.value = false
+        runCurrent()
+        multiHopStart(noNetwork)
+        runCurrent()
+
+        vpnManager.connect("srv-2")
+        onlineFlow.value = true
+        serviceEmits(VpnState.Connected)
+        advanceTimeBy(10_000)
+        multiHopDials(1)
+        coVerify(exactly = 1) { repository.connectVpn(any(), any()) }
+
+        // Its re-dial after a drop is the picked server's as well.
+        serviceEmits(VpnState.Error("Connection lost. Reconnecting…", FailureKind.DIED_AFTER_HANDSHAKE))
+        advanceTimeBy(10_000)
+        multiHopDials(1)
+        coVerify(exactly = 2) { repository.connectVpn("srv-2", any()) }
+        coVerify(exactly = 0) { repository.connectVpn("srv-1", any()) }
+    }
+
+    @Test
+    fun `MR-3460 a start refused for good after a 503 dials nothing else and keeps the block`() = sessionTest {
+        multiHopStart(
+            unavailable,
+            ApiResult.Success(
+                MultiHopConnectResponse(success = false, refusalReason = "plan", message = "Multi-Hop needs another plan."),
+            ),
+        )
+        every { BirdoVpnService.killSwitchActive } returns true
+        advanceTimeBy(30 * 60_000L)
+
+        multiHopDials(2)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+        assertEquals(FailureKind.PLAN_REQUIRED, (vpnManager.state.value as VpnState.Error).kind)
+        assertFalse(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+        assertFalse(BirdoVpnService.ACTION_STOP in dispatchedActions)
+    }
+
+    /** The server's yes to a pair with this exit. A yes that names another exit is refused, and no route is kept. */
+    private fun routeTo(exit: String) = ApiResult.Success(makeMultiHopResponse(makeRoute(exitId = exit)))
+
+    private fun dialsTo(exit: String, times: Int) = coVerify(exactly = times) {
+        repository.connectMultiHop("de-1", exit, any(), any(), any(), any(), any(), any(), any())
+    }
+
+    /** The server cards are open while a start waits, and a choice there is saved at once. */
+    @Test
+    fun `MR-3460 an exit the user picks while a start waits for the network is the one that is dialled`() = sessionTest {
+        onlineFlow.value = false
+        runCurrent()
+        multiHopStart(noNetwork, routeTo("se-1"))
+        runCurrent()
+
+        every { prefs.multiHopExitNodeId } returns "se-1"
+        onlineFlow.value = true
+        advanceTimeBy(10_000)
+
+        dialsTo("se-1", 1)
+        dialsTo("nl-1", 1)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+        assertEquals("de-1" to "se-1", vpnManager.activeMultiHopRoute)
+    }
+
+    @Test
+    fun `MR-3460 an exit the user picks counts for a start whose first route never came up`() = sessionTest {
+        multiHopStart(routeTo("nl-1"), routeTo("se-1"))
+        runCurrent()
+        serviceEmits(VpnState.Connecting)
+        serviceEmits(VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED))
+        runCurrent()
+
+        every { prefs.multiHopExitNodeId } returns "se-1"
+        advanceTimeBy(10_000)
+
+        dialsTo("se-1", 1)
+        dialsTo("nl-1", 1)
+        assertEquals("de-1" to "se-1", vpnManager.activeMultiHopRoute)
+    }
+
+    @Test
+    fun `MR-3460 a pair with one server missing is refused at a start's re-dial, never a single hop`() = sessionTest {
+        onlineFlow.value = false
+        runCurrent()
+        multiHopStart(noNetwork)
+        every { BirdoVpnService.killSwitchActive } returns true
+        runCurrent()
+
+        every { prefs.multiHopExitNodeId } returns null
+        onlineFlow.value = true
+        advanceTimeBy(30 * 60_000L)
+
+        multiHopDials(1)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+        assertEquals(VpnState.Error(SessionCopy.INCOMPLETE_MULTI_HOP, FailureKind.REFUSED), vpnManager.state.value)
+        assertFalse(BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+    }
+
+    /** With the kill switch off the service leaves a dead tunnel up for the next dial, and a refusal is not one. */
+    @Test
+    fun `MR-3460 a refused re-dial takes down the tunnel of a start that never came up`() = sessionTest {
+        every { prefs.killSwitchEnabled } returns false
+        multiHopStart(routeTo("nl-1"))
+        runCurrent()
+        serviceEmits(VpnState.Connecting)
+        serviceEmits(VpnState.Error(SessionCopy.NO_TUNNEL, FailureKind.NEVER_ESTABLISHED))
+        runCurrent()
+        dispatchedActions.clear()
+
+        every { prefs.multiHopExitNodeId } returns null
+        advanceTimeBy(10_000)
+
+        assertEquals(listOf(BirdoVpnService.ACTION_SWITCH_TEARDOWN), dispatchedActions)
+        coVerify(exactly = 1) { repository.disconnectVpn("mh-key") }
+        multiHopDials(1)
+        coVerify(exactly = 0) { repository.connectVpn(any(), any()) }
+        assertEquals(VpnState.Error(SessionCopy.INCOMPLETE_MULTI_HOP, FailureKind.REFUSED), vpnManager.state.value)
+    }
+
+    @Test
+    fun `MR-3460 Multi-Hop turned on while a start waits counts for its re-dial`() = sessionTest {
+        onlineFlow.value = false
+        runCurrent()
+        keepLastServer("srv-1")
+        every { prefs.lastKnownPlan } returns "SOVEREIGN"
+        coEvery { repository.connectVpn(any(), any()) } returns noNetwork
+        coEvery {
+            repository.connectMultiHop(any(), any(), any(), any(), any(), any(), any(), any(), any())
+        } returns ApiResult.Success(makeMultiHopResponse())
+        vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON)
+        runCurrent()
+
+        armMultiHopPrefs()
+        onlineFlow.value = true
+        advanceTimeBy(10_000)
+
+        multiHopDials(1)
+        coVerify(exactly = 1) { repository.connectVpn(any(), any()) }
+    }
+
+    /** The saved switch outlives a plan that ended (REVIEW-AND-007): the first dial knows that, and so must the re-dial. */
+    @Test
+    fun `MR-3460 a start on a plan without Multi-Hop stays a single hop at its re-dial`() = sessionTest {
+        armMultiHopPrefs()
+        keepLastServer("srv-1")
+        every { prefs.lastKnownPlan } returns "RECON"
+        coEvery { repository.connectVpn(any(), any()) } returnsMany listOf(unavailable, ApiResult.Success(makeConnectResponse()))
+        vpnManager.connectHeadless(SystemStartKind.ALWAYS_ON)
+        advanceTimeBy(10_000)
+
+        coVerify(exactly = 2) { repository.connectVpn("srv-1", any()) }
+        coVerify(exactly = 0) {
+            repository.connectMultiHop(any(), any(), any(), any(), any(), any(), any(), any(), any())
+        }
+    }
+
+    @Test
+    fun `MR-3460 a start that has been up rebuilds the route it was on`() = sessionTest {
+        multiHopStart(ApiResult.Success(makeMultiHopResponse()))
+        runCurrent()
+        serviceEmits(VpnState.Connected)
+        runCurrent()
+
+        every { prefs.multiHopExitNodeId } returns "se-1"
+        serviceEmits(VpnState.Error("Connection lost. Reconnecting…", FailureKind.DIED_AFTER_HANDSHAKE))
+        advanceTimeBy(10_000)
+
+        dialsTo("nl-1", 2)
+        dialsTo("se-1", 0)
     }
 
     /**

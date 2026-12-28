@@ -15,10 +15,10 @@
 #   scripts/generate-baseline-profile.sh                # Gradle Managed Device (default)
 #   scripts/generate-baseline-profile.sh --connected    # a physical phone over adb
 #
-#   BIRDO_PROFILE_ACCOUNT_NUMBER=<24 digits> scripts/generate-baseline-profile.sh
+#   BIRDO_PROFILE_EMAIL=<address> BIRDO_PROFILE_PASSWORD=<password> scripts/generate-baseline-profile.sh
 #       also records the SIGNED-IN cold start (Connect tab, globe, sign-in path).
-#       Use a throwaway anonymous TEST account: the number is passed to the
-#       instrumentation run and never written to the repo. Without it only the
+#       Use a throwaway e-mail TEST account: both are passed to the
+#       instrumentation run and never written to the repo. Without them only the
 #       fresh-install start is recorded, which leaves every later launch's first
 #       screen out of the profile (A2-020).
 #
@@ -57,11 +57,15 @@ GRADLE=./gradlew
 [ -x "$GRADLE" ] || chmod +x "$GRADLE"
 
 ACCOUNT_ARG=()
-if [ -n "${BIRDO_PROFILE_ACCOUNT_NUMBER:-}" ]; then
-  ACCOUNT_ARG=("-Pandroid.testInstrumentationRunnerArguments.birdoAccountNumber=${BIRDO_PROFILE_ACCOUNT_NUMBER}")
-  echo "Recording the signed-in start too (account number supplied)."
+if [ -n "${BIRDO_PROFILE_EMAIL:-}" ] && [ -n "${BIRDO_PROFILE_PASSWORD:-}" ]; then
+  ACCOUNT_ARG=("-Pandroid.testInstrumentationRunnerArguments.birdoEmail=${BIRDO_PROFILE_EMAIL}"
+    "-Pandroid.testInstrumentationRunnerArguments.birdoPassword=${BIRDO_PROFILE_PASSWORD}")
+  echo "Recording the signed-in start too (test account supplied)."
+elif [ -n "${BIRDO_PROFILE_EMAIL:-}${BIRDO_PROFILE_PASSWORD:-}" ]; then
+  echo "Set both BIRDO_PROFILE_EMAIL and BIRDO_PROFILE_PASSWORD, or neither." >&2
+  exit 2
 else
-  echo "BIRDO_PROFILE_ACCOUNT_NUMBER unset: recording the fresh-install start only."
+  echo "BIRDO_PROFILE_EMAIL and BIRDO_PROFILE_PASSWORD unset: recording the fresh-install start only."
 fi
 
 if [ "$CONNECTED" = "1" ]; then

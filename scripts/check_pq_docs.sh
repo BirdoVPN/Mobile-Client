@@ -61,20 +61,25 @@ FORBIDDEN=(
     "CLEAN only|PQClean is no longer a dependency of anything in this repo."
 )
 
-# Search the whole tree except build output, VCS metadata and vendored deps.
-# `git ls-files` would miss a file added but not staged, which is exactly when
-# a wrong claim is easiest to land.
-PRUNE=(-name .git -o -name target -o -name build -o -name node_modules -o -name .gradle -o -name .idea)
+# Search every file of the repository except build output and vendored deps.
+# repo_files.py also lists a file added but not staged, which is exactly when
+# a wrong claim is easiest to land. A list it cannot give stops the check.
+command -v python3 >/dev/null 2>&1 && PY=python3 || PY=python
+FILES="$(mktemp)"
+trap 'rm -f "$FILES"' EXIT
+if ! "$PY" -B scripts/repo_files.py . --skip target --skip build --skip node_modules --skip .gradle --skip .idea >"$FILES"; then
+    echo "::error::check_pq_docs: no list of the repository's files, so nothing was checked" >&2
+    exit 1
+fi
 
 FAILED=0
 for entry in "${FORBIDDEN[@]}"; do
     pattern="${entry%%|*}"
     why="${entry#*|}"
     # -I: skip binaries. The exemption marker must be on the SAME line.
-    hits=$(find . \( "${PRUNE[@]}" \) -prune -o -type f -print0 \
-        | xargs -0 grep -InH -- "$pattern" 2>/dev/null \
+    hits=$(xargs -0 grep -InH -- "$pattern" <"$FILES" 2>/dev/null \
         | grep -v -- "$EXEMPT_MARKER" \
-        | grep -v '^\./scripts/check_pq_docs\.sh:' || true)
+        | grep -v '^scripts/check_pq_docs\.sh:' || true)
     if [ -n "$hits" ]; then
         echo "::error::check_pq_docs: \"$pattern\" is still claimed in this repo. $why" >&2
         printf '%s\n' "$hits" | sed 's/^/    /' >&2

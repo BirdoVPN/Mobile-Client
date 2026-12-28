@@ -146,6 +146,85 @@ final class TunnelRetryTests: XCTestCase {
         XCTAssertFalse(budget.admit(now: 1602))
     }
 
+    /// One dead zone: a round, the answer 5 s later, then `readings` as
+    /// (seconds after the answer, received bytes).
+    private func deadZone(at start: TimeInterval, in budget: inout TunnelRetryBudget,
+                          then readings: [(TimeInterval, Int64)]) -> Bool {
+        guard budget.admit(now: start) else { return false }
+        budget.ended(.answered, now: start + 5)
+        for (after, received) in readings { budget.read(received: received, now: start + 5 + after) }
+        return true
+    }
+
+    /// A train: the server answers after each dead zone and carries data. Six
+    /// of them in ten minutes, and the VPN stays.
+    func testATunnelThatCarriesDataAgainHasAllRoundsBack() {
+        var budget = TunnelRetryBudget()
+        for zone in 0..<6 {
+            XCTAssertTrue(deadZone(at: 1000 + TimeInterval(zone) * 100, in: &budget,
+                                   then: [(10, 5000), (20, 9000), (30, 14_000), (40, 21_000)]), "dead zone \(zone + 1)")
+        }
+    }
+
+    /// The server shakes hands and carries nothing: no reading grows, and the
+    /// fourth round is refused. The same for a network that lets a new
+    /// connection through and drops it within the first 30 s.
+    func testAHandshakeWithoutDataGivesNoRoundBack() {
+        let networks: [[(TimeInterval, Int64)]] = [
+            [(10, 92), (20, 92), (30, 92), (40, 92)],
+            [(10, 30_000), (20, 44_000), (30, 44_000), (40, 44_000)],
+            [(10, 30_000), (40, 44_000)], // read as an idle tunnel, every 30 s
+        ]
+        for readings in networks {
+            var budget = TunnelRetryBudget()
+            for zone in 0..<3 {
+                XCTAssertTrue(deadZone(at: 1000 + TimeInterval(zone) * 65, in: &budget, then: readings))
+            }
+            XCTAssertFalse(budget.admit(now: 1195), "\(readings)")
+        }
+    }
+
+    /// Both readings have to come 30 s or more after the answer, and the answer
+    /// is the last one.
+    func testWhenDataProvesTheTunnel() {
+        func isProven(_ readings: [(TimeInterval, Int64)]) -> Bool {
+            var budget = TunnelRetryBudget()
+            _ = budget.admit(now: 900)
+            _ = budget.admit(now: 950)
+            _ = deadZone(at: 1000, in: &budget, then: readings)
+            return budget.admit(now: 1100)
+        }
+        XCTAssertTrue(isProven([(30, 5000), (40, 5001)]))
+        XCTAssertFalse(isProven([(29, 5000), (40, 9000)]), "the first reading is too early")
+        XCTAssertFalse(isProven([(30, 5000), (40, 5000)]), "nothing arrived")
+        XCTAssertFalse(isProven([(30, 5000)]), "one reading shows no growth")
+        XCTAssertFalse(isProven([(30, 5000), (40, 800)]), "WireGuard started anew at zero")
+        XCTAssertTrue(isProven([(30, 5000), (40, 800), (50, 900)]))
+
+        // Two rounds, and data between the answers only: the later answer has
+        // not been proven.
+        var budget = TunnelRetryBudget()
+        _ = deadZone(at: 1000, in: &budget, then: [(30, 5000)])
+        _ = deadZone(at: 1050, in: &budget, then: [(10, 9000), (40, 9500)])
+        XCTAssertTrue(budget.admit(now: 1110))
+        XCTAssertFalse(budget.admit(now: 1120))
+    }
+
+    /// The phone went offline during the round: nobody can answer then, so it
+    /// is not counted. A silent server is.
+    func testAPausedRoundIsNotCounted() {
+        var budget = TunnelRetryBudget()
+        for round in 0..<8 {
+            XCTAssertTrue(budget.admit(now: 1000 + TimeInterval(round) * 10), "round \(round + 1)")
+            budget.ended(.paused, now: 1005 + TimeInterval(round) * 10)
+        }
+        for round in 0..<3 {
+            XCTAssertTrue(budget.admit(now: 1100 + TimeInterval(round) * 10))
+            budget.ended(.silent, now: 1105 + TimeInterval(round) * 10)
+        }
+        XCTAssertFalse(budget.admit(now: 1200))
+    }
+
     // MARK: - Where it is wired
 
     private let iosRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -183,12 +262,18 @@ final class TunnelRetryTests: XCTestCase {
         assertInOrder(["DeadTunnelProbe.decision(verdict: verdict, answer: answer)",
                        "TunnelRetry.applies(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed,",
                        "retries.admit(now: Date().timeIntervalSince1970)",
-                       "switch await askServerAgain() {",
+                       "let outcome = await askServerAgain()",
+                       "retries.ended(outcome, now: Date().timeIntervalSince1970)",
+                       "switch outcome {",
                        "case .answered, .paused:", "liveness = DeadTunnelDetector.Liveness()", "return",
                        "case .stopped:", "return",
                        "case .silent:", "break",
                        "recordFailure(reason)",
                        "switch decision {"], in: live)
+        // Each reading of a live tunnel can give the rounds back.
+        assertInOrder(["DeadTunnelDetector.assess(", "switch verdict {", "case .alive:",
+                       "retries.read(received: sample.rx, now: Date().timeIntervalSince1970)", "return",
+                       "case .skippedAfterSuspend:", "return"], in: live)
         // One budget for the whole session, not a new one for each check.
         let loop = slice(provider, from: "private func startHeartbeat(", to: "\n    }\n")
         assertInOrder(["var retries = TunnelRetryBudget()", "while !Task.isCancelled {",

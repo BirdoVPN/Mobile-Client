@@ -52,6 +52,32 @@ struct KillSwitchSystemState: Equatable, Sendable {
     }
 }
 
+/// The mark that tells the tunnel extension "iOS dials again after a cancel"
+/// (`TunnelBreakerStore.onDemandArmed`). The extension holds a dead tunnel, or
+/// ends the VPN without a second try and without a word, on this mark alone.
+///
+/// The app writes it when it arms or disarms its rule. That is its own edit,
+/// not what the system holds: a save can fail, and "Connect On Demand" can be
+/// switched off in iOS Settings. So every fresh reading of the system's copy
+/// (`VPNManager.refreshKillSwitchState`) corrects it.
+enum OnDemandMark {
+    /// What to write after a reading, nil to leave the mark alone.
+    ///
+    /// - Parameters:
+    ///   - mark: the mark as it stands.
+    ///   - system: the system's copy. nil when it could not be read: that says
+    ///     nothing about the rule.
+    static func correction(of mark: Bool, by system: KillSwitchSystemState?) -> Bool? {
+        guard let system else { return nil }
+        // `configurationEnabled` does not count: a profile that is not the
+        // chosen one at the moment keeps its rule.
+        let dialsAgain = system.onDemandEnabled && system.hasConnectRule
+        // The same mark is not written again: the store deletes it first, and
+        // the extension could read it in between.
+        return dialsAgain == mark ? nil : dialsAgain
+    }
+}
+
 /// What the Home chip says.
 enum KillSwitchChip: Equatable, Sendable {
     /// Nothing to say.

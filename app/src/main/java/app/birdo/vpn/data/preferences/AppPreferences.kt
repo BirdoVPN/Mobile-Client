@@ -451,6 +451,18 @@ class AppPreferences @Inject constructor(
         get() = prefs.getBoolean(KEY_SESSION_SHOULD_BE_UP, false)
         set(value) = prefs.edit(commit = true) { putBoolean(KEY_SESSION_SHOULD_BE_UP, value) }
 
+    /**
+     * MR-948: the user has been told that Android would not let the VPN come
+     * back by itself, and no VPN service has run since. Every new process
+     * tries again (the home-screen widget alone can start one every 30
+     * minutes), and without this each refusal alerted anew once the last alert
+     * was swiped away. commit(), as above: the process that was refused can
+     * end right after.
+     */
+    var startRefusalTold: Boolean
+        get() = prefs.getBoolean(KEY_START_REFUSAL_TOLD, false)
+        set(value) = prefs.edit(commit = true) { putBoolean(KEY_START_REFUSAL_TOLD, value) }
+
     // ── One-shot notices ─────────────────────────────────────────
 
     /**
@@ -501,6 +513,7 @@ class AppPreferences @Inject constructor(
         private const val KEY_LAST_SERVER = "last_server_id"
         private const val KEY_LAST_SERVER_AUTO_PICKED = "last_server_auto_picked"
         private const val KEY_SESSION_SHOULD_BE_UP = "session_should_be_up"
+        private const val KEY_START_REFUSAL_TOLD = "start_refusal_told"
         private const val KEY_LAST_KNOWN_PLAN = "last_known_plan"
         private const val KEY_PRIVACY_ACCEPTED = "privacy_policy_accepted"
         private const val KEY_PRIVACY_TIMESTAMP = "privacy_consent_timestamp"

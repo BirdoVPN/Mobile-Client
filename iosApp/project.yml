@@ -522,6 +522,10 @@ targets:
       # notification when the VPN ends all the same. Foundation-only.
       - path: iosApp/Services/TunnelRetry.swift
       - path: iosApp/Services/TunnelEndNotice.swift
+      # The time iOS lends the app while it stops the tunnel and dials again.
+      # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
+      # in PlatformCompat.swift (above).
+      - path: iosApp/Services/BackgroundTime.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled

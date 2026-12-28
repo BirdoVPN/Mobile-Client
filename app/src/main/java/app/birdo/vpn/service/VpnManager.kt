@@ -6,7 +6,6 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.SystemClock
-import app.birdo.vpn.BuildConfig
 import app.birdo.vpn.utils.FaultReporter
 import app.birdo.vpn.utils.PlayIntegrityManager
 import app.birdo.vpn.data.auth.TokenManager
@@ -1336,7 +1335,7 @@ class VpnManager @Inject constructor(
                     // BirdoShield (D18): read at dial time like stealth, so a flip while
                     // connected reaches the server on the reapply reconnect, not before.
                     dnsFiltering = shieldInEffect(dialGate),
-                )
+                ).also { noteAttestation(integrityToken, it) }
             }
 
             when (result) {
@@ -1467,7 +1466,7 @@ class VpnManager @Inject constructor(
                     integrityToken = integrityToken,
                     // BirdoShield (D18) — the multi-hop twin of the single hop's flag.
                     dnsFiltering = shieldInEffect(dialGate),
-                )
+                ).also { noteAttestation(integrityToken, it) }
             }
 
             when (result) {
@@ -2024,6 +2023,26 @@ class VpnManager @Inject constructor(
         val prior = _state.value
         val gen = beginDial(origin, prior)
         if (resume) resumeTap.set(ResumeTap(gen, elapsedRealtime()))
+        return when (val wanted = wantedConnection(multiHopEntitled, activeMultiHop)) {
+            is MultiHopPolicy.NewConnection.MultiHop ->
+                dialMultiHop(wanted.entryNodeId, wanted.exitNodeId, null, gen, prior)
+            MultiHopPolicy.NewConnection.SingleHop -> {
+                val last = prefs.lastServerId
+                if (last != null) dialSingle(last, null, gen, prior, lastServerOrigin()) else quickDial(gen, prior)
+            }
+            MultiHopPolicy.NewConnection.RefuseIncompletePair, null -> refuseWithoutRoute(wanted)
+        }
+    }
+
+    /**
+     * What the settings ask for now; null when Multi-Hop is on and nobody
+     * knows whether the plan has it. [live]: the live or last route, which
+     * comes before the saved pair.
+     */
+    private fun wantedConnection(
+        multiHopEntitled: Boolean?,
+        live: Pair<String, String>?,
+    ): MultiHopPolicy.NewConnection? {
         // ONE entitlement rule for every dial (REVIEW-AND-007): what the caller
         // knows, else the persisted last-known plan. Headless and quick dials
         // used to read the raw pref, which a lapsed plan never clears, so an
@@ -2035,33 +2054,29 @@ class VpnManager @Inject constructor(
         val armed = prefs.multiHopEnabled && entitled != false
         // The live or last route rebuilds that pair — but only while Multi-Hop
         // is still armed and not known to be lapsed (REVIEW-AND-019).
-        val route = activeMultiHop?.takeIf { armed }
-        val decision = if (route != null) {
+        val route = live?.takeIf { armed }
+        val wanted = if (route != null) {
             MultiHopPolicy.NewConnection.MultiHop(route.first, route.second)
         } else {
             MultiHopPolicy.forNewConnection(armed, prefs.multiHopEntryNodeId, prefs.multiHopExitNodeId)
         }
-        if (decision is MultiHopPolicy.NewConnection.MultiHop && entitled == null) {
+        return wanted.takeUnless { it is MultiHopPolicy.NewConnection.MultiHop && entitled == null }
+    }
+
+    /** Refuse a dial whose Multi-Hop route cannot be told ([wantedConnection]). */
+    private fun refuseWithoutRoute(wanted: MultiHopPolicy.NewConnection?): ApiResult.Error {
+        val (message, kind) = if (wanted == null) {
             // Armed, plan unknown: neither guess. A single hop would silently
             // downgrade a paying user's jurisdiction; Multi-Hop would dead-end a
             // lapsed one. Opening the app loads the plan.
-            publishError(SessionCopy.SETUP_REQUIRED, FailureKind.SETUP_REQUIRED)
-            return ApiResult.Error(SessionCopy.SETUP_REQUIRED)
-        }
-        return when (decision) {
-            is MultiHopPolicy.NewConnection.MultiHop ->
-                dialMultiHop(decision.entryNodeId, decision.exitNodeId, null, gen, prior)
+            SessionCopy.SETUP_REQUIRED to FailureKind.SETUP_REQUIRED
+        } else {
             // Armed but incomplete: refuse rather than quietly substitute a
             // single hop — the downgrade the policy exists to prevent.
-            MultiHopPolicy.NewConnection.RefuseIncompletePair -> {
-                publishError(SessionCopy.INCOMPLETE_MULTI_HOP, FailureKind.REFUSED)
-                ApiResult.Error(SessionCopy.INCOMPLETE_MULTI_HOP)
-            }
-            MultiHopPolicy.NewConnection.SingleHop -> {
-                val last = prefs.lastServerId
-                if (last != null) dialSingle(last, null, gen, prior, lastServerOrigin()) else quickDial(gen, prior)
-            }
+            SessionCopy.INCOMPLETE_MULTI_HOP to FailureKind.REFUSED
         }
+        publishError(message, kind)
+        return ApiResult.Error(message)
     }
 
     /** Re-dial the session the supervisor is recovering, without bumping the generation. */
@@ -2093,7 +2108,25 @@ class VpnManager @Inject constructor(
             if (verdict == HeartbeatPolicy.Verdict.SERVER_GONE) avoidServerId = prefs.lastServerId
         }
         val prior = _state.value
-        val route = activeMultiHop
+        // MR-3460: a start by Android that has not been up yet rebuilds nothing.
+        // It asks the settings again, as its first dial did: the server cards
+        // are open while it waits, and a choice made there counts at once.
+        val route = if (session.owner == ReconnectPolicy.Owner.HEADLESS && !session.established) {
+            when (val wanted = wantedConnection(multiHopEntitled = null, live = null)) {
+                is MultiHopPolicy.NewConnection.MultiHop -> wanted.entryNodeId to wanted.exitNodeId
+                MultiHopPolicy.NewConnection.SingleHop -> null
+                MultiHopPolicy.NewConnection.RefuseIncompletePair, null -> {
+                    // The last try's tunnel comes down first, as before every
+                    // re-dial: with the kill switch off the service leaves a
+                    // dead one up for that, and nothing goes through it.
+                    if (!teardownLiveSession(prior, gen)) return
+                    refuseWithoutRoute(wanted)
+                    return
+                }
+            }
+        } else {
+            activeMultiHop
+        }
         val last = prefs.lastServerId
         when {
             route != null -> dialMultiHop(route.first, route.second, null, gen, prior)
@@ -2730,13 +2763,25 @@ class VpnManager @Inject constructor(
      * first, before the nonce round trip, so a connect that is not due costs
      * neither a request to our backend nor — the point of the change — a request
      * to Google from the user's real IP at the exact moment they start a VPN
-     * session. See [PlayIntegrityManager] for the window and what it costs.
+     * session. See [PlayIntegrityManager] for the rule and what it costs.
      */
     private suspend fun requestAttestationToken(): String? {
-        if (!BuildConfig.IS_PLAY_BUILD) return null
+        // False on every build that is not Google Play's.
         if (!PlayIntegrityManager.isAttestationDue(context)) return null
         val nonce = repository.getAttestationNonce() ?: return null
         return PlayIntegrityManager.requestToken(context, nonce)
+    }
+
+    /**
+     * MR-997: the check has worked once our server answered the connect that
+     * carried the token, and this install never asks Google again. A refusal
+     * for another reason (data allowance, plan, device limit) counts too: the
+     * token is judged before those. An error does not: a token the server
+     * rejects is a 403, and after a timeout nobody knows. Called inside the
+     * request, which outlives a dial that a newer one or the watchdog cancels.
+     */
+    private fun noteAttestation(integrityToken: String?, answer: ApiResult<*>) {
+        if (integrityToken != null && answer is ApiResult.Success) PlayIntegrityManager.markWorked(context)
     }
 
     // ── Disconnects ───────────────────────────────────────────────────
