@@ -185,12 +185,10 @@ class PublicClaimsGuardTest {
     }
 
     @Test
-    fun `F-Droid declares the crash reporter's library, as long as the APK has it, and the Play libraries`() {
+    fun `F-Droid declares the Play libraries, and no tracking since the crash reporter's library is gone`() {
         val yml = text("fdroid/metadata/app.birdo.vpn.yml")
         val anti = Regex("""AntiFeatures:\s*\n((?:\s+-\s+\w+\s*\n)+)""").find(yml)?.groupValues?.get(1).orEmpty()
-        listOf("NonFreeNet", "NonFreeDep", "Tracking").forEach {
-            assertTrue("F-Droid AntiFeatures lost $it", anti.contains(it))
-        }
+        assertEquals(listOf("NonFreeNet", "NonFreeDep"), Regex("[A-Za-z]+").findAll(anti).map { it.value }.toList())
     }
 
     @Test

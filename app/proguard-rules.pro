@@ -32,7 +32,7 @@
 # LIBRARY CONSUMER RULES ARE APPLIED AUTOMATICALLY and are almost always better
 # than a hand-written copy: they are written by the library author, updated with
 # the library, and scoped by -if/@annotation instead of by package wildcard.
-# Retrofit, OkHttp, kotlinx.serialization and Sentry all ship them. Before
+# Retrofit, OkHttp and kotlinx.serialization all ship them. Before
 # adding a keep for a third-party library, read
 # app/build/outputs/mapping/release/configuration.txt — R8 writes the fully
 # merged configuration there, naming the source file of every rule.
@@ -261,22 +261,6 @@
 # would otherwise fail the build outright.
 -dontwarn okhttp3.**
 -dontwarn okio.**
-
-# Sentry (nothing starts it; the library goes in the next pull request)
-#
-# The blanket `-keep class io.sentry.** { *; }` that used to live here produced
-# 14,384 of the 17,829 total R8 seeds — 80.7% of everything R8 was forbidden to
-# touch — and left 1,239 io/sentry class descriptors unobfuscated in the DEX,
-# against 107 for all of app.birdo.
-#
-# It was also unnecessary. The Sentry AAR ships complete, full-mode-aware
-# consumer rules of its own: an NDK Class.forName keep, a DebugImage JNI keep, a
-# native-methods keep, an enum keep, -keeppackagenames, and keepnames for every
-# Integration. Those are exactly what stack traces need; the blanket rule added
-# nothing except forbidding R8 from optimising the rest of the library.
-#
-# -dontwarn is retained: it suppresses build noise and keeps nothing.
--dontwarn io.sentry.**
 
 # Stack-trace readability under R8.
 #

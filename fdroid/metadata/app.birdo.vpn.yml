@@ -8,13 +8,9 @@ License: CC-BY-NC-4.0
 #    Google's proprietary Play Billing and Play Integrity libraries. This is
 #    the same APK as GitHub Releases; both libraries are compiled in and are
 #    active only in the Google Play build (BuildConfig.IS_PLAY_BUILD).
-#  - Tracking: the APK still contains the Sentry crash-reporting library, but
-#    the app never starts it and sends no reports. Declared until a release
-#    without the library.
 AntiFeatures:
   - NonFreeNet
   - NonFreeDep
-  - Tracking
 AuthorName: Birdo Networks Ltd
 AuthorWebSite: https://birdo.app
 WebSite: https://birdo.app
@@ -72,8 +68,7 @@ Description: |-
     you connect to
   * Accounts can be created without an email address
 
-  Crash reporting: the app sends no crash or error reports. The APK still
-  contains the Sentry library from earlier versions; the app never starts it.
+  Crash reporting: the app sends no crash or error reports.
 
   This build is distributed outside Google Play and is signed with Birdo's own
   release key. It is the same APK published on GitHub Releases. A BirdoVPN

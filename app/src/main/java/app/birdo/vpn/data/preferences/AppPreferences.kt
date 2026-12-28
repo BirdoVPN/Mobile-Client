@@ -526,6 +526,7 @@ class AppPreferences @Inject constructor(
          * crash reports).
          */
         const val CURRENT_CONSENT_VERSION = 2
+        // Only for forgetCrashReportChoice: nothing asks what these two say.
         private const val KEY_CRASH_REPORTS = "crash_reports_enabled"
         private const val KEY_CRASH_REPORTS_SINCE = "crash_reports_enabled_since"
         private const val KEY_LOCAL_NETWORK_SHARING = "local_network_sharing"
