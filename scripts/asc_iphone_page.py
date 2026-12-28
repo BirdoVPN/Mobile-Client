@@ -1,56 +1,73 @@
 #!/usr/bin/env python3
-"""Read the iPhone app's App Store page and say what is not as wanted. It changes nothing.
+"""Compare the iPhone app's App Store page with our files, fill it in, and hand the version in to App Review.
 
 store-assets/iphone-app-store/page.json holds what is wanted: the version, the build, the language, the sha256
-of each text and of the note for App Review, and the name, size and sha256 of each picture. The texts are not
-in it. A sum is that of the text as a file: line ends LF, one at the end.
+of each text and of the note for App Review, and the name, size and sha256 of each picture. The texts and the
+pictures lie beside it. The note is not public: fill gets it as the secret ASC_REVIEW_NOTE. A text's sum is that
+of its file: line ends LF, one at the end.
 
-Modes:
+Modes, one for each start:
   plan      Reads the page. Says for each point what it found, what is to be filled in, and what would hold up
             a filling, a hand-in and a release now. Exit 1 only if something could not be read.
+  fill      Looks at everything as plan does and stops if something holds up a filling. Then makes the version if
+            it is not there, writes what differs, and reads everything again. Exit 1 unless all of that is there.
+  send      Looks at everything as plan does and stops if anything is not as wanted, be it one old picture that is
+            still there. Then hands this one version in and says what state Apple gives it.
   checksum  Prints the sha256 of page.json and asks nobody anything.
+fill and send are told the first 12 characters of that sum, so they do what was read and agreed, or nothing. They
+start only if the run before was green (see run_before): after a red run comes plan.
 
-IT CANNOT WRITE. Every request goes through permit(), which lets only GET through, only to the addresses in the
-table READS, with the fields that stand there, and only for the one app and things this run has read as its
-parts. Handing in and releasing are done by hand in App Store Connect. The password for App Review is never asked for.
+WHAT IT MAY WRITE. Every request goes through permit(). Reads go only to the addresses in the table READS, with the
+fields that stand there. Writes are refused until everything has been looked at. Then the mode opens its own list,
+writes_of(), with our values and no others, and only for parts of this one version of the iPhone app. Each write is
+sent once and then looked for by reading, also after an error, which does not say that nothing happened. It never
+releases, never answers App Review, and has no way to prices, countries, agreements, declarations, purchases, users,
+the Mac app, the version on sale, the name, or the sign-in for App Review, whose password it never asks for.
 
 THE LOG IS PUBLIC. It says SAME, DIFFERENT, THERE, MISSING or NONE, and names states, versions, builds, languages,
-our products, Apple's names for screens and the codes of countries that are not as expected. Never a text, a note,
-a contact, a sign-in or a price: these become one of those words where they are read. Of an error it shows Apple's
-code, never the sentence.
+our products and the number of devices each tells, Apple's names for screens and the codes of countries that are not
+as expected. Never a text, a note, a contact, a sign-in or a price: these become one of those words where they are
+read. Of an error it shows Apple's code and the name of the field, never the sentence.
 
 Uses the three secrets altool uses, and helpers of asc_store_page.py (the Mac's page), which it does not change.
 Written after Apple's App Store Connect API 4.6.1, https://developer.apple.com/documentation/appstoreconnectapi
 
 Usage: asc_iphone_page.py --mode plan --version 1.4.42 --build 10443
+       asc_iphone_page.py --mode fill|send --version 1.4.42 --build 10443 --page <12 characters>
 Test:  python3 scripts/tests/asc_iphone_page_test.py (Android CI "CI gate self-tests")
 """
 import argparse
 import collections
+import datetime
 import hashlib
 import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from asc_store_page import AppleError, Refused, Stop, flat, send, state_of, token_source  # noqa: E402
+from asc_store_page import PICTURE_READY, AppleError, Refused, Stop, flat, png_size, send, state_of, token_source  # noqa: E402
 
 ROOT = "https://api.appstoreconnect.apple.com/"
 APP_ID, BUNDLE_ID, PLATFORM = "6762492199", "app.birdo.vpn", "IOS"
 WANTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "store-assets", "iphone-app-store", "page.json")
+RUNS = "https://api.github.com/repos/BirdoVPN/Mobile-Client/actions/workflows/asc-iphone-page.yml/runs?branch=main&per_page=100"
 CONTACT_EMAIL = "admin@birdo.app"  # it stands in this repository's README, too
 PRIVACY_LINK = "https://birdo.app/privacy"
-OLD_NOTE_PHRASE = "request logs"  # what the note of the version on sale is known by
+OLD_NOTE_PHRASE = "request logs"  # asked of the note of the version on sale, only to say it
 DEVICES = {"operative": 3, "sovereign": 5}  # what the description of each plan's subscriptions has to say
+NUMBERS = {word: n for n, word in enumerate("one two three four five six seven eight nine ten".split(), 1)}
 
 # Where the app is meant to be available. A hand-in and a release wait while it can be bought in one of NOT_SOLD_IN.
 SOLD_IN = set("AUS AUT BEL BGR CAN CYP CZE DEU DNK ESP EST FIN GBR GRC HRV HUN IRL ISL ITA KOR LTU LUX LVA MLT NLD NOR NZL POL "
               "PRT ROU SVK SVN SWE USA".split())
 NOT_SOLD_IN = ("FRA", "JPN")
 
+# Apple's limits, in characters. The subtitle stands in App Information; the name there is only compared.
 VERSION_TEXTS, APP_TEXTS = ("whatsNew", "promotionalText", "description", "keywords"), ("name", "subtitle")
+LIMITS = {"whatsNew": 4000, "promotionalText": 170, "description": 4000, "keywords": 100, "subtitle": 30}
 # Apple's fixed names for the store and the screen. The group a picture belongs to is looked up with them, as Apple
 # asks: https://developer.apple.com/documentation/appstoreconnectapi/discovering-asset-specifications
 SCREENS = {
@@ -58,16 +75,21 @@ SCREENS = {
     "ipad-13": ("IPAD_APP_STORE", "IPAD_13_DISPLAY"),
 }
 OLD_LIST = {"APP_IPHONE_67": "iphone-6.9", "APP_IPAD_PRO_3GEN_129": "ipad-13"}  # the same two in Apple's deprecated list
-PICTURE = "APP_SCREENSHOT"
+PICTURE, CATEGORY = "APP_SCREENSHOT", "APP_SCREENSHOTS_AND_PREVIEWS"
 
 FILLING, HAND_IN, RELEASE = "a filling", "a hand-in", "a release"
 ALL = (FILLING, HAND_IN, RELEASE)
-# DEVELOPER_REJECTED: taken back by us. After a refusal by Apple (REJECTED and the like) a person looks first.
-CAN_BE_FILLED = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED"}
+# DEVELOPER_REJECTED: taken back by us. After a refusal by Apple a person looks first, and fill goes on only with a
+# new page.json that names the refused one (afterRefusalOf).
+CAN_BE_FILLED, REFUSED = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED"}, {"REJECTED", "METADATA_REJECTED"}
 RIGHT_STATE = {FILLING: CAN_BE_FILLED, HAND_IN: CAN_BE_FILLED | {"READY_FOR_REVIEW"}, RELEASE: {"PENDING_DEVELOPER_RELEASE"}}
 FINISHED = {"READY_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_VERSION"}
+WITH_APPLE = {"WAITING_FOR_REVIEW", "IN_REVIEW"}
+MAC_APART_FROM = (1, 4, 43)  # from this version on, an open submission of the Mac app does not hold up the iPhone's hand-in
+# Seconds before a READ is tried again: after no answer or one that says "not now", or if a write does not show yet.
+PAUSES, NOT_NOW = (5, 20, None), {429, 500, 502, 503, 504}
 
-# Every request there is: the address (ID: an id that this run has read) and what is asked for.
+# Every read there is: the address (ID: an id that this run has read) and what is asked for.
 READS = {
     "apps/ID": {"fields[apps]": "bundleId"},
     "apps/ID/appStoreVersions": {
@@ -83,13 +105,17 @@ READS = {
     "apps/ID/appInfos": {"fields[appInfos]": "state"},
     "appInfos/ID/appInfoLocalizations": {"fields[appInfoLocalizations]": "locale,name,subtitle,privacyPolicyUrl"},
     "appAssetLibraryRefData": {
-        "filter[features]": "APP_STORE_VERSIONS", "fields[appAssetLibraryRefData]": "placementProfileGroups,placementTypes"},
+        "filter[features]": "APP_STORE_VERSIONS",
+        "fields[appAssetLibraryRefData]": "placementProfileGroups,placementTypes,imageSpecs,features"},
+    "apps/ID/assetLibrary": {"fields[appAssetLibraries]": "images"},
+    "appAssetLibraries/ID/images": {"filter[category]": CATEGORY, "fields[appAssetLibraryImages]": "referenceName,fileSize,state"},
+    "appAssetLibraryImages/ID": {"fields[appAssetLibraryImages]": "state,specId"},
     "appStoreVersionLocalizations/ID/placements": {
         "sort": "placementGroupPosition", "include": "image",
-        "fields[appAssetLibraryPlacements]": "placementType,placementGroup,image",
-        "fields[appAssetLibraryImages]": "referenceName,fileName,fileSize"},
+        "fields[appAssetLibraryPlacements]": "placementType,placementGroup,state,image",
+        "fields[appAssetLibraryImages]": "referenceName,fileName,fileSize,state"},
     "appStoreVersionLocalizations/ID/appScreenshotSets": {
-        "include": "appScreenshots", "limit[appScreenshots]": 50, "fields[appScreenshots]": "fileSize",
+        "include": "appScreenshots", "limit[appScreenshots]": 50, "fields[appScreenshots]": "fileSize,fileName,sourceFileChecksum,assetDeliveryState",
         "fields[appScreenshotSets]": "screenshotDisplayType,appScreenshots"},
     "appStoreVersionLocalizations/ID/appPreviewSets": {
         "include": "appPreviews", "limit[appPreviews]": 50, "fields[appPreviews]": "fileSize", "fields[appPreviewSets]": "previewType,appPreviews"},
@@ -114,12 +140,53 @@ READS = {
 ADDED = {"limit", "cursor", "filter[version]"}
 
 
-def permit(method, path, added, body, seen):
-    """The full list of what to ask for at this address. Raises Refused if this run may not ask."""
+def writes_of(mode, wanted=None, files=None, groups=()):
+    """Every write there is: {(method, address): (type, the values it may have, {relationship: type})}. A new thing
+    gets one of these sets of values whole, a change some of one set. All else is refused before it is sent."""
+    version, texts = {"appStoreVersion": "appStoreVersions"}, {"appStoreVersionLocalization": "appStoreVersionLocalizations"}
+    if mode == "fill":
+        by_hand, review = {"releaseType": "MANUAL"}, {"notes": files.note, "contactEmail": CONTACT_EMAIL}
+        return {
+            ("POST", "appStoreVersions"): ("appStoreVersions", [{"platform": PLATFORM, "versionString": wanted.version, **by_hand}], {"app": "apps"}),
+            ("PATCH", "appStoreVersions/ID"): ("appStoreVersions", [{**by_hand, "earliestReleaseDate": None}], {}),
+            ("PATCH", "appStoreVersions/ID/relationships/build"): ("builds", None, {}),
+            ("PATCH", "appStoreVersionLocalizations/ID"): ("appStoreVersionLocalizations", [{name: files.texts[name] for name in VERSION_TEXTS}], {}),
+            ("PATCH", "appInfoLocalizations/ID"): ("appInfoLocalizations", [{"subtitle": files.texts["subtitle"]}], {}),
+            ("POST", "appStoreVersionPhasedReleases"): ("appStoreVersionPhasedReleases", [{"phasedReleaseState": "INACTIVE"}], version),
+            ("PATCH", "appStoreReviewDetails/ID"): ("appStoreReviewDetails", [review], {}),
+            ("POST", "appStoreReviewDetails"): ("appStoreReviewDetails", [review], version),
+            ("POST", "appAssetLibraryImages"): ("appAssetLibraryImages", [p.values for p in files.pictures], {"assetLibrary": "appAssetLibraries"}),
+            ("PATCH", "appAssetLibraryImages/ID"): ("appAssetLibraryImages", [{"uploaded": True}], {}),
+            ("POST", "appAssetLibraryPlacements"): (
+                "appAssetLibraryPlacements", [{"placementType": PICTURE, "placementGroup": group} for group in groups], {"image": "appAssetLibraryImages", **texts}),
+            ("POST", "appAssetLibraryPlacementOrderingRequests"): (
+                "appAssetLibraryPlacementOrderingRequests", [{"placementGroup": group} for group in groups],
+                {"orderedPlacements": "appAssetLibraryPlacements", **texts}),
+            # Only what put_pictures() has named as an old picture of this version, once the new ones stand beside it.
+            ("DELETE", "appAssetLibraryPlacements/ID"): (None, None, {}),
+        }
+    if mode == "send":
+        return {
+            ("POST", "reviewSubmissions"): ("reviewSubmissions", [{"platform": PLATFORM}], {"app": "apps"}),
+            ("POST", "reviewSubmissionItems"): ("reviewSubmissionItems", [{}], {"reviewSubmission": "reviewSubmissions", **version}),
+            ("PATCH", "reviewSubmissions/ID"): ("reviewSubmissions", [{"submitted": True}], {}),
+        }
+    return {}
+
+
+def permit(method, path, added, body, seen, own=None, writes=None):
+    """The full list of what to ask for at this address, {} for a write. Raises Refused if this run may not do it.
+
+    `seen` holds what this run has read as a part of our app, `own` what belongs to the one version it fills or hands
+    in, and `writes` is the list of the mode, empty until the mode has opened it.
+    """
     parts = path.split("/")
     shape = "/".join([parts[0]] + ["ID"] * (len(parts) > 1) + parts[2:])
-    if method != "GET" or body is not None:
-        raise Refused("refused, nothing was sent: %s %s. This script only reads" % (method, shape))
+    if method != "GET":
+        permit_write(method, shape, parts, added, body, own or {}, writes or {})
+        return {}
+    if body is not None:
+        raise Refused("refused, nothing was sent: a read of %s with data" % shape)
     if shape not in READS or set(added) - ADDED:
         raise Refused("refused, nothing was sent: this script does not read %s, or not in this way" % shape)
     if len(parts) > 1 and parts[1] not in seen.get(parts[0], ()):
@@ -130,27 +197,84 @@ def permit(method, path, added, body, seen):
     return asked
 
 
+def permit_write(method, shape, parts, added, body, own, writes):
+    def refuse(why):
+        raise Refused("refused, nothing was sent: %s %s, %s" % (method, shape, why))
+
+    def exact(value):  # True is not 1
+        return json.dumps(value, sort_keys=True)
+
+    if (method, shape) not in writes or added:
+        refuse("this run does not write that")
+    if len(parts) > 1 and parts[1] not in own.get("old pictures" if method == "DELETE" else parts[0], ()):
+        refuse("not a part of the version that was named")
+    kind, values, links = writes[method, shape]
+    if method == "DELETE":
+        if body is not None:
+            refuse("a deletion takes no data")
+        return
+    data = body["data"]
+    if values is None:  # a relationship by itself
+        if exact(body) != exact({"data": {"type": kind, "id": data["id"]}}) or data["id"] not in own.get(kind, ()):
+            refuse("not the build that was named")
+        return
+    if set(body) != {"data"} or set(data) - {"attributes", "relationships"} != ({"type", "id"} if method == "PATCH" else {"type"}) or data["type"] != kind:
+        refuse("unexpected data")
+    if method == "PATCH" and data["id"] != parts[1]:
+        refuse("the data name another id")
+    sent, named = data.get("attributes") or {}, data.get("relationships") or {}
+    if method == "POST":
+        right = exact(sent) in map(exact, values)
+    else:
+        right = sent and any(set(sent) <= set(ours) and exact(sent) == exact({name: ours[name] for name in sent}) for ours in values)
+    if not right:
+        refuse("not one of our values")
+    if set(named) != set(links):
+        refuse("unexpected relationships")
+    for name, link in named.items():
+        for target in link["data"] if isinstance(link["data"], list) else [link["data"]]:
+            if target["type"] != links[name] or target["id"] not in own.get(target["type"], ()):
+                refuse("%s is not a part of the version that was named" % name)
+
+
+def permit_upload(parts, size):
+    """The addresses for the bytes of a picture come from Apple and are not in the lists above, so they are looked at
+    here: they have to be Apple's, and together take the file once, whole."""
+    for part in parts:
+        address = urllib.parse.urlsplit(part["url"])
+        if (part["method"], address.scheme) != ("PUT", "https") or not (address.hostname or "").endswith(".apple.com"):
+            raise Refused("refused, nothing was sent: an upload to somewhere else than Apple")
+    at, whole = 0, True
+    for part in sorted(parts, key=lambda part: part["offset"]):
+        whole, at = whole and part["offset"] == at and part["length"] > 0, at + part["length"]
+    if not whole or at != size:
+        raise Stop("Apple does not ask for the bytes of the picture once and whole")
+
+
 # ── Talking to Apple ─────────────────────────────────────────────────────────
 
-# An error can repeat what the page holds, so only words from these lists are printed.
+# An error can repeat what the page holds, so only words from these lists are printed: codes, and fields by name.
+FIELDS = {*LIMITS, "platform", "versionString", "releaseType", "earliestReleaseDate", "phasedReleaseState", "notes", "contactEmail", "fileName", "fileSize",
+          "referenceName", "category", "uploaded", "placementType", "placementGroup", "submitted", "app", "appStoreVersion", "appStoreVersionLocalization",
+          "assetLibrary", "image", "orderedPlacements", "reviewSubmission", *(name for fields in READS.values() for name in fields)}
 CODES = r"(STATE_ERROR|ENTITY_ERROR|ENTITY_INVALID|ENTITY_UNPROCESSABLE|PARAMETER_ERROR|PATH_ERROR|NOT_FOUND|NOT_AUTHORIZED|" \
         r"FORBIDDEN|FORBIDDEN_ERROR|METHOD_NOT_ALLOWED|RATE_LIMIT_EXCEEDED|UNEXPECTED_ERROR)" \
         r"(\.(ATTRIBUTE|RELATIONSHIP|INVALID|REQUIRED|ILLEGAL|UNKNOWN|NOT_ALLOWED|REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED))*"
 MEANINGS = (  # the first that fits
     ("AGREEMENTS", "Apple asks for an agreement. Only the account's owner can accept one"),
     ("HTTP 401", "The key was not accepted"),
-    ("HTTP 403", "The key may not read this, and it is not given more rights for it"),
+    ("HTTP 403", "The key may not do this, and it is not given more rights for it"),
 )
 
 
 def error_words(raw):
     try:
         errors = json.loads(raw)["errors"]
-        words = [e.get("code") for e in errors] + [(e.get("source") or {}).get("parameter") for e in errors]
+        words = [e.get("code") for e in errors] + [(e.get("source") or {}).get(at) for e in errors for at in ("parameter", "pointer")]
+        words = [re.sub("^/data/(attributes|relationships)/", "", w) if isinstance(w, str) else "?" for w in words if w]
     except (ValueError, KeyError, TypeError, AttributeError):
         return []
-    asked = {name for fields in READS.values() for name in fields}
-    return [w if w in asked or re.fullmatch(CODES, str(w)) else "UNKNOWN_CODE" for w in words if w][:10]
+    return [w if w in FIELDS or re.fullmatch(CODES, w) else "UNKNOWN_CODE" for w in words][:10]
 
 
 def why(e):
@@ -164,26 +288,69 @@ def why(e):
 
 
 class Apple:
-    def __init__(self, token):
+    def __init__(self, token, sent=None):
         self.token, self.seen = token, {"apps": {APP_ID}}
+        self.own, self.writes = {"apps": {APP_ID}}, {}
+        self.sent = [] if sent is None else sent  # what went out and was no read; main() needs it after an error, too
 
     def part(self, item):
-        """Notes that this thing belongs to our page, so that this run may ask about it."""
-        if not re.fullmatch(r"[\w.~=-]{1,300}", item["id"], re.ASCII):
+        """Notes that this thing belongs to our app, so that this run may ask about it."""
+        if not re.fullmatch(r"[\w.~=-]{1,300}", item["id"], re.ASCII) or not item["id"].strip("."):
             raise Stop("Apple gave an id that cannot stand in an address")
         self.seen.setdefault(item["type"], set()).add(item["id"])
         return item
 
+    def mine(self, item):
+        """Notes that this thing belongs to the version that was named, so that the mode may write to it."""
+        self.own.setdefault(item["type"], set()).add(self.part(item)["id"])
+        return item
+
     def call(self, method, path, added=None, body=None, form=dict):
-        params = permit(method, path, added or {}, body, self.seen)
-        url = ROOT + ("v2/" if path.startswith("appAvailabilities/") else "v1/") + path + "?" + urllib.parse.urlencode(params)
-        status, raw = send(method, url, {"Authorization": "Bearer " + self.token()}, None)
+        params = permit(method, path, added or {}, body, self.seen, self.own, self.writes)
+        url = ROOT + ("v2/" if path.startswith("appAvailabilities/") else "v1/") + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        about, headers, data = path.split("/")[-1 if method == "GET" else 0], {}, None
+        if method != "GET":
+            if body is not None:
+                headers, data = {"Content-Type": "application/json"}, json.dumps(body).encode()
+            once = method, path, hashlib.sha256(data or b"").hexdigest()
+            if once in self.sent:
+                raise Refused("refused, nothing was sent: the same write of %s a second time" % about)
+            self.sent.append(once)
+        for pause in PAUSES if method == "GET" else (None,):  # only a read is asked again
+            try:
+                status, raw = send(method, url, {"Authorization": "Bearer " + self.token(), **headers}, data)
+                if status not in NOT_NOW or pause is None:
+                    break
+            except OSError:  # no answer at all
+                if pause is None:
+                    raise
+            time.sleep(pause)
         if status // 100 != 2:
-            raise AppleError(status, error_words(raw) + ["for " + path.split("/")[-1]])
-        answer = json.loads(raw)
+            raise AppleError(status, error_words(raw) + ["for " + about])
+        answer = {"data": {}} if method != "GET" and not raw else json.loads(raw)
         if not isinstance(answer, dict) or not isinstance(answer.get("data", Ellipsis), form):  # that is not "there is none"
-            raise Stop("Apple's answer for %s is not in its form" % path.split("/")[-1])
+            raise Stop("Apple's answer for %s is not in its form" % about)
         return answer
+
+    def write(self, what, there, method, path, values=None, links=None, whole=None):
+        """Sends one write, once, and returns what there() then reads. An error does not say that nothing happened, so
+        after one there() decides, too. What does not show ends the run: a write is never sent a second time."""
+        trouble = ""
+        try:
+            self.call(method, path, None, None if method == "DELETE" else whole or body_of(method, path, values, links))
+        except Refused:
+            raise
+        except Exception as e:
+            trouble = why(e)
+        for pause in PAUSES:
+            found = there()
+            if found or pause is None:
+                break
+            time.sleep(pause)
+        if not found:
+            raise Stop("%s: %s, and it does not show when read again. It is not sent a second time" % (what, trouble or "Apple took it"))
+        print("  WRITTEN  " + what + (". The answer was an error (%s), but read again it is there" % trouble if trouble else ""))
+        return found
 
     def one(self, path):
         """The one thing behind an address, or None if there is none."""
@@ -196,7 +363,7 @@ class Apple:
 
     def listed(self, path, **more):
         """All entries of a list and what was included with them, over all pages of the answer."""
-        added, rows, included = {"limit": 200, **more}, [], []
+        added, rows, included, about, cursors = {"limit": 200, **more}, [], [], path.split("/")[-1], set()
         while True:
             answer = self.call("GET", path, added, form=list)
             rows += answer["data"]
@@ -205,22 +372,44 @@ class Apple:
             if not following:
                 break
             added["cursor"] = urllib.parse.parse_qs(urllib.parse.urlsplit(following).query)["cursor"][0]
-        total = ((answer.get("meta") or {}).get("paging") or {}).get("total")
-        if total not in (None, len(rows)):
-            raise Stop("Apple's list %s is not whole" % path.split("/")[-1])
+            if added["cursor"] in cursors:
+                raise Stop("Apple's list %s names the same next page again" % about)
+            cursors.add(added["cursor"])
+        # That there is no next page is not enough: the number of all has to fit, or the last page has to have room left.
+        paging = (answer.get("meta") or {}).get("paging") or {}
+        total, limit = paging.get("total"), paging.get("limit")
+        if total != len(rows) if total is not None else not isinstance(limit, int) or len(answer["data"]) >= limit or paging.get("nextCursor"):
+            raise Stop("Apple's list %s is not whole, or does not say so" % about)
         return rows, included
 
     def older_list(self, path, kind, parts):
-        """{Apple's name for a screen: the sizes in bytes}, of the lists from before the picture library. Apple is giving them up."""
+        """{Apple's name for a screen: what it says of each picture}, of the lists from before the picture library. Apple is
+        giving them up, so there may be no such list any more: None."""
         try:
             sets, included = self.listed(path)
         except AppleError as e:
             if e.status not in (404, 410):
                 raise
-            return {}
-        size = {i["id"]: i["attributes"].get("fileSize") for i in included if i["type"] == parts}
-        held = {word(s["attributes"].get(kind)): [size.get(p["id"]) for p in linked(s, parts) or ()] for s in sets}
-        return {name: sizes for name, sizes in held.items() if sizes}
+            return None
+        about, held = {i["id"]: i["attributes"] for i in included if i["type"] == parts}, {}
+        for s in sets:
+            ids = [p["id"] for p in linked(s, parts) or ()]
+            held.setdefault(word(s["attributes"].get(kind)), []).extend(about.pop(id, {}) for id in ids)
+        held.setdefault("UNKNOWN", []).extend(about.values())  # what no set names
+        return {name: some for name, some in held.items() if some}
+
+
+def body_of(method, path, values, links):
+    def to(kind, ids):
+        return [{"type": kind, "id": id} for id in ids] if isinstance(ids, list) else {"type": kind, "id": ids}
+    data = {"type": path.split("/")[0]}
+    if method == "PATCH":
+        data["id"] = path.split("/")[1]
+    if values:
+        data["attributes"] = values
+    if links:
+        data["relationships"] = {name: {"data": to(*target)} for name, target in links.items()}
+    return {"data": data}
 
 
 def linked(item, name):
@@ -242,36 +431,110 @@ def language(row):
 
 # ── What is wanted ───────────────────────────────────────────────────────────
 
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 class Wanted:
     """page.json, checked before anything is asked of Apple."""
 
     def __init__(self, file, version, build):
         with open(file, "rb") as f:
             data = f.read()
-        self.sum = hashlib.sha256(data).hexdigest()
+        self.sum = sha(data)
         try:
             page = json.loads(data)
+            self.after_refusal = page.pop("afterRefusalOf", None)  # the sum of the page.json that Apple refused
             self.version, self.build, self.language = page["version"], page["build"], page["language"]
             self.texts, self.note, self.pictures = {t["field"]: t["sha256"] for t in page["texts"]}, page["reviewNote"], page["pictures"]
             pictures = [p for some in self.pictures.values() for p in some]
-            whole = (set(page) == {"version", "build", "language", "texts", "reviewNote", "pictures"}
+            whole = (set(page) == {"version", "build", "language", "texts", "reviewNote", "pictures"} and re.fullmatch("[a-z]{2}(-[A-Z]{2})?", self.language)
                      and [t["field"] for t in page["texts"]] == [*VERSION_TEXTS, *APP_TEXTS] and all(set(t) == {"field", "sha256"} for t in page["texts"])
                      and set(self.pictures) == set(SCREENS) and all(self.pictures.values()) and all(set(p) == {"file", "bytes", "sha256"} for p in pictures)
                      and all(type(p["bytes"]) is int and re.fullmatch(r"[a-z0-9-]+\.png", p["file"]) for p in pictures)
-                     and all(re.fullmatch("[0-9a-f]{64}", s) for s in [*self.texts.values(), self.note, *(p["sha256"] for p in pictures)]))
+                     and all(re.fullmatch("[0-9a-f]{64}", s) for s in [*self.texts.values(), self.note, *(p["sha256"] for p in pictures), self.after_refusal or self.note]))
         except (ValueError, KeyError, TypeError, AttributeError):
             whole = False
         if not whole:
             raise Stop("page.json is not whole, or not in its form")
         if (self.version, self.build) != (version, build):
             raise Stop("page.json is for %s (%s), not for the version and the build that were named" % (number(self.version), number(self.build)))
+        self.folder = os.path.join(os.path.dirname(file), self.language)
+
+    def md5(self, screen, p):
+        """Apple's older list has this sum of a file, page.json the other one."""
+        with open(os.path.join(self.folder, screen, p["file"]), "rb") as f:
+            return hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
+
+
+Picture = collections.namedtuple("Picture", "screen wanted data size values")
+
+
+class Files:
+    """What fill writes: the texts, the pictures and the note themselves. Each has to have the sum that page.json names."""
+
+    def __init__(self, wanted, note):
+        def read(*path):
+            with open(os.path.join(wanted.folder, *path), "rb") as f:
+                return f.read()
+        # A secret that is set from a file loses its last line end. So it counts with and without one, and what is
+        # written is the text that has the wanted sum itself.
+        self.note = next((text for text in (note, note + "\n") if sha(text.encode("utf-8", "replace")) == wanted.note), None)
+        if self.note is None:
+            raise Stop("ASC_REVIEW_NOTE is %s" % ("not the note that page.json names" if note else "not set"))
+        self.texts, self.pictures = {}, []
+        for name, limit in LIMITS.items():
+            data = read(name + ".txt")
+            if sha(data) != wanted.texts[name]:
+                raise Stop("%s.txt is not the text that page.json names" % name)
+            self.texts[name] = flat(data.decode())
+            if len(self.texts[name]) > limit:
+                raise Stop("%s.txt has more than %d characters" % (name, limit))
+        for screen, some in wanted.pictures.items():
+            for p in some:
+                data = read(screen, p["file"])
+                if (len(data), sha(data)) != (p["bytes"], p["sha256"]):
+                    raise Stop("%s/%s is not the picture that page.json names" % (screen, p["file"]))
+                *size, clear = png_size(data)
+                if clear:
+                    raise Stop("%s/%s can be seen through, which Apple refuses" % (screen, p["file"]))
+                # Apple keeps no checksum, so the name in its library carries ours.
+                name = "%s %s %s %s" % (wanted.version, screen, p["file"][:-4], p["sha256"][:20])
+                self.pictures.append(Picture(screen, p, data, tuple(size), {
+                    "fileName": p["file"], "fileSize": p["bytes"], "referenceName": name, "category": CATEGORY}))
+
+
+def run_before(mode, wanted):
+    """fill and send are no second try. fill starts only right after a green plan. send starts only right after a green
+    plan or fill, and only if fill was green for this page.json in the last 24 hours. So after a red run comes plan. What
+    ran and how it ended stands in GitHub's list of this workflow's runs. Returns whether this page.json was in a send."""
+    number, token = os.environ.get("GITHUB_RUN_NUMBER", ""), os.environ.get("GITHUB_TOKEN", "")
+    if not number.isdigit() or not token:
+        raise Stop("fill and send are only started as a run of the workflow")
+    status, raw = send("GET", RUNS, {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}, None)
+    if status != 200:
+        raise Stop("GitHub's list of the runs before this one could not be read: HTTP %d" % status)
+    runs = [r for r in json.loads(raw)["workflow_runs"] if (r["head_branch"], r["event"]) == ("main", "workflow_dispatch") and r["run_number"] < int(number)]
+    runs.sort(key=lambda r: -r["run_number"])
+    this = " %s (%s)" % (wanted.version, wanted.build)
+    whole, now = "%s %s" % (this, wanted.sum[:12]), datetime.datetime.now(datetime.timezone.utc)
+
+    def green(run, title):
+        age = now - datetime.datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+        return (run["status"], run["conclusion"]) == ("completed", "success") and run["display_title"].startswith(title) and age < datetime.timedelta(hours=24)
+    before = ["plan" + this] + (["fill" + whole] if mode == "send" else [])
+    if not any(green(run, title) for run in runs[:1] for title in before):
+        raise Stop("the run before this one was not a green %s of the last 24 hours. Start plan first" % " or ".join(title.split()[0] for title in before))
+    if mode == "send" and not any(green(run, "fill" + whole) for run in runs):
+        raise Stop("there was no green fill of this page.json in the last 24 hours")
+    return any(run["display_title"].startswith("send" + whole) for run in runs)
 
 
 # ── What is there. Each look_at_... reads one part of the page and returns its lines ─────────────────────────
 
-# what: the point. found: one word for it. waits: what must not be done while the word is not in GOOD.
-Line = collections.namedtuple("Line", "what found detail waits filled_in", defaults=("", (), False))
-GOOD = {"SAME", "THERE", "NONE", "YES"}
+# what: the point. found: one word for it. waits: what must not be done while the word is not one of the good ones.
+GOOD, UNREAD = ("SAME", "THERE", "NONE", "YES"), "COULD NOT BE READ"
+Line = collections.namedtuple("Line", "what found detail waits filled_in good", defaults=("", (), False, GOOD))
 
 
 def match(theirs, wanted):
@@ -283,6 +546,12 @@ def match(theirs, wanted):
 
 def there(*values):
     return "THERE" if all(flat(value).strip() for value in values) else "MISSING"
+
+
+def kind_of(name):
+    """What a sign-in name looks like, in one of three words. Never the name, nor how long it is."""
+    kinds = (("NUMBER", r"[0-9]+"), ("ADDRESS", r"[^@\s]+@[^@\s]+\.[^@\s]+"))
+    return next((kind for kind, pattern in kinds if re.fullmatch(pattern, flat(name).strip())), "OTHER")
 
 
 def same(yes):
@@ -305,17 +574,24 @@ class Page:
             raise Stop("Apple lists %d iPhone versions, and %d of them are %s" % (len(rows), len(ours), wanted.version))
         self.is_there = bool(ours)
         shown = (ours or self.others)[-1]  # without ours, the newest there is
-        self.id, self.attributes, self.state = apple.part(shown)["id"], shown["attributes"], state_of(shown)
+        # Only the version that was named and its texts may be written to, never the one that is shown in its place.
+        note = apple.mine if ours else apple.part
+        self.id, self.attributes, self.state = note(shown)["id"], shown["attributes"], state_of(shown)
         self.number = number(self.attributes.get("versionString"))
         rows, _ = apple.listed("appStoreVersions/%s/appStoreVersionLocalizations" % self.id)
         self.languages = sorted(language(row) for row in rows)
         # With two languages nothing here can say which of them counts.
-        self.texts_id, self.texts = (apple.part(rows[0])["id"], rows[0]["attributes"]) if len(rows) == 1 else (None, {})
+        self.texts_id, self.texts = (note(rows[0])["id"], rows[0]["attributes"]) if len(rows) == 1 else (None, {})
+        self.subtitle_id = None  # look_at_name() finds it
+
+    def on_sale(self):
+        return [v for v in self.versions if state_of(v) == "READY_FOR_DISTRIBUTION"]
 
 
 def look_at_version(_, wanted, page):
     if page.is_there:
-        waits = [step for step in ALL if page.state not in RIGHT_STATE[step]]
+        right = {**RIGHT_STATE, FILLING: CAN_BE_FILLED | (REFUSED if wanted.after_refusal else set())}
+        waits = [step for step in ALL if page.state not in right[step]]
         lines = [Line("version " + wanted.version, page.state, waits=waits)]
     else:
         lines = [Line("version " + wanted.version, "MISSING", "what follows is %s, %s, the newest there is" % (page.number, page.state),
@@ -337,57 +613,107 @@ def look_at_texts(_, wanted, page):
 def look_at_name(apple, wanted, page):
     """One record for the iPhone and the Mac. The one that is being prepared comes first, the one on sale last."""
     infos, _ = apple.listed("apps/%s/appInfos" % APP_ID)
-    infos.sort(key=lambda i: (state_of(i) not in CAN_BE_FILLED, state_of(i) in ("READY_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_INFO")))
+    prepared = [i for i in infos if state_of(i) in CAN_BE_FILLED]
+    infos.sort(key=lambda i: (i not in prepared, state_of(i) in ("READY_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_INFO")))
     rows, _ = apple.listed("appInfos/%s/appInfoLocalizations" % apple.part(infos[0])["id"])
-    held = next((row["attributes"] for row in rows if language(row) == wanted.language), {})
-    lines = [Line(name, match(held.get(name), wanted.texts[name]), "", ALL) for name in APP_TEXTS]
+    row = next((row for row in rows if language(row) == wanted.language), None)
+    # fill may write the subtitle here and nowhere else: our version is there, and this is the one record in preparation.
+    if row and page.is_there and prepared == infos[:1]:
+        page.subtitle_id = apple.mine(row)["id"]
+    held = row["attributes"] if row else {}
     link, languages = flat(held.get("privacyPolicyUrl")).strip(), sorted(language(row) for row in rows)
-    return lines + [Line("privacy link", same(link == PRIVACY_LINK) if link else "MISSING", "", (HAND_IN, RELEASE)),
-                    Line("languages of the name", same(languages == [wanted.language]), ", ".join(languages) or "none")]
+    return [Line("name", match(held.get("name"), wanted.texts["name"]), "", ALL),
+            Line("subtitle", match(held.get("subtitle"), wanted.texts["subtitle"]), "in App Information that is " + state_of(infos[0]), (HAND_IN, RELEASE), True),
+            Line("privacy link", same(link == PRIVACY_LINK) if link else "MISSING", "", (HAND_IN, RELEASE)),
+            Line("languages of the name", same(languages == [wanted.language]), ", ".join(languages) or "none")]
+
+
+# groups: {our screen: Apple's group}. specs: {group: the kinds of picture it takes}. sizes: {kind: (width, height)}.
+# devices: the groups of iPhones and iPads. most: {group: how many pictures it holds}.
+Table = collections.namedtuple("Table", "groups specs sizes devices most")
+Placed = collections.namedtuple("Placed", "id kind group image held state")
+
+
+def picture_table(apple):
+    table = apple.call("GET", "appAssetLibraryRefData", form=list)["data"][0]["attributes"]
+    specs = {m["placementGroupId"]: set(m.get("specs") or ()) for t in table["placementTypes"] if t["placementTypeId"] == PICTURE for m in t["specMappings"]}
+    profiles, groups = table["placementProfileGroups"], {}
+    for screen, names in SCREENS.items():
+        fitting = [g["placementProfileGroupId"] for g in profiles if (g.get("platform"), g.get("displayClassId")) == names and g["placementProfileGroupId"] in specs]
+        if len(fitting) != 1:
+            raise Stop("Apple's table of pictures names %d groups for %s" % (len(fitting), screen))
+        groups[screen] = fitting[0]
+    sizes = {i["specId"]: (i["dimensions"]["maxWidth"], i["dimensions"]["maxHeight"]) for i in table.get("imageSpecs") or ()}
+    devices = {g["placementProfileGroupId"] for g in profiles if g.get("platform") in [platform for platform, _ in SCREENS.values()]}
+    most = {group: limit["maxCount"] for feature in table.get("features") or () if feature["featureId"] == "APP_STORE_VERSIONS"
+            for policy in feature["placementPolicies"] if policy["placementType"] == PICTURE for limit in policy["groupLimits"] for group in limit["groupIds"]}
+    return Table(groups, specs, sizes, devices, most)
+
+
+def placements(apple, texts_id):
+    """The pictures and videos of one language of a version, in the order of the page."""
+    rows, included = apple.listed("appStoreVersionLocalizations/%s/placements" % texts_id)
+    images = {i["id"]: i["attributes"] for i in included if i["type"] == "appAssetLibraryImages"}
+    for row in rows:
+        (apple.mine if texts_id in apple.own.get("appStoreVersionLocalizations", ()) else apple.part)(row)
+    return [Placed(row["id"], row["attributes"].get("placementType"), row["attributes"].get("placementGroup"), linked(row, "image").get("id"),
+                   images.get(linked(row, "image").get("id")) or {}, str(row["attributes"].get("state"))) for row in rows]
+
+
+def is_ours(held, p):
+    """Apple's library keeps no checksum, so the name that fill gives a picture there carries ours."""
+    return (held.get("fileSize"), held.get("fileName")) == (p["bytes"], p["file"]) and p["sha256"][:20] in (held.get("referenceName") or "")
+
+
+def finished(r):
+    """Processed at Apple, in the library and at its place on the page."""
+    return r.held.get("state") in PICTURE_READY and r.state.startswith("PARENT_")
+
+
+Shown = collections.namedtuple("Shown", "held has_sum finished")  # one picture of a set, for picture_line()
+
+
+def picture_line(what, some, ours, filled_in=False, more=""):
+    """Compares a set of pictures with ours: how many, and place by place the size, the file name, the sum and whether Apple has finished it."""
+    apart = {"number": len(some) != len(ours)}
+    for shown, p in zip(some, ours):
+        for name, right in (("size", shown.held.get("fileSize") == p["bytes"]), ("file name", shown.held.get("fileName") == p["file"]), ("sum", shown.has_sum(p)),
+                            ("finished at Apple", shown.finished)):
+            apart[name] = apart.get(name) or not right
+    names = ", ".join(name for name, wrong in apart.items() if wrong)
+    detail = "%d there, %d wanted%s%s" % (len(some), len(ours), "; not as wanted: " + names if some and names else "", more)
+    return Line(what, same(not names) if some else "MISSING", detail, (HAND_IN, RELEASE), filled_in)
 
 
 def look_at_pictures(apple, wanted, page):
     if not page.texts_id:
         return [Line("pictures", "NOT COMPARED", "there is not one language", ALL)]
-    table = apple.call("GET", "appAssetLibraryRefData", form=list)["data"][0]["attributes"]
-    known = {m["placementGroupId"] for t in table["placementTypes"] if t["placementTypeId"] == PICTURE for m in t["specMappings"]}
-    screens = {}
-    for screen, names in SCREENS.items():
-        groups = [g["placementProfileGroupId"] for g in table["placementProfileGroups"]
-                  if (g.get("platform"), g.get("displayClassId")) == names and g["placementProfileGroupId"] in known]
-        if len(groups) != 1:
-            raise Stop("Apple's table of pictures names %d groups for %s" % (len(groups), screen))
-        screens[PICTURE, groups[0]] = screen
-    rows, included = apple.listed("appStoreVersionLocalizations/%s/placements" % page.texts_id)
-    images = {i["id"]: i["attributes"] for i in included if i["type"] == "appAssetLibraryImages"}
-    held = {screen: [] for screen in SCREENS}  # in the order of the page
-    others, media = collections.Counter(), collections.Counter()
-    for row in rows:
-        kind = row["attributes"].get("placementType"), row["attributes"].get("placementGroup")
-        if kind in screens:
-            held[screens[kind]].append(images.get(linked(row, "image").get("id")) or {})
-        else:
-            (others if str(kind[0]).endswith(PICTURE) else media)["%s %s" % (word(kind[0]), word(kind[1]))] += 1
-    # Apple keeps no checksum. A picture has our size in bytes and our file's name, or our sum in its name in the library.
+    table, rows = picture_table(apple), placements(apple, page.texts_id)
+    held = {screen: [r for r in rows if (r.kind, r.group) == (PICTURE, group)] for screen, group in table.groups.items()}
+    old, others, media = collections.Counter(), collections.Counter(), collections.Counter()
+    for r in rows:
+        if r.kind != PICTURE or r.group not in table.groups.values():
+            kind = old if r.kind == PICTURE and r.group in table.devices else others if str(r.kind).endswith(PICTURE) else media
+            kind["%s %s" % (word(r.kind), word(r.group))] += 1
     lines = []
     for screen, ours in wanted.pictures.items():
-        alike = len(held[screen]) == len(ours) and all(
-            t.get("fileSize") == p["bytes"] and (t.get("fileName") == p["file"] or p["sha256"][:20] in (t.get("referenceName") or ""))
-            for t, p in zip(held[screen], ours))
-        lines.append(Line("pictures " + screen, same(alike) if held[screen] else "MISSING",
-                          "%d there, %d wanted" % (len(held[screen]), len(ours)), (HAND_IN, RELEASE), True))
-    # Apple does not say that its older list and the library hold the same.
-    old = apple.older_list("appStoreVersionLocalizations/%s/appScreenshotSets" % page.texts_id, "screenshotDisplayType", "appScreenshots")
-    for kind, screen in OLD_LIST.items():
-        sizes, ours = old.pop(kind, []), wanted.pictures[screen]
-        apart = sizes and sizes != [t.get("fileSize") for t in held[screen]]
-        lines.append(Line("older list, " + kind, same(sizes == [p["bytes"] for p in ours]) if sizes else "NONE",
-                          "%d there, %d wanted%s" % (len(sizes), len(ours), ", and not those of the library" if apart else ""), (HAND_IN, RELEASE)))
-    others.update({"older list " + kind: len(sizes) for kind, sizes in old.items()})
-    videos = apple.older_list("appStoreVersionLocalizations/%s/appPreviewSets" % page.texts_id, "previewType", "appPreviews")
-    media.update({"older list " + kind: len(sizes) for kind, sizes in videos.items()})
-    for what, some, waits in (("pictures for other screens", others, (HAND_IN, RELEASE)), ("preview videos and other media", media, ALL)):
-        lines.append(Line(what, "THERE, NOT WANTED" if some else "NONE", ", ".join("%s %d" % one for one in sorted(some.items())), waits))
+        lines.append(picture_line("pictures " + screen, [Shown(r.held, lambda p, held=r.held: is_ours(held, p), finished(r)) for r in held[screen]], ours, True))
+    # Apple does not say that its older list and the library hold the same, so both have to be as wanted.
+    older = apple.older_list("appStoreVersionLocalizations/%s/appScreenshotSets" % page.texts_id, "screenshotDisplayType", "appScreenshots")
+    for kind, screen in OLD_LIST.items() if older is not None else ():
+        some, ours = older.pop(kind, []), wanted.pictures[screen]
+        # This list has a checksum of its own, but only for a picture that was once uploaded with one. The library's have none.
+        lines.append(picture_line("older list, " + kind, [
+            Shown(s, lambda p, md5=s.get("sourceFileChecksum"), screen=screen: md5 in (None, "", wanted.md5(screen, p)),
+                  (s.get("assetDeliveryState") or {}).get("state") == "COMPLETE") for s in some], ours, more="" if [s.get("fileSize") for s in some] == [r.held.get("fileSize") for r in held[screen]] else "; other sizes than in the library"))
+    if older is None:
+        lines.append(Line("older list of pictures", "NONE", "Apple does not have it any more"))
+    others.update({"older list " + kind: len(some) for kind, some in (older or {}).items()})
+    videos = apple.older_list("appStoreVersionLocalizations/%s/appPreviewSets" % page.texts_id, "previewType", "appPreviews") or {}
+    media.update({"older list " + kind: len(some) for kind, some in videos.items()})
+    for what, some, waits, goes in (("pictures for other iPhones and iPads", old, (HAND_IN, RELEASE), True), ("pictures that fill leaves", others, (HAND_IN, RELEASE), False),
+                                    ("preview videos and other media", media, ALL, False)):
+        lines.append(Line(what, "THERE, NOT WANTED" if some else "NONE", ", ".join("%s %d" % one for one in sorted(some.items())), waits, goes))
     return lines
 
 
@@ -399,19 +725,25 @@ def look_at_release(apple, wanted, page):
     by_hand = kind == "MANUAL" and not page.attributes.get("earliestReleaseDate")
     return [Line("build of the version", same(built == wanted.build) if built else "MISSING", built, (HAND_IN, RELEASE), True),
             Line("release by hand", same(by_hand) if kind else "MISSING", word(kind) if kind else "", (HAND_IN, RELEASE), True),
-            Line("release over 7 days", same(slow == "INACTIVE") if slow else "MISSING", slow, (HAND_IN, RELEASE), True)]
+            # One that has begun is nothing that fill could put right.
+            Line("release over 7 days", same(slow == "INACTIVE") if slow else "MISSING", slow, ALL if slow else (HAND_IN, RELEASE), not slow)]
 
 
-def look_at_build(apple, wanted, _):
+def our_build(apple, wanted):
     """iPhone and Mac share build numbers, and Apple's filter is not trusted, so the platform is looked at here."""
     rows, included = apple.listed("builds", **{"filter[version]": wanted.build})
     phones = {i["id"] for i in included if i["type"] == "preReleaseVersions"
               and (i["attributes"].get("platform"), i["attributes"].get("version")) == (PLATFORM, wanted.version)}
-    found = [r["attributes"] for r in rows if linked(r, "preReleaseVersion").get("id") in phones and r["attributes"].get("version") == wanted.build]
-    if not found:
+    return next((r for r in rows if linked(r, "preReleaseVersion").get("id") in phones and r["attributes"].get("version") == wanted.build), None)
+
+
+def look_at_build(apple, wanted, _):
+    build = our_build(apple, wanted)
+    if not build:
         return [Line("build " + wanted.build, "MISSING", "Apple has no such iPhone build of this version", ALL)]
-    state = "EXPIRED" if found[0].get("expired") is not False else word(found[0].get("processingState"))
-    answer = {False: "SAME", True: "DIFFERENT"}.get(found[0].get("usesNonExemptEncryption"), "OPEN")
+    found = build["attributes"]
+    state = "EXPIRED" if found.get("expired") is not False else word(found.get("processingState"))
+    answer = {False: "SAME", True: "DIFFERENT"}.get(found.get("usesNonExemptEncryption"), "OPEN")
     return [Line("build " + wanted.build, "THERE" if state == "VALID" else state, "", ALL),
             Line("its answer about encryption", answer, "" if answer == "SAME" else "a person answers that", ALL)]
 
@@ -424,39 +756,55 @@ def look_at_note(apple, wanted, page):
     detail = held(page.id)
     email, note = flat(detail.get("contactEmail")).strip(), match(detail.get("notes"), wanted.note)
     lines = [Line("note", note, "", (HAND_IN,), True)]
-    # The note of the version on sale has to be the one we know. If it is not, a person looks before ours is filled in.
-    on_sale = [v for v in page.versions if state_of(v) == "READY_FOR_DISTRIBUTION"][-1:]
+    # What stands in the note of the version on sale. These lines hold up nothing.
+    on_sale = page.on_sale()[-1:]
     for version in on_sale:
         older = held(apple.part(version)["id"]).get("notes")
         what = "note of %s, on sale" % number(version["attributes"].get("versionString"))
         found = "MISSING" if not flat(older) else "OURS ALREADY" if match(older, wanted.note) == "SAME" else "THERE"
         copied = "" if version["id"] == page.id else "the note above is the same" if flat(older) == flat(detail.get("notes")) else "the note above is another"
         phrase = OLD_NOTE_PHRASE in " ".join(flat(older).split())
-        lines += [Line(what, found, copied, () if note == "SAME" else (FILLING,)),
-                  Line('"%s" in it' % OLD_NOTE_PHRASE, "THERE" if phrase else "MISSING", "", () if note == "SAME" else (FILLING,))]
-    return lines + ([] if on_sale else [Line("note of the version on sale", "MISSING", "no version is on sale", () if note == "SAME" else (FILLING,))]) + [
+        lines += [Line(what, found, copied), Line('"%s" in it' % OLD_NOTE_PHRASE, "THERE" if phrase else "MISSING")]
+    return lines + ([] if on_sale else [Line("note of the version on sale", "MISSING", "no version is on sale")]) + [
         Line("contact e-mail", same(email == CONTACT_EMAIL) if email else "MISSING", "", (HAND_IN,), True),
         Line("contact name and phone", there(*(detail.get("contact" + n) for n in ("FirstName", "LastName", "Phone"))), "", (HAND_IN,)),
         Line("sign-in required", "YES" if detail.get("demoAccountRequired") is True else "NO", "", (HAND_IN,)),
-        Line("sign-in name", there(detail.get("demoAccountName")), "", (HAND_IN,))]
+        Line("sign-in name", there(detail.get("demoAccountName")), "", (HAND_IN,)),
+        Line("kind of the sign-in name", kind_of(detail.get("demoAccountName")))]
 
 
-def look_at_submissions(apple, _, page):
-    """What is open at App Review. A draft with this version alone does not hold up a hand-in, nor does the Mac app: Apple
-    takes each platform by itself, https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/overview-of-submitting-for-review
-    """
-    lines = []
+Submission = collections.namedtuple("Submission", "id platform state inside")  # inside: the ids of versions, None for anything else
+
+
+def open_submissions(apple):
+    found = []
     for row in apple.listed("apps/%s/reviewSubmissions" % APP_ID)[0]:
-        if state_of(row) == "COMPLETE":
-            continue
-        items, _ = apple.listed("reviewSubmissions/%s/items" % apple.part(row)["id"])
-        inside, platform = [linked(i, "appStoreVersion").get("id") for i in items], word(row["attributes"].get("platform"), "IOS|MAC_OS|TV_OS|VISION_OS")
-        holding = "nothing" if not inside else "this version alone" if page.is_there and inside == [page.id] else "something else"
-        lines.append((platform, state_of(row), holding))
-    counted = [line for line in lines if line[0] != "MAC_OS"]
-    draft = len(counted) == 1 and counted[0][:2] == (PLATFORM, "READY_FOR_REVIEW") and counted[0][2] != "something else"
-    return [Line("open submission", state, "%s, holding %s" % (platform, holding), () if draft or platform == "MAC_OS" else (HAND_IN,))
-            for platform, state, holding in sorted(lines)] or [Line("open submission", "NONE")]
+        if state_of(row) != "COMPLETE":
+            items, _ = apple.listed("reviewSubmissions/%s/items" % apple.part(row)["id"])
+            found.append(Submission(row["id"], word(row["attributes"].get("platform"), "IOS|MAC_OS|TV_OS|VISION_OS"), state_of(row),
+                                    [linked(i, "appStoreVersion").get("id") for i in items]))
+    return found
+
+
+def our_draft(some, page):
+    """The one open submission that is not the Mac's, if it is the iPhone's, not handed in, and holds this version alone or nothing."""
+    counted = [one for one in some if one.platform != "MAC_OS"]
+    right = len(counted) == 1 and counted[0][1:3] == (PLATFORM, "READY_FOR_REVIEW") and counted[0].inside in ([], [page.id] if page.is_there else [])
+    return counted[0] if right else None
+
+
+def look_at_submissions(apple, wanted, page):
+    """What is open at App Review. A draft with this version alone does not hold up a hand-in, nor, from 1.4.43 on, does the
+    Mac app: Apple takes each platform by itself,
+    https://developer.apple.com/help/app-store-connect/manage-submissions-to-app-review/overview-of-submitting-for-review
+    """
+    some, lines = open_submissions(apple), []
+    apart = tuple(map(int, wanted.version.split("."))) >= MAC_APART_FROM
+    for one in some:
+        holding = "nothing" if not one.inside else "this version alone" if page.is_there and one.inside == [page.id] else "something else"
+        fine = apart if one.platform == "MAC_OS" else one == our_draft(some, page)
+        lines.append(Line("open submission", one.state, "%s, holding %s" % (one.platform, holding), () if fine else (HAND_IN,)))
+    return sorted(lines) or [Line("open submission", "NONE")]
 
 
 def look_at_countries(apple, *_):
@@ -475,25 +823,38 @@ def look_at_countries(apple, *_):
                        ("switched on, but not on sale by Apple's own state", on - selling),
                        ("switched off, but still on sale by Apple's own state", selling - on)):
         lines.append(Line(what, str(len(some)) if some else "NONE", " ".join(sorted(some))))
-    return lines + [Line("off sale in " + code, "NO" if code in on else "NOT YET" if code in selling else "YES", "", (HAND_IN, RELEASE))
-                    for code in NOT_SOLD_IN]
+    # Whether the app goes on sale in countries that Apple adds later.
+    new = {True: "YES", False: "NO"}.get(availability["attributes"].get("availableInNewTerritories"), "UNKNOWN")
+    lines.append(Line("new countries by themselves", new, "", (HAND_IN,), good=("NO",)))
+    for code in NOT_SOLD_IN:
+        # "Switched off" alone is not enough: Apple has to say of the country what state it is in.
+        known = (codes.get(code) or {}).get("contentStatuses")
+        lines.append(Line("off sale in " + code, "NO" if code in on else "NOT KNOWN" if not known else "NOT YET" if code in selling else "YES", "", (HAND_IN, RELEASE)))
+    return lines
+
+
+def devices_told(text, wanted):
+    """SAME, NO NUMBER, or OTHER NUMBER with the digits: what a text says of the number of devices, in digits or in a word."""
+    found = {NUMBERS.get(n) or int(n) for n in re.findall(r"\b([0-9]{1,3}|%s)(?:[ \u00a0-][a-z]+)?[ \u00a0-]devices?\b" % "|".join(NUMBERS), flat(text).lower())}
+    return "NO NUMBER" if not found else "SAME" if found == {wanted} else "OTHER NUMBER " + "+".join(map(str, sorted(found)))
 
 
 def look_at_subscriptions(apple, *_):
+    """What each says of its plan and the number of devices. These lines hold up nothing."""
     lines = []
     for group in apple.listed("apps/%s/subscriptionGroups" % APP_ID)[0]:
         for row in apple.listed("subscriptionGroups/%s/subscriptions" % apple.part(group)["id"])[0]:
             product, at = row["attributes"].get("productId") or "", "subscriptions/%s/" % apple.part(row)["id"]
             plan = next((p for p in DEVICES if ".%s." % p in product), None)
-            texts = [r["attributes"] for r in apple.listed(at + "subscriptionLocalizations")[0]]
-            devices = [set(re.findall(r"\b(\d+)[ \u00a0-]devices?\b", t.get("description") or "")) for t in texts]
-            right = plan and texts and all(d == {str(DEVICES[plan])} for d in devices)
-            named = plan and texts and all(plan in (t.get("name") or "").lower() for t in texts)
+            rows = sorted(apple.listed(at + "subscriptionLocalizations")[0], key=language)
+            told = [devices_told(row["attributes"].get("description"), DEVICES.get(plan)) for row in rows]
+            named = plan and rows and all(plan in flat(row["attributes"].get("name")).lower() for row in rows)
+            found = next((word for word in ("OTHER NUMBER", "NO NUMBER") for t in told if t.startswith(word)), same(named))
             beside = [what for what, path in (("offer codes", "offerCodes"), ("win-back offers", "winBackOffers"), ("App Store image", "images"))
                       if apple.listed(at + path)[0]] + (["promoted"] if apple.one(at + "promotedPurchase") else [])
-            lines.append(Line(word(product, r"[a-z0-9.]{1,80}"), same(right and named), "%s; %s devices in its description: %s; the plan in its name: %s; "
-                              "languages: %d; beside it: %s" % (state_of(row), DEVICES.get(plan, "?"), same(right), same(named), len(texts),
-                                                                ", ".join(beside) or "nothing")))
+            lines.append(Line(word(product, r"[a-z0-9.]{1,80}"), found, "%s; %s devices in its description: %s; the plan in its name: %s; beside it: %s" % (
+                state_of(row), DEVICES.get(plan, "?"), ", ".join("%s %s" % (language(r), t) for r, t in zip(rows, told)) or "no language", same(named),
+                ", ".join(beside) or "nothing")))
     return sorted(lines) or [Line("subscriptions", "MISSING")]
 
 
@@ -502,49 +863,314 @@ LOOKS = (("Version", look_at_version), ("Texts", look_at_texts), ("Name", look_a
          ("Submissions to App Review", look_at_submissions), ("Countries", look_at_countries), ("Subscriptions", look_at_subscriptions))
 
 
-def plan(apple, wanted):
-    page, lines, unread = Page(apple, wanted), [], []
-    for title, look in LOOKS:
+def look(apple, wanted):
+    """Reads the whole page and prints it. A part that could not be read holds up everything."""
+    page, lines = Page(apple, wanted), []
+    for title, look_at in LOOKS:
         print("\n" + title)
         try:
-            found = look(apple, wanted, page)
+            found = look_at(apple, wanted, page)
         except Exception as e:  # the other questions are still worth an answer
-            found = [Line(title, "COULD NOT BE READ", why(e), ALL)]
-            unread.append(title)
+            found = [Line(title, UNREAD, why(e), ALL)]
         for line in found:
             print("  %-17s  %s%s" % (line.found, line.what, ": " + line.detail if line.detail else ""))
         lines += found
-    wrong = [line for line in lines if line.found not in GOOD]
-    print("\nTo fill in: " + (", ".join(line.what for line in wrong if line.filled_in) or "nothing"))
+    print("\nTo fill in: " + (", ".join(to_fill_in(lines)) or "nothing"))
     for step in ALL:
-        reasons = ["%s: %s" % (line.what, line.found) for line in wrong if step in line.waits]
-        print("What holds up %s now: %s" % (step, "; ".join(reasons) or "nothing that was read here"))
+        print("What holds up %s now: %s" % (step, "; ".join(held_up(lines, step)) or "nothing that was read here"))
     print("password: not asked. A person has to look whether it is filled in.")
     print("Not read: the privacy answers, the age rating, the rating by customers, prices, agreements, messages of App Review.")
-    if unread:
-        raise Stop("could not be read: " + ", ".join(unread))
+    return page, lines
+
+
+def held_up(lines, step):
+    return ["%s: %s" % (line.what, line.found) for line in lines if step in line.waits and line.found not in line.good]
+
+
+def to_fill_in(lines):
+    return [line.what for line in lines if line.filled_in and line.found not in line.good]
+
+
+def stop_if(reasons, what):
+    if reasons:
+        raise Stop("%s: %s" % (what, "; ".join(reasons)))
+
+
+def plan(apple, wanted):
+    _, lines = look(apple, wanted)
+    stop_if([line.what for line in lines if line.found == UNREAD], "could not be read")
     print("plan: everything else was read, nothing was changed.")
 
 
-def run(args):
+# ── Filling in ───────────────────────────────────────────────────────────────
+
+def fill(apple, wanted, files, sent_before):
+    page, lines = look(apple, wanted)
+    stop_if(held_up(lines, FILLING), "not filled in")
+    if page.is_there and page.state in REFUSED and sent_before:
+        raise Stop("this page.json was handed in before, and Apple refused the version. It takes a new one")
+    table = picture_table(apple)
+    check_pictures(apple, page, files, table)
+    apple.writes = writes_of("fill", wanted, files, sorted(table.groups.values()))
+    print("\nFilling in")
+    if not page.is_there:
+        def made():
+            now = Page(apple, wanted)
+            return now.is_there and now.languages
+        apple.write("version " + wanted.version, made, "POST", "appStoreVersions",
+                    {"platform": PLATFORM, "versionString": wanted.version, "releaseType": "MANUAL"}, {"app": ("apps", APP_ID)})
+        # Apple fills a new version with what the one before had, so all of it is looked at again.
+        page, lines = look(apple, wanted)
+        stop_if(held_up(lines, FILLING), "the version was made, but it is not filled in")
+        check_pictures(apple, page, files, table)
+        print("\nFilling in")
+    todo = to_fill_in(lines)
+
+    def put(look_at, names, method, path, *values, **whole):
+        """Writes, and then lets the same comparison as above say whether the page is as wanted."""
+        def there():
+            found = {line.what: line.found for line in look_at(apple, wanted, Page(apple, wanted))}
+            return all(found.get(name) in GOOD for name in names)
+        if names:
+            apple.write(", ".join(names), there, method, path, *values, **whole)
+
+    version, of_version = "appStoreVersions/" + page.id, {"appStoreVersion": ("appStoreVersions", page.id)}
+    if "release by hand" in todo:
+        day = {"earliestReleaseDate": None} if page.attributes.get("earliestReleaseDate") else {}
+        put(look_at_release, ["release by hand"], "PATCH", version, {"releaseType": "MANUAL", **day})
+    names = [name for name in VERSION_TEXTS if name in todo]
+    put(look_at_texts, names, "PATCH", "appStoreVersionLocalizations/" + page.texts_id, {name: files.texts[name] for name in names})
+    if "subtitle" in todo and not page.subtitle_id:  # the rest does not wait for it, and the run ends red
+        print("  NOT WRITTEN  subtitle: there is no App Information of ours in preparation, and that of the version on sale is not changed")
+    elif "subtitle" in todo:
+        put(look_at_name, ["subtitle"], "PATCH", "appInfoLocalizations/" + page.subtitle_id, {"subtitle": files.texts["subtitle"]})
+    names = [name for name in ("note", "contact e-mail") if name in todo]
+    if names:
+        ours = {"note": {"notes": files.note}, "contact e-mail": {"contactEmail": CONTACT_EMAIL}}
+        values, detail = {k: v for name in names for k, v in ours[name].items()}, apple.one(version + "/appStoreReviewDetail")
+        if detail:
+            put(look_at_note, names, "PATCH", "appStoreReviewDetails/" + apple.mine(detail)["id"], values)
+        else:
+            put(look_at_note, names, "POST", "appStoreReviewDetails", values, of_version)
+    if "build of the version" in todo:
+        build = apple.mine(our_build(apple, wanted))["id"]
+        put(look_at_release, ["build of the version"], "PATCH", version + "/relationships/build", whole={"data": {"type": "builds", "id": build}})
+    if "release over 7 days" in todo:
+        put(look_at_release, ["release over 7 days"], "POST", "appStoreVersionPhasedReleases", {"phasedReleaseState": "INACTIVE"}, of_version)
+    if any(name.startswith("pictures") for name in todo):
+        put_pictures(apple, page, files, table)
+    apple.writes = {}
+    print("\nThe page, read again")
+    _, lines = look(apple, wanted)
+    stop_if([line.what for line in lines if line.found == UNREAD] + to_fill_in(lines), "not as wanted after the filling")
+    print("fill: everything that it fills in is there, read back. Writes sent: %d." % len(apple.sent))
+
+
+def check_pictures(apple, page, files, table):
+    """What would end putting in the pictures half way, looked at before the first write."""
+    rows = placements(apple, page.texts_id)
+    for screen, group in table.groups.items():
+        there, ours = [r.held for r in rows if (r.kind, r.group) == (PICTURE, group)], [p for p in files.pictures if p.screen == screen]
+        for p in ours:
+            if p.size not in [table.sizes.get(spec) for spec in table.specs[group]]:
+                raise Stop("Apple's table takes no picture of %dx%d for %s" % (*p.size, screen))
+        more = [p for p in ours if not any(is_ours(held, p.wanted) for held in there)]
+        if more and len(there) + len(more) > table.most.get(group, 0):
+            raise Stop("old and new pictures for %s together are more than the %d that Apple takes" % (screen, table.most.get(group, 0)))
+
+
+def put_pictures(apple, page, files, table):
+    """The new pictures first. An old one leaves the page only when all new ones are finished at Apple and stand on it."""
+    def here():
+        return placements(apple, page.texts_id)
+
+    library = apple.mine(apple.call("GET", "apps/%s/assetLibrary" % APP_ID)["data"])["id"]
+    stored, _ = apple.listed("appAssetLibraries/%s/images" % library)
+    rows, images = here(), []
+    for p in files.pictures:
+        known = [r.image for r in rows if (r.kind, r.group) == (PICTURE, table.groups[p.screen]) and is_ours(r.held, p.wanted) and finished(r)]
+        # An upload that was begun and not finished (AWAITING_UPLOAD) shows nowhere and is left alone.
+        known += [i["id"] for i in stored if (i["attributes"].get("referenceName"), i["attributes"].get("fileSize")) == (p.values["referenceName"], len(p.data))
+                  and state_of(i) in PICTURE_READY | {"UPLOAD_COMPLETE"}]
+        images.append(apple.mine({"type": "appAssetLibraryImages", "id": known[0]})["id"] if known else upload(apple, library, p))
+    wait_until_finished(apple, [(p, image, table.specs[table.groups[p.screen]]) for p, image in zip(files.pictures, images)])
+    print("  The new pictures go onto the page now, beside the old ones. The set is whole only when the old ones are off it")
+    try:
+        replace_pictures(apple, page, files, table, images)
+    except Exception as e:
+        raise Stop("%s. THE SET OF PICTURES IS NOT WHOLE. On the page now: %s" % (why(e), what_stands_there(apple, page, files, table)))
+
+
+def what_stands_there(apple, page, files, table):
+    """For the last line of a fill that stopped between the first new picture and the last old one."""
+    try:
+        rows, told = placements(apple, page.texts_id), []
+    except Exception as e:
+        return "could not be read, " + why(e)
+    for screen, group in table.groups.items():
+        there = [r.held for r in rows if (r.kind, r.group) == (PICTURE, group)]
+        new = sum(any(is_ours(held, p.wanted) for p in files.pictures if p.screen == screen) for held in there)
+        told.append("%s: %d new, %d old" % (screen, new, len(there) - new))
+    return "; ".join(told) + "; other sizes: %d" % sum(r.kind == PICTURE and r.group in table.devices - set(table.groups.values()) for r in rows)
+
+
+def replace_pictures(apple, page, files, table, images):
+    def here():
+        return placements(apple, page.texts_id)
+
+    new, names = {screen: [] for screen in table.groups}, {}
+    for p, image in zip(files.pictures, images):
+        def there(spot=(PICTURE, table.groups[p.screen], image)):
+            return next((r.id for r in here() if (r.kind, r.group, r.image) == spot), None)
+        new[p.screen].append(there() or apple.write(
+            "picture %s/%s on the page" % (p.screen, p.wanted["file"]), there, "POST", "appAssetLibraryPlacements",
+            {"placementType": PICTURE, "placementGroup": table.groups[p.screen]},
+            {"image": ("appAssetLibraryImages", image), "appStoreVersionLocalization": ("appStoreVersionLocalizations", page.texts_id)}))
+        names[new[p.screen][-1]] = "%s/%s" % (p.screen, p.wanted["file"])
+    wait_for(lambda: [names[r.id] for r in here() if r.id in names and not finished(r)],
+             "Apple has not finished the new pictures on the page after 5 minutes, and no old one was removed")
+    rows, ours = here(), set(names)
+    old = [r for r in rows if r.kind == PICTURE and r.group in table.devices and r.id not in ours]
+    if old:
+        if len(ours) != len(files.pictures) or not ours <= {r.id for r in rows}:
+            raise Stop("not all new pictures stand on the page, so no old one is removed")
+        if shown_on_sale(apple, page) & {r.id for r in old}:
+            raise Stop("an old picture belongs to the version on sale, too, so none is removed")
+        apple.own["old pictures"] = {r.id for r in old}
+        for r in old:
+            apple.write("an old picture off the page, %s" % word(r.group), lambda id=r.id: id not in [r.id for r in here()],
+                        "DELETE", "appAssetLibraryPlacements/" + r.id)
+    for screen, group in table.groups.items():
+        def in_order(spot=(PICTURE, group), ids=new[screen]):
+            return [r.id for r in here() if (r.kind, r.group) == spot] == ids
+        if not in_order():
+            apple.write("order of the pictures " + screen, in_order, "POST", "appAssetLibraryPlacementOrderingRequests", {"placementGroup": group},
+                        {"orderedPlacements": ("appAssetLibraryPlacements", new[screen]),
+                         "appStoreVersionLocalization": ("appStoreVersionLocalizations", page.texts_id)})
+
+
+def shown_on_sale(apple, page):
+    """The ids of all pictures on the page of the iPhone version on sale."""
+    ids = set()
+    for version in page.on_sale():
+        for row in apple.listed("appStoreVersions/%s/appStoreVersionLocalizations" % apple.part(version)["id"])[0]:
+            ids |= {r.id for r in placements(apple, apple.part(row)["id"])}
+    return ids
+
+
+def upload(apple, library, p):
+    """Puts one picture into Apple's library, https://developer.apple.com/documentation/appstoreconnectapi/uploading-and-managing-image-assets
+    If a step fails, what is left there shows nowhere, and the next fill begins anew.
+    """
+    name, body = "%s/%s" % (p.screen, p.wanted["file"]), body_of("POST", "appAssetLibraryImages", p.values, {"assetLibrary": ("appAssetLibraries", library)})
+    image = apple.mine(apple.call("POST", "appAssetLibraryImages", None, body)["data"])
+    steps = image["attributes"]["uploadOperations"]
+    permit_upload(steps, len(p.data))
+    for step in steps:
+        apple.sent.append(("PUT", name, step["offset"]))
+        # These addresses work without our token, so they do not get it.
+        status, _ = send("PUT", step["url"], {h["name"]: h["value"] for h in step.get("requestHeaders") or ()}, p.data[step["offset"]:step["offset"] + step["length"]])
+        if status // 100 != 2:
+            raise Stop("the upload of %s ended with HTTP %d" % (name, status))
+    path = "appAssetLibraryImages/" + image["id"]
+    apple.write("picture %s in Apple's library" % name, lambda: state_of(apple.call("GET", path)["data"]) != "AWAITING_UPLOAD", "PATCH", path, {"uploaded": True})
+    return image["id"]
+
+
+def wait_for(open_ones, what):
+    """Asks again for up to 5 minutes, until open_ones() gives none any more."""
+    for pause in [5] * 60 + [None]:
+        some = open_ones()
+        if not some or pause is None:
+            break
+        time.sleep(pause)
+    stop_if(some, what)
+
+
+def wait_until_finished(apple, images):
+    def open_ones():
+        some = []
+        for p, image, specs in images:
+            name, found = "%s/%s" % (p.screen, p.wanted["file"]), apple.call("GET", "appAssetLibraryImages/" + image)["data"]
+            if state_of(found) in PICTURE_READY:
+                if found["attributes"].get("specId") not in specs:
+                    raise Stop("Apple does not take %s for this screen" % name)
+            elif state_of(found) == "UPLOAD_COMPLETE":
+                some.append(name)
+            else:
+                raise Stop("Apple could not use %s: %s" % (name, state_of(found)))
+        return some
+    wait_for(open_ones, "Apple has not finished the uploaded pictures after 5 minutes, and none was put on the page")
+
+
+# ── Handing in ───────────────────────────────────────────────────────────────
+
+def hand_in(apple, wanted):
+    page, lines = look(apple, wanted)
+    stop_if(held_up(lines, HAND_IN), "not handed in")
+    apple.writes = writes_of("send")
+    print("\nHanding in")
+
+    def draft():
+        found = our_draft(open_submissions(apple), page)
+        return found and apple.mine({"type": "reviewSubmissions", "id": found.id}) and found
+
+    def holds_it():
+        found = draft()
+        return found and found.inside == [page.id] and found
+    ours = draft() or apple.write("a submission for the iPhone", draft, "POST", "reviewSubmissions", {"platform": PLATFORM}, {"app": ("apps", APP_ID)})
+    if not ours.inside:
+        ours = apple.write("version %s in it" % wanted.version, holds_it, "POST", "reviewSubmissionItems", None,
+                           {"reviewSubmission": ("reviewSubmissions", ours.id), "appStoreVersion": ("appStoreVersions", page.id)})
+    # Once more, right before the step that counts: this version, both sets of pictures, this build, by hand and over 7 days, and
+    # nothing else in the submission.
+    now = Page(apple, wanted)
+    lines = [line for look_at in (look_at_version, look_at_pictures, look_at_release, look_at_submissions) for line in look_at(apple, wanted, now)]
+    stop_if(held_up(lines, HAND_IN) + ([] if now.id == page.id and holds_it() else ["the submission does not hold this version alone"]), "not handed in")
+
+    def handed_in():
+        return next((one.state for one in open_submissions(apple) if one.id == ours.id and one.state in WITH_APPLE), None)
+    state = apple.write("handed in", handed_in, "PATCH", "reviewSubmissions/" + ours.id, {"submitted": True})
+    for pause in PAUSES:
+        now = Page(apple, wanted)
+        if now.state in WITH_APPLE or pause is None:
+            break
+        time.sleep(pause)
+    print("\nApple's state now: version %s (%s) is %s, its submission is %s." % (now.number, wanted.build, now.state, state))
+    if now.state not in WITH_APPLE:
+        raise Stop("the submission is with Apple, but the version does not say so")
+    print("send: handed in to App Review.")
+
+
+def run(args, sent):
     if not re.fullmatch(r"\d{1,3}\.\d{1,2}\.\d{1,2}", args.version) or not re.fullmatch(r"[1-9]\d{3,6}", args.build):
         raise Stop("--version must look like 1.4.42 and --build like 10443")
     wanted = Wanted(WANTED, args.version, args.build)
     print("page.json: %s (%s), sha256 %s" % (wanted.version, wanted.build, wanted.sum))
+    note = os.environ.pop("ASC_REVIEW_NOTE", "")  # out of the environment, which other programs would inherit
+    if args.mode in ("fill", "send"):
+        if args.page != wanted.sum[:12]:
+            raise Stop("--page has to be the first 12 characters of the sha256 of page.json")
+        files = Files(wanted, note) if args.mode == "fill" else None
+        sent_before = run_before(args.mode, wanted)
+        apple = Apple(token_source(), sent)
+        fill(apple, wanted, files, sent_before) if args.mode == "fill" else hand_in(apple, wanted)
     if args.mode == "plan":
-        plan(Apple(token_source()), wanted)
+        plan(Apple(token_source(), sent), wanted)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Reads the iPhone app's App Store page and says what is not as wanted. It cannot write.")
-    parser.add_argument("--mode", required=True, choices=["plan", "checksum"])
+    parser = argparse.ArgumentParser(description="Compares the iPhone app's App Store page with our files, fills it in, and hands the version in.")
+    parser.add_argument("--mode", required=True, choices=["plan", "fill", "send", "checksum"])
     parser.add_argument("--version", required=True)
     parser.add_argument("--build", required=True)
+    parser.add_argument("--page", default="", help="fill and send: the first 12 characters of the sha256 of page.json")
+    sent = []
     try:
-        run(parser.parse_args(argv))
+        run(parser.parse_args(argv), sent)
         return 0
     except Exception as e:  # a traceback could carry a line of the page into the public log
-        print("::error::%s. Nothing was changed" % why(e))
+        print("::error::%s. %s" % (why(e), "Writes sent before this: %d. Start plan next, nothing else" % len(sent) if sent else "Nothing was changed"))
         return 1
 
 

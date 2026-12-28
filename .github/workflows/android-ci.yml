@@ -396,8 +396,9 @@ jobs:
       # (MR-2536), and the build asc-create-version.yml attaches to a version,
       # which runs only by hand (MR-2691), and that asc-store-page.yml, which
       # fills the Mac's store page by hand, never submits, releases or prints a
-      # word of that page (MR-2230), and that asc-iphone-page.yml, which reads
-      # the iPhone's, never writes to it, and the release signing values, which
+      # word of that page (MR-2230), and that asc-iphone-page.yml, which fills
+      # and hands in the iPhone's by hand, writes nothing else and never
+      # releases, and the release signing values, which
       # android.yml may hand to its signing step only (MR-2951), and the wait-and-retry of
       # gradle-verification-metadata.yml's writes on a repository's HTTP 429,
       # 408 or 5xx, which only a rate-limited runner reaches (MR-2856), and the
