@@ -1,12 +1,14 @@
 name: iOS Release
 
 # ============================================================================
-# iOS ships on the android-v* release train, UNSIGNED.
+# iOS on the android-v* release train: build, tests, and the upload to Apple.
 # ----------------------------------------------------------------------------
-# Every mobile release tag (android-v*) builds the iOS app on a macOS runner
-# and attaches an UNSIGNED .ipa to that same GitHub Release, alongside the
-# Android .apk/.aab. The build carries NO Apple code signature — it is a
-# public, verifiable build artifact, not an installable App Store product.
+# Every mobile release tag (android-v*) builds and tests the iOS app on a macOS
+# runner. It puts NO iOS file on the GitHub release (MR-3553): the app can go to
+# Apple from another commit than the tagged one. Only a manual run that uploads
+# to TestFlight and names a release attaches the UNSIGNED .ipa of its commit.
+# That file carries NO Apple code signature — it is a public, verifiable build
+# artifact, not an installable App Store product.
 # App Store / TestFlight distribution is LIVE as of 2026-07-31: the same tag
 # additionally produces a SIGNED build that `release-ios` uploads to TestFlight,
 # if the repository variable TESTFLIGHT_ON_TAG is 'true'.
@@ -14,17 +16,17 @@ name: iOS Release
 # Connect — see the note above the job.
 #
 # Triggers:
-#   * push of an android-v* tag  -> build + attach unsigned .ipa to that release,
-#                                     and, if vars.TESTFLIGHT_ON_TAG is 'true',
-#                                     upload a signed build to TestFlight
-#   * manual workflow_dispatch    -> same, targeting inputs.release_tag
-#                                     (used to backfill an existing release; start it
-#                                     on that release's tag, see tag-on-main).
-#                                     Pass upload_testflight=true to also cut a
-#                                     signed TestFlight build without pushing a
-#                                     tag (a tag would release Android to Play),
-#                                     and build_number=<n> when App Store Connect
-#                                     already has a build of this version.
+#   * push of an android-v* tag  -> build + tests, and, if
+#                                     vars.TESTFLIGHT_ON_TAG is 'true', upload
+#                                     a signed build to TestFlight
+#   * manual workflow_dispatch    -> build + tests. Pass upload_testflight=true
+#                                     to also cut a signed TestFlight build
+#                                     without pushing a tag (a tag would release
+#                                     Android to Play), and build_number=<n> when
+#                                     App Store Connect already has a build of
+#                                     this version. With upload_testflight,
+#                                     release_tag attaches the unsigned .ipa to
+#                                     that release.
 #
 # The pull-request build and simulator tests of the same app are apple-ci.yml.
 # This file uses NO caches: it signs, uploads to TestFlight and attaches to a
@@ -38,7 +40,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing android-v* release tag to attach the unsigned iOS .ipa to (e.g. android-v1.4.8). Start the run on that tag: it must name the version of the commit.'
+        description: 'Existing android-v* release that also gets the unsigned iOS .ipa of this commit (e.g. android-v1.4.8). Only together with upload_testflight; leave it empty otherwise.'
         required: false
         type: string
       upload_testflight:
@@ -299,18 +301,19 @@ jobs:
   # Runs on ubuntu (packaging + upload only — no macOS minutes). Takes the
   # unsigned BirdoVPN.app built above, wraps it in a Payload/ .ipa, checksums
   # + Sigstore-signs it (parity with the Android assets), and appends it to
-  # the SAME release the Android build publishes. `gh release upload
-  # --clobber` ONLY adds/overwrites these iOS assets; it never touches the
-  # release's draft/published state, notes, or the Android assets.
+  # the release named in release_tag. It ONLY adds/overwrites these iOS assets;
+  # it never touches the release's draft/published state, notes, or the
+  # Android assets.
+  # Never on a tag (MR-3553). It needs release-ios: the file is then built from
+  # the commit that this run sent to Apple, or there is none.
   publish-ios:
     name: Attach unsigned iOS .ipa to release
     runs-on: ubuntu-24.04
-    # The attach step below waits up to 30 minutes for the Android job's draft.
-    timeout-minutes: 45
+    timeout-minutes: 15
     # P5-CICD-20: the publicly-downloadable unsigned .ipa must carry the same
     # test gate as the TestFlight build (release-ios) from the same commit —
     # previously it attached even when the simulator suite failed.
-    needs: [build-ios, test-ios]
+    needs: [build-ios, test-ios, release-ios]
     # A workflow_dispatch WITHOUT release_tag is a verification run — someone
     # checking that a branch still builds for iOS, which PR CI never does. There
     # is no release to attach to, so this job used to run anyway and fail at
@@ -322,8 +325,7 @@ jobs:
     # that always ends red trains you to ignore exactly the check you dispatched
     # it for. Skip cleanly instead, so red means red.
     if: >-
-      startsWith(github.ref, 'refs/tags/android-v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+      github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
     permissions:
       contents: write   # upload release assets
       id-token: write    # Sigstore keyless signing
@@ -341,22 +343,13 @@ jobs:
         # before touching any tool (same pattern as android.yml draft-release).
         env:
           INPUT_TAG: ${{ github.event.inputs.release_tag }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ -z "$INPUT_TAG" ]; then
-              echo "::error::workflow_dispatch requires the release_tag input (an existing android-v* tag)."
-              exit 1
-            fi
-            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^android-v[0-9A-Za-z._-]{1,56}$'; then
-              echo "::error::release_tag failed validation: $INPUT_TAG (must match ^android-v...)"
-              exit 1
-            fi
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF##*/}"
+          if ! printf '%s' "$INPUT_TAG" | grep -Eq '^android-v[0-9A-Za-z._-]{1,56}$'; then
+            echo "::error::release_tag failed validation: $INPUT_TAG (must match ^android-v...)"
+            exit 1
           fi
+          TAG="$INPUT_TAG"
           VER="$(printf '%s' "$TAG" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
           [ -z "$VER" ] && VER="$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -423,31 +416,15 @@ jobs:
         #
         # GET /repos/{o}/{r}/releases (the list endpoint) DOES include drafts, so
         # resolve the id there and upload against the id instead.
-        #
-        # The retry loop is for the genuine, separate race: iOS can finish before
-        # the Android job has cut the draft at all. Budget it from the tag push,
-        # not from "a moment": the Android side runs lint + unit tests (~4 min)
-        # and THEN the four-ABI release build (~15 min) before it cuts the
-        # draft, while this job reaches here in ~9 min. android-v1.4.28
-        # (2026-09-13) hit exactly that — draft at T+19 min, this loop gave up
-        # at T+14 — so the window is 30 minutes (180 x 10 s), and the message
-        # says how long it actually waited.
         run: |
           set -euo pipefail
           REPO="$GITHUB_REPOSITORY"
 
-          REL_ID=""
-          MAX_ATTEMPTS=180   # x 10 s = 30 minutes
-          for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
-            REL_ID="$(gh api --paginate "repos/$REPO/releases" \
-              --jq ".[] | select(.tag_name == \"$TAG\") | .id" 2>/dev/null | head -1 || true)"
-            [ -n "$REL_ID" ] && break
-            echo "No release for $TAG yet (attempt $attempt/$MAX_ATTEMPTS) — waiting for the Android job to cut it…"
-            sleep 10
-          done
-
+          REL_ID="$(gh api --paginate "repos/$REPO/releases" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id")"
+          REL_ID="${REL_ID%%$'\n'*}"   # the first one
           if [ -z "$REL_ID" ]; then
-            echo "::error::No release (draft or published) found for tag $TAG after $((MAX_ATTEMPTS * 10 / 60)) minutes."
+            echo "::error::No release (draft or published) found for tag $TAG."
             exit 1
           fi
           echo "Resolved release id $REL_ID for $TAG"
@@ -637,7 +614,7 @@ jobs:
   # -- Signed Release & TestFlight Upload ---------------------------
   # ENABLED 2026-07-31: the pause is deliberately lifted — code signing is
   # unlocked and every required secret/variable is configured, so an android-v*
-  # tag now ships a signed build to TestFlight alongside the unsigned .ipa.
+  # tag can ship a signed build to TestFlight.
   #
   # Gated on the tag ref rather than left unconditional: a branch push or PR
   # must never reach App Store Connect, and a CFBundleVersion is single-use —

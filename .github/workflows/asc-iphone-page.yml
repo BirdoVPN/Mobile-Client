@@ -1,0 +1,69 @@
+# Compare the iPhone app's App Store page with store-assets/iphone-app-store/page.json.
+#
+# By scripts/asc_iphone_page.py. IT ONLY READS: the script refuses every request
+# that could change something. It says what differs, what is to be filled in, and
+# what would hold up a filling, a hand-in and a release.
+#
+# This log is public. The script prints no text of the page and no price, and
+# about the contact, the sign-in name and the note for App Review only whether
+# they are there or as wanted. It does not ask Apple for the password.
+#
+# Start it from main:
+#   gh workflow run asc-iphone-page.yml --ref main -f mode=plan -f version=1.4.42 -f build=10443
+# The version and the build must be those of page.json. Uses the same three
+# secrets altool already uses.
+name: ASC — iPhone store page
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: plan reads and changes nothing
+        required: true
+        type: choice
+        options: [plan]
+        default: plan
+      version:
+        description: Marketing version, e.g. 1.4.42
+        required: true
+        type: string
+      build:
+        description: Build number, e.g. 10443
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: asc-iphone-page
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  page:
+    name: ${{ inputs.mode }}, iPhone ${{ inputs.version }} (${{ inputs.build }})
+    # Only what was reviewed and merged gets the key, and "Re-run" is no start:
+    # each run is one that somebody named with its version and build.
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the page
+        env:
+          APPSTORE_API_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          # Inputs reach the shell as data, never as script text.
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build }}
+        run: python3 scripts/asc_iphone_page.py --mode "$MODE" --version "$VERSION" --build "$BUILD"

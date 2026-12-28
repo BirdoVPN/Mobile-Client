@@ -193,4 +193,44 @@ class ReleaseLogGuardTest {
         assertEquals("$path: the debug-build level", "LevelFilter::Info", debug.trim())
         assertEquals("$path: the release level", "LevelFilter::Off", release.trim())
     }
+
+    /**
+     * MR-3257, the Xray engine. libxray.so runs as a child process, so R8's
+     * Log stripping never sees what it writes: its stdout and stderr go to a
+     * pipe that XrayManager reads. A release build must drop every line, and
+     * must turn Xray's log off (XrayManagerTest pins the builder; unit
+     * tests run the debug variant only, so the release value is pinned here).
+     */
+    @Test
+    fun `the Xray engine's output reaches logcat only in a debug build`() {
+        val path = "app/src/main/java/app/birdo/vpn/service/XrayManager.kt"
+        val text = source(path)
+        val reader = text.substringAfter(".forEachLine { line ->", "").substringBefore("}")
+        assertEquals(
+            "$path: the Xray output reader may copy a line to logcat in a debug build only",
+            "if (BuildConfig.DEBUG) Log.d(TAG, \"Xray: \$line\")",
+            reader.trim(),
+        )
+        assertTrue(
+            "$path: start() no longer builds the Xray config for the build it runs in",
+            text.contains("debugBuild = BuildConfig.DEBUG,"),
+        )
+    }
+
+    /**
+     * MR-3257, the WireGuard engine. libwg-go.so writes to logcat itself, in
+     * every build, under the tag "WireGuard/GoBackend/<interface>" (see
+     * app/proguard-rules.pro). The interface name is the one thing in that
+     * tag the app chooses, so it stays a fixed literal and never names a
+     * server.
+     */
+    @Test
+    fun `wg-go's logcat tag carries a fixed interface name`() {
+        val path = "app/src/main/java/app/birdo/vpn/service/BirdoVpnService.kt"
+        val names = Regex("""WgNative\.turnOn\(\s*([^,]+),""").findAll(source(path))
+            .map { it.groupValues[1].trim() }
+            .toList()
+        assertTrue("$path no longer calls WgNative.turnOn: this scan would be vacuous", names.isNotEmpty())
+        assertEquals("$path: every WgNative.turnOn names the interface \"birdo0\"", setOf("\"birdo0\""), names.toSet())
+    }
 }

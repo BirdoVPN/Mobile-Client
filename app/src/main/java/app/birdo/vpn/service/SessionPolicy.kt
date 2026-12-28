@@ -380,7 +380,8 @@ internal object ReconnectPolicy {
  * (or over a session that is up): Play services run in their own process and
  * cannot pass the block, so the dial used to wait out Play's own timeout with
  * the device fully blocked. Attestation is a property of the install, checked
- * at most monthly (PlayIntegrityManager), so skipping it here costs nothing.
+ * until it has worked once (PlayIntegrityManager), so skipping it here costs
+ * nothing.
  */
 internal object AttestationPolicy {
     fun mayAttest(priorWasLive: Boolean, blockActive: Boolean, automatic: Boolean): Boolean =

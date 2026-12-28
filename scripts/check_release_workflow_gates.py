@@ -14,6 +14,9 @@ fails if any of these stops holding:
   * ios.yml uploads to TestFlight on a pushed android-v* tag only while the
     repository variable TESTFLIGHT_ON_TAG is 'true', or on a dispatch that asks;
     macos.yml uploads only on a pushed mac-v* tag or on a dispatch that asks;
+  * ios.yml puts an iOS file on a GitHub release only on a dispatch that names
+    the release, never on a tag, and only after that run's upload to TestFlight
+    (MR-3553);
   * the three release workflows stop, in their first job, a tag that does not
     name the version of its commit (MR-3159);
   * a workflow that can read the App Store Connect key installs Python
@@ -51,12 +54,15 @@ WF = os.path.join(ROOT, ".github", "workflows")
 APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
 GO_PIN = "iosApp/.go-version"
 ASC_KEY = "secrets.APPSTORE_API_KEY_BASE64"
-# The whole `if:` of a job that uploads to Apple: a second way in would show here.
+# The whole `if:` of a job that uploads to Apple or puts an iOS file on a release:
+# a second way in would show here.
 UPLOAD_IF = {
     ("ios.yml", "release-ios"):
         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')"
         " && vars.TESTFLIGHT_ON_TAG == 'true')"
         " || (github.event_name == 'workflow_dispatch' && inputs.upload_testflight)",
+    ("ios.yml", "publish-ios"):
+        "github.event_name == 'workflow_dispatch' && inputs.release_tag != ''",
     ("macos.yml", "release-macos"):
         "(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mac-v'))"
         " || (github.event_name == 'workflow_dispatch' && inputs.upload_appstore)",
@@ -167,6 +173,8 @@ for (name, upload), wanted in UPLOAD_IF.items():
     found = " ".join(m.group(1).split()) if m else ""
     if found != wanted:
         fail(f"{name}: {upload} must run only if `{wanted}`; found `{found}`")
+if "release-ios" not in needs_of(jobs_of(read(os.path.join(WF, "ios.yml"))).get("publish-ios", "")):
+    fail("ios.yml: publish-ios must need release-ios, so the file is built from the commit that went to Apple (MR-3553)")
 
 # -- A release tag names the version that is built ------------------------------
 for name, wanted in TAG_STEPS.items():

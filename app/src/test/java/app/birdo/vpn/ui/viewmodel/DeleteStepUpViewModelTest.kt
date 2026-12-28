@@ -61,6 +61,8 @@ class DeleteStepUpViewModelTest {
         // No deletion on hold (read at session start, MR-2367).
         coEvery { repository.pendingDeletion() } returns ApiResult.Success(null)
         io.mockk.every { tokenManager.getDeletionHoldFiledHere() } returns null
+        // No reason named by the server (MR-3300): the plain expiry.
+        every { repository.signedOutReason } returns null
     }
 
     @After

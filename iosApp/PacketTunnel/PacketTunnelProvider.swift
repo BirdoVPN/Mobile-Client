@@ -1559,7 +1559,7 @@ enum TunnelError: Error, LocalizedError {
 /// `sharedAccessGroup` above — this is a deliberate per-target copy of the
 /// host's `APIClient.PinningDelegate`, and the PIN SET below MUST stay in
 /// lockstep with it (and with Android's `NetworkModule.kt` /
-/// `network_security_config.xml`). Pin-set expiration: 2027-06-01.
+/// `network_security_config.xml`). Pin-set expiration: 2028-06-01.
 ///
 /// Fails CLOSED on every uncertain path: standard CA validation for the host
 /// first, then at least one certificate in the chain must match a pinned SPKI

@@ -44,6 +44,8 @@ enum class FailureReason {
     UPDATE_REQUIRED,
     /** The plan's device cap is reached. */
     DEVICE_LIMIT,
+    /** Buying in a store: a subscription bought somewhere else still renews, so a second one would bill twice. */
+    SUBSCRIBED_ELSEWHERE,
     /** 5xx, or a refresh that could not reach a verdict. The session is intact. */
     SERVER_UNAVAILABLE,
     /** Sign-in: the credentials were wrong. Delete: the confirmation password was wrong. */
@@ -69,6 +71,29 @@ enum class FailureReason {
     REFUSED,
     /** A response we could not make sense of. */
     UNEXPECTED,
+}
+
+/**
+ * MR-3300: why the SERVER ended this session, when it says so. A refresh's 401
+ * carries one of these codes in `error` (birdo-web backend/contract/README.md,
+ * "Device-limit notices"); every other 401 carries none, and so does a session that
+ * ran out or was ended elsewhere. Told by the code, never by the wording. A
+ * code this build does not know reads as none: the plain expiry sentence.
+ */
+enum class SignedOutReason(internal val wire: String, @get:StringRes val text: Int) {
+    /** A newer sign-in took the account past its plan's limit on signed-in apps. */
+    SESSION_LIMIT("signed_out_session_limit", R.string.error_signed_out_session_limit),
+    /** Another device of the account kept the free plan's one connection. */
+    DEVICE_CONFLICT("signed_out_device_conflict", R.string.error_signed_out_device_conflict),
+    ;
+
+    companion object {
+        /** The reason in the raw body of a refresh's 401, or null when it names none. */
+        fun ofRefusal(rawBody: String?): SignedOutReason? {
+            val error = ApiErrorMapper.parseEnvelope(rawBody)?.error ?: return null
+            return entries.firstOrNull { it.wire == error }
+        }
+    }
 }
 
 /**
@@ -166,6 +191,9 @@ class ApiErrorMapper(private val strings: StringLookup) {
             isEmailNotVerified(status, envelope, context) ->
                 FailureReason.REFUSED to
                     (server ?: strings.get(R.string.error_email_not_verified))
+            // The code decides; the server's own sentence can name the website.
+            status == 409 && envelope?.code?.endsWith(CODE_SUBSCRIPTION_ACTIVE) == true ->
+                FailureReason.SUBSCRIBED_ELSEWHERE.withText()
             else -> when (context) {
                 ErrorContext.SIGN_IN, ErrorContext.ANONYMOUS_SIGN_IN ->
                     signIn(status, server, anonymous = context == ErrorContext.ANONYMOUS_SIGN_IN)
@@ -417,6 +445,7 @@ class ApiErrorMapper(private val strings: StringLookup) {
             FailureReason.RATE_LIMITED -> R.string.error_rate_limited
             FailureReason.UPDATE_REQUIRED -> R.string.error_update_required
             FailureReason.DEVICE_LIMIT -> R.string.error_device_limit
+            FailureReason.SUBSCRIBED_ELSEWHERE -> R.string.subscription_managed_elsewhere
             FailureReason.SERVER_UNAVAILABLE -> R.string.error_server_unavailable
             FailureReason.INVALID_CREDENTIALS -> R.string.error_invalid_credentials
             FailureReason.ACCOUNT_LOCKED -> R.string.error_account_locked
@@ -440,6 +469,12 @@ class ApiErrorMapper(private val strings: StringLookup) {
 
         /** `details.code` of the 403 a sign-in on a never-verified e-mail account gets (MR-2210). */
         private const val CODE_EMAIL_NOT_VERIFIED = "email_not_verified"
+
+        /**
+         * How `details.code` ends in the 409 that `/purchase-token` answers while another subscription renews: WEB_ for one
+         * bought on the website, STORE_ for one from the other app store (birdo-web's store-entitlement.writer.ts).
+         */
+        private const val CODE_SUBSCRIPTION_ACTIVE = "_SUBSCRIPTION_ACTIVE"
         private const val REGISTRATION_REFUSAL_MAX_LENGTH = 500
 
         /** The longest `account_restricted` message shown whole (the server's is about 454). */

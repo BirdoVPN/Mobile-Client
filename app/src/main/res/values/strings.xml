@@ -237,7 +237,7 @@
     <string name="vpn_settings_mtu_auto">Automatic (server default)</string>
     <string name="vpn_settings_mtu_hint">e.g. 1420</string>
     <string name="vpn_settings_mtu_range">Valid range: 1280–1500</string>
-    <string name="vpn_settings_changes_note">Changes apply when you leave this screen — if you’re connected, the VPN reconnects for a moment (still protected) to apply them</string>
+    <string name="vpn_settings_changes_note">If you’re connected, the VPN reconnects for a moment to apply changes</string>
     <string name="vpn_settings_section_security">Security</string>
     <string name="vpn_settings_stealth_title">Stealth Mode</string>
     <string name="vpn_settings_birdoshield_title">BirdoShield</string>
@@ -321,6 +321,8 @@
     <string name="subscription_restore">Restore purchases</string>
     <string name="subscription_retry">Try again</string>
     <string name="subscription_loading_prices">Loading subscription prices…</string>
+    <string name="subscription_checking_plan">Checking your plan…</string>
+    <string name="subscription_plan_not_read">Birdo could not read your plan, so nothing can be bought here right now.</string>
     <string name="subscription_play_manage">Manage or cancel your subscription in the Google Play Store.</string>
     <!-- A-9 / A-16: shown instead of purchase buttons when the account's paid
          plan was bought outside Google Play. Names no other purchase route:
@@ -408,6 +410,10 @@
     <string name="error_unreachable">Unable to reach BirdoVPN. Check your connection and try again.</string>
     <string name="error_secure_connection">Couldn\'t set up a secure connection to BirdoVPN. If this Wi-Fi needs you to sign in first, do that, then try again.</string>
     <string name="error_session_expired">Your session has expired. Sign in again.</string>
+    <!-- MR-3300: the server ended the session and said why (SignedOutReason).
+         The iPhone app says the same two sentences (RefreshAnswer.swift). -->
+    <string name="error_signed_out_session_limit">You were signed out because your account signed in on another app and your plan\'s limit on signed-in apps was reached. Sign in again. If this wasn\'t you, check the sessions in your account on birdo.app.</string>
+    <string name="error_signed_out_device_conflict">You were signed out because another device on your account kept using the free plan\'s connection. Sign in again. If this wasn\'t you, check the sessions in your account on birdo.app.</string>
     <string name="error_rate_limited">Too many attempts. Please wait a moment.</string>
     <string name="error_update_required">This version of BirdoVPN is no longer supported. Update to keep connecting.</string>
     <string name="error_device_limit">This account is already connected on the maximum number of devices for its plan. Disconnect another device or upgrade your plan.</string>

@@ -84,7 +84,8 @@ class StorePurchaseGateTest {
         val graph = File(dir, "app/src/main/java/app/birdo/vpn/ui/navigation/BirdoNavGraph.kt").readText()
         assertTrue(
             "the gate must be checked where a Play purchase starts, not only where the button is drawn",
-            Regex("""if \(offer != null && activity != null && !paidElsewhere\)""").containsMatchIn(graph),
+            Regex("""if \(offer != null && activity != null && vpnState\.subscription != null && !paidElsewhere\)""")
+                .containsMatchIn(graph),
         )
         assertTrue(graph.contains("purchaseManagedElsewhere = purchaseManagedElsewhere"))
         val screen = File(dir, "app/src/main/java/app/birdo/vpn/ui/screen/SubscriptionScreen.kt").readText()

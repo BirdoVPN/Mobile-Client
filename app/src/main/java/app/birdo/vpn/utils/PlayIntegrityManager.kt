@@ -1,6 +1,7 @@
 package app.birdo.vpn.utils
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.annotation.VisibleForTesting
 import androidx.core.content.edit
@@ -23,7 +24,7 @@ import kotlin.coroutines.resume
  * server owns the enforcement decision) so a transient Play-services issue never
  * hard-blocks a connect the server would otherwise allow.
  *
- * ## P6-CLI-A-03 — attestation is RATE-LIMITED, not per-connect
+ * ## P6-CLI-A-03, MR-997 — attestation runs until it has worked ONCE
  *
  * This used to run on EVERY connect. Each run is an authenticated round trip to
  * Google, from the user's real IP, at the exact moment they start a VPN session
@@ -33,18 +34,25 @@ import kotlin.coroutines.resume
  * needed that frequency; an attestation says "this install is the genuine app
  * on a genuine device", which is a property of the INSTALL, not of the session.
  *
- * So it now runs at most once per [SUCCESS_INTERVAL_MS] (and, when Play
- * Integrity is failing, at most once per [FAILURE_BACKOFF_MS] — a failed call
- * still tells Google the device pinged them, so failures must be bounded too).
- * Connects in between attach no token, which is byte-identical to what every
- * F-Droid / direct-APK install already sends today, and those connect fine.
+ * So an install asks until one check has worked, and then never again (the
+ * owner's decision, MR-997: "only once"). It used to renew every 30 days. Until
+ * a check has worked it asks at most once per [FAILURE_BACKOFF_MS] — a failed
+ * call still tells Google the device pinged them, so failures must be bounded
+ * too. Every other connect attaches no token, which is byte-identical to what
+ * every F-Droid / direct-APK install already sends today, and those connect fine.
+ *
+ * "Worked" means that our server answered the connect that carried the token,
+ * also when it refused that connect for another reason such as the device limit
+ * ([markWorked]), not only that Google handed a token out. With no renewal to
+ * repair it, a token lost in a connect that failed would otherwise never be
+ * replaced: Google asked, our server never told.
  *
  * The token is deliberately NOT cached and replayed: it is bound to a
  * single-use server nonce, so re-sending it would either be rejected outright
- * or quietly turn attestation into theatre. One fresh token per window, used
+ * or quietly turn attestation into theatre. One fresh token per check, used
  * once.
  *
- * WHAT THIS COSTS: between windows a Play install is, to the backend,
+ * WHAT THIS COSTS: after its one check a Play install is, to the backend,
  * indistinguishable from an unattested one. If ATTESTATION_POLICY is ever moved
  * to hard-enforce, that has to be reconciled first — attaching a token to every
  * connect again is not the answer, a backend endpoint that accepts an
@@ -57,15 +65,11 @@ object PlayIntegrityManager {
     private const val KEY_LAST_ATTEMPT_MS = "last_attempt_ms"
     private const val KEY_LAST_OK = "last_ok"
 
-    /** ~30 days between successful attestations. */
-    @VisibleForTesting
-    internal const val SUCCESS_INTERVAL_MS = 30L * 24 * 60 * 60 * 1000
-
     /**
-     * ~24 hours after a FAILED attestation. Shorter than the success interval so
-     * a device whose Play services were merely having a bad day re-attests
-     * soon-ish, but still a hard bound: a permanently broken Play Integrity must
-     * not degrade back into one Google round trip per connect.
+     * ~24 hours after an attestation that has not worked. A device whose Play
+     * services were merely having a bad day re-attests soon-ish, but it is still
+     * a hard bound: a permanently broken Play Integrity must not degrade back
+     * into one Google round trip per connect.
      */
     @VisibleForTesting
     internal const val FAILURE_BACKOFF_MS = 24L * 60 * 60 * 1000
@@ -85,11 +89,17 @@ object PlayIntegrityManager {
      */
     fun isAttestationDue(context: Context): Boolean {
         if (!BuildConfig.IS_PLAY_BUILD) return false
+        return isDueByRecord(context, System.currentTimeMillis())
+    }
+
+    /** [isDue] on what this install has recorded; the build type is the caller's question. */
+    @VisibleForTesting
+    internal fun isDueByRecord(context: Context, nowMs: Long): Boolean {
         val prefs = prefs(context)
         return isDue(
             lastAttemptMs = prefs.getLong(KEY_LAST_ATTEMPT_MS, 0L),
             lastOk = prefs.getBoolean(KEY_LAST_OK, false),
-            nowMs = System.currentTimeMillis(),
+            nowMs = nowMs,
         )
     }
 
@@ -97,10 +107,11 @@ object PlayIntegrityManager {
      * @param nonce server-issued single-use nonce the token is bound to (anti-replay).
      * @return the integrity token, or null on non-Play builds / any failure.
      *
-     * Records the attempt (and its outcome) so [isAttestationDue] can bound how
-     * often this runs. Recorded on FAILURE too, on purpose: an unbounded retry
-     * loop against a device where Play Integrity always fails would rebuild the
-     * per-connect timeline out of failures.
+     * Records the attempt so [isAttestationDue] can bound how often this runs.
+     * Recorded on FAILURE too, on purpose: an unbounded retry loop against a
+     * device where Play Integrity always fails would rebuild the per-connect
+     * timeline out of failures. Whether the check worked is for the server's
+     * answer to say: the caller tells it with [markWorked].
      */
     suspend fun requestToken(context: Context, nonce: String): String? {
         if (!BuildConfig.IS_PLAY_BUILD) return null
@@ -123,20 +134,27 @@ object PlayIntegrityManager {
             Log.w(TAG, "Integrity unavailable: ${e.message}")
             null
         }
-        recordAttempt(context, ok = token != null)
+        recordAttempt(context, System.currentTimeMillis())
         return token
     }
 
-    private fun recordAttempt(context: Context, ok: Boolean) {
+    /**
+     * Our server answered the connect that carried a token: this install has
+     * been checked, and [isAttestationDue] is false from here on.
+     */
+    fun markWorked(context: Context) = record(context) { putBoolean(KEY_LAST_OK, true) }
+
+    @VisibleForTesting
+    internal fun recordAttempt(context: Context, nowMs: Long) =
+        record(context) { putLong(KEY_LAST_ATTEMPT_MS, nowMs) }
+
+    private fun record(context: Context, change: SharedPreferences.Editor.() -> Unit) {
         try {
-            prefs(context).edit {
-                putLong(KEY_LAST_ATTEMPT_MS, System.currentTimeMillis())
-                putBoolean(KEY_LAST_OK, ok)
-            }
+            prefs(context).edit(action = change)
         } catch (e: Throwable) {
             // Never fail a connect over bookkeeping. Worst case the next connect
             // attests again — the pre-P6-CLI-A-03 behaviour, not a new failure.
-            Log.w(TAG, "Could not record attestation attempt: ${e.message}")
+            Log.w(TAG, "Could not record the attestation: ${e.message}")
         }
     }
 
@@ -146,6 +164,10 @@ object PlayIntegrityManager {
     /**
      * Pure scheduling rule, split out so it is testable without Android.
      *
+     * A check that has worked is never followed by another, whatever the clock
+     * says (MR-997). That includes an install whose last check under an earlier
+     * version got a token from Google: that was recorded as a success.
+     *
      * A `nowMs` BEFORE the recorded attempt means the clock moved backwards (the
      * user changed the date, or an NTP correction landed). Treat that as due:
      * trusting a timestamp from the future would suppress attestation until real
@@ -153,9 +175,9 @@ object PlayIntegrityManager {
      */
     @VisibleForTesting
     internal fun isDue(lastAttemptMs: Long, lastOk: Boolean, nowMs: Long): Boolean {
+        if (lastOk) return false
         if (lastAttemptMs <= 0L) return true
         if (nowMs < lastAttemptMs) return true
-        val interval = if (lastOk) SUCCESS_INTERVAL_MS else FAILURE_BACKOFF_MS
-        return nowMs - lastAttemptMs >= interval
+        return nowMs - lastAttemptMs >= FAILURE_BACKOFF_MS
     }
 }

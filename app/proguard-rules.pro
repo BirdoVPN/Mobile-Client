@@ -107,9 +107,14 @@
 #     tunnel 1.0.20260102: the arm64 .so imports __android_log_write and
 #     carries that tag). We cannot change that without building the Go engine
 #     ourselves; any app holding READ_LOGS (adb, a rooted device) can read it.
+#     <iface> is the fixed "birdo0" (ReleaseLogGuardTest, MR-3257).
 #   * librosenpass_jni.so is held to this rule separately: its logger is Off
 #     in every release cargo build (native/rosenpass-jni/src/lib.rs,
 #     max_log_level).
+#   * libxray.so (Xray-core) runs as a child process. Its stdout and stderr
+#     go to a pipe that XrayManager reads and, in a release build, drops; and
+#     a release build's Xray config sets its log to none
+#     (XrayManager.buildXrayConfig, MR-3257).
 #
 # SCOPE IS LOAD-BEARING: this rule names android.util.Log and NOTHING else, and
 # it must stay that way. R8 does not report what it removed, so a second class

@@ -45,7 +45,10 @@ final class AuthViewModel: ObservableObject {
     /// — routes straight to Home with no network wait. A background
     /// `GET /auth/me` then confirms; ONLY a definitive 401 (after one
     /// auto-refresh attempt) flips this back to false.
-    @Published var isLoggedIn = false
+    @Published var isLoggedIn = false {
+        // MR-3300: a sign-in answers what the last session's end said.
+        didSet { if isLoggedIn { signedOutNotice = nil } }
+    }
     /// The user accepted the CURRENT disclosure (`ConsentRecord.currentVersion`).
     /// Shown on first launch, and once more after an update that changes the
     /// disclosure (owner item 38).
@@ -100,6 +103,11 @@ final class AuthViewModel: ObservableObject {
     /// Login-screen error banner text. Views may set nil to dismiss; switching
     /// tabs or typing a 2FA code clears it automatically.
     @Published var error: String?
+    /// MR-3300, MR-3357: the server ended the session, and why if it said
+    /// (`SignedOutNotice.sentence`). ContentView shows it in an alert: the
+    /// shell stays open to a guest, so no sign-in screen comes up that could
+    /// say it.
+    @Published private(set) var signedOutNotice: String?
     /// Selected auth-method tab. Switching clears any error.
     @Published var selectedTab: AuthTab = .anonymous {
         didSet {
@@ -813,11 +821,15 @@ final class AuthViewModel: ObservableObject {
     ///   already got wrong once: the arm was written before the call and this
     ///   method cleared it on the next line, so the two guards — added in
     ///   different rounds, each correct alone — silently cancelled out.
+    /// - Parameter notice: the sentence the sheet opens with (MR-3300: why the
+    ///   server ended the last session). One not shown yet is shown here.
     func requestSignIn(_ reason: SignInReason = .generic,
-                       keepingContinuation: Bool = false) {
+                       keepingContinuation: Bool = false,
+                       saying notice: String? = nil) {
         guard !isLoggedIn else { return }
         signInReason = reason
-        error = nil
+        error = notice ?? signedOutNotice
+        signedOutNotice = nil
         anonymousCreateFailureStatus = nil
         isAutoProvisioning = false
         if !keepingContinuation { pendingProvisionReason = nil }
@@ -1448,9 +1460,34 @@ final class AuthViewModel: ObservableObject {
         // commit, a sign-in) is a session that 401 said nothing about.
         guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
+            let notice = signedOutSentence()
             completeLocalLogout()
+            if let notice { signedOutNotice = notice }
         }
         return true
+    }
+
+    /// `VpnViewModel.onUnauthorized` (ContentView): a call of the VPN model got
+    /// the 401 that ends the session. A sign-out, and what to say about it.
+    func logoutAfterUnauthorized() {
+        let notice = signedOutSentence()
+        logout()
+        if let notice { signedOutNotice = notice }
+    }
+
+    /// MR-3300, MR-3357: what to say about the sign-out a 401 asks for. Read
+    /// BEFORE it, because it clears what this reads. Nil keeps a notice that is
+    /// already up: several calls can end on the same 401.
+    private func signedOutSentence() -> String? {
+        SignedOutNotice.sentence(named: api.takeSignedOutReason(),
+                                 hadSession: isLoggedIn || createdAnonymousId != nil,
+                                 deleting: isDeleting,
+                                 holdRanOut: pendingDeletion.map { $0.applyAfter <= Date() } ?? false)
+    }
+
+    /// The alert was answered.
+    func dismissSignedOutNotice() {
+        signedOutNotice = nil
     }
 
     /// MR-2581: which session this app is in, counted on the main actor. A
