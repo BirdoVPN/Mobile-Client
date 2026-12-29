@@ -120,6 +120,8 @@ class FakeApple:
                       "v-40": [["APP_SCREENSHOT", g, {"referenceName": HIDDEN, "fileName": "%d.png" % i, "fileSize": 5 + i}] for i, g in enumerate((PHONE, PHONE, OLD_PHONE, PAD))]}
         self.library, self.finished_after, self.reads_of = [], 2, {}  # how often an image is asked for before it is finished
         self.placed_after = 9
+        # {(a version, whether the picture is one of ours): what Apple says of its place, or a function that gives it}, and the reasons for it.
+        self.words, self.reasons = {}, None
         self.groups = [("IPHONE_APP_STORE", "IPHONE_DYNAMIC_ISLAND_LARGE_DISPLAY", PHONE), ("IPHONE_MESSAGES", "IPHONE_DYNAMIC_ISLAND_LARGE_DISPLAY", "X"),
                        ("IPHONE_APP_STORE", "IPHONE_DYNAMIC_ISLAND_LARGE_DISPLAY", "ONLY_FOR_FILMS"), ("IPAD_APP_STORE", "IPAD_13_DISPLAY", PAD),
                        ("IPHONE_APP_STORE", "IPHONE_8_PLUS_DISPLAY", OLD_PHONE), ("WATCH_APP_STORE", "WATCH_DISPLAY", "GROUP_WATCH")]
@@ -289,7 +291,7 @@ class FakeApple:
                 size = struct.unpack(">II", self.uploads[id][16:24])
                 image.update(state="UPLOAD_COMPLETE", specId=next((spec for spec, wanted in self.sizes.items() if size == wanted), None))
             else:  # bytes are missing, or in the wrong order
-                image.update(state="FAILED")
+                image.update(state="FAILED", stateDetails=[{"code": "BYTES_MISSING", "description": HIDDEN}])
         elif kind == "reviewSubmissions":
             assert a == {"submitted": True} and self.submissions[int(id[2:])] == ["IOS", "READY_FOR_REVIEW", ["v-42"]], "not this version alone"
             self.submissions[int(id[2:])][1] = self.versions["v-42"]["appVersionState"] = "WAITING_FOR_REVIEW"
@@ -344,7 +346,7 @@ class FakeApple:
         if last == "assetLibrary":
             return {"data": item("appAssetLibraries", "lib", {})}
         if parts[0] == "appAssetLibraries":
-            return rows([(id_of("i", i), i) for i in self.library], "appAssetLibraryImages")
+            return rows([(id_of("i", i), {**i, "state": None} if self.bare.get("images") else i) for i in self.library], "appAssetLibraryImages")
         if last == "appStoreVersions":
             return rows(self.versions.items())
         if last == "appStoreVersionLocalizations":
@@ -373,8 +375,12 @@ class FakeApple:
             some = self.shown[id[3:]]
             for p in some:
                 p[3:] = [p[3] - 1] if p[3:] and p[3] else []
+
+            def said(p):
+                word = self.words.get((id[3:], p[2].get("referenceName") != HIDDEN), "ACTIVE" if id == "t-0v-40" else "PARENT_PREPARE_FOR_SUBMISSION")
+                return word(p) if callable(word) else word
             return self.listing(params, [item("appAssetLibraryPlacements", id_of("p", p), {
-                "placementType": p[0], "placementGroup": p[1], "state": "ASSET_PROCESSING" if p[3:] else "PARENT_PREPARE_FOR_SUBMISSION"},
+                "placementType": p[0], "placementGroup": p[1], "state": "ASSET_PROCESSING" if p[3:] else said(p), "stateDetails": self.reasons},
                 image=("appAssetLibraryImages", id_of("i", p[2]))) for p in some],
                 [item("appAssetLibraryImages", id_of("i", p[2]), {"state": "APPROVED", **p[2]}) for p in some])
         if last in ("appScreenshotSets", "appPreviewSets"):
@@ -584,7 +590,7 @@ class WhatPlanSays(Case):
         for name, more in (("size", {"fileSize": 999}), ("file name", {"fileName": "IMG.PNG"}), ("sum", {"referenceName": HIDDEN}), ("sum", {"referenceName": None}),
                            *(("finished at Apple", {"state": state}) for state in ("AWAITING_UPLOAD", "UPLOAD_COMPLETE", "FAILED", "REJECTED", "ARCHIVED", None))):
             out = self.check(lambda a: a.pictures[0][2].update(more), phone, "DIFFERENT", False, True, True, True)
-            self.assertIn(phone + ": 2 there, 2 wanted; not as wanted: " + ("size, sum" if name == "size" else "file name, sum" if name == "file name" else name) + "\n", out)
+            self.assertIn(phone + ": 2 there, 2 wanted; not as wanted: " + ("size, sum" if name == "size" else "file name, sum" if name == "file name" else name) + "; library ", out)
         self.check(lambda a: a.pictures[0].append(10 ** 9), phone, "DIFFERENT", False, True, True, True)
         for state in ("COMPLETE", "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "ACCEPTED", "APPROVED"):
             self.check(lambda a: a.pictures[0][2].update(state=state), phone, "SAME", False, False, False)
@@ -618,20 +624,30 @@ class WhatPlanSays(Case):
     def test_apples_older_list_of_pictures(self):
         older = "older list, APP_IPHONE_67"
         out = self.check(lambda a: a.old_list["APP_IPHONE_67"].append(6), older, "DIFFERENT", False, True, True)
-        self.assertIn(older + ": 3 there, 2 wanted; not as wanted: number; other sizes than in the library\n", out)
+        self.assertIn(older + ": 3 there, 2 wanted; not as wanted: number; other sizes than in the library; state COMPLETE 3\n", out)
         self.check(lambda a: a.old_list["APP_IPHONE_67"].reverse(), older, "DIFFERENT", False, True, True)
 
         def both(a):  # old pictures in both lists
             a.old_list["APP_IPHONE_67"][1]["fileSize"] = a.pictures[1][2]["fileSize"] = 5
-        self.assertIn(older + ": 2 there, 2 wanted; not as wanted: size\n", self.check(both, older, "DIFFERENT", False, True, True))
+        self.assertIn(older + ": 2 there, 2 wanted; not as wanted: size; state COMPLETE 2\n", self.check(both, older, "DIFFERENT", False, True, True))
         out = self.check(lambda a: a.old_list.clear(), older, "MISSING", False, True, True)
         self.assertIn(older + ": 0 there, 2 wanted; other sizes than in the library\n", out)
         md5 = hashlib.md5(SHOT["iphone-6.9", "02-locations.png"], usedforsecurity=False).hexdigest()
-        for name, more in (("file name", {"fileName": "IMG.PNG"}), ("sum", {"sourceFileChecksum": "0" * 32}), ("sum", {"sourceFileChecksum": md5.upper()}),
-                           *(("finished at Apple", {"assetDeliveryState": state}) for state in ({"state": "UPLOAD_COMPLETE"}, {"state": "FAILED"}, {}, None))):
+        for name, more, states in (("sum", {"sourceFileChecksum": "0" * 32}, "COMPLETE 2"), ("sum", {"sourceFileChecksum": md5.upper()}, "COMPLETE 2"),
+                                   *(("finished at Apple", {"assetDeliveryState": state}, states) for state, states in (
+                                       ({"state": "UPLOAD_COMPLETE"}, "COMPLETE 1, UPLOAD_COMPLETE 1"), ({"state": "FAILED"}, "COMPLETE 1, FAILED 1"), ({}, "COMPLETE 1, NO STATE 1"),
+                                       (None, "COMPLETE 1, NO STATE 1")))):
             out = self.check(lambda a: a.old_list["APP_IPHONE_67"][1].update(more), older, "DIFFERENT", False, True, True)
-            self.assertIn(older + ": 2 there, 2 wanted; not as wanted: " + name + "\n", out)
+            self.assertIn(older + ": 2 there, 2 wanted; not as wanted: %s; state %s\n" % (name, states), out)
         self.check(lambda a: a.old_list["APP_IPHONE_67"][1].update(sourceFileChecksum=md5), older, "SAME", False, False, False)
+        # Another file name is told and holds up nothing. Everything else about that picture still does.
+        told = "; another file name, which holds up nothing"
+        for name in ("IMG.PNG", "01-connect.png", HIDDEN, "", None):
+            out = self.check(lambda a: a.old_list["APP_IPHONE_67"][1].update(fileName=name), older, "SAME", False, False, False)
+            self.assertIn(older + ": 2 there, 2 wanted" + told + "; state COMPLETE 2\n", out)
+        for name, more in (("size", {"fileSize": 5}), ("sum", {"sourceFileChecksum": "0" * 32}), ("finished at Apple", {"assetDeliveryState": None})):
+            out = self.check(lambda a: a.old_list["APP_IPHONE_67"][1].update(fileName="IMG.PNG", **more), older, "DIFFERENT", False, True, True)
+            self.assertIn(older + ": 2 there, 2 wanted; not as wanted: " + name + told, out)
         # Apple may give this list up.
         out = self.check(lambda a: a.fail.update(appScreenshotSets=(410, b""), appPreviewSets=(404, b"")), "older list of pictures", "NONE", False, False, False)
         self.assertNotIn(older, out)
@@ -1049,7 +1065,11 @@ class WhatCouldNotBeRead(Case):
         for status, code, said in (
                 (403, "FORBIDDEN.REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED", "Only the account's owner can accept one"),
                 (403, "FORBIDDEN_ERROR", "The key may not do this, and it is not given more rights for it"), (401, "NOT_AUTHORIZED", "HTTP 401 NOT_AUTHORIZED for %s. The key was not accepted"),
-                (409, "STATE_ERROR." + HIDDEN, "HTTP 409 UNKNOWN_CODE for"), (400, HIDDEN, "HTTP 400 UNKNOWN_CODE for"), (302, "", "HTTP 302 for"),
+                *((409, code, "HTTP 409 %s for" % code) for code in ("STATE_ERROR.ENTITY_STATE_INVALID", "ENTITY_ERROR.ATTRIBUTE.INVALID.TOO_LONG", "NOT_FOUND",
+                                                                    "STATE_ERROR.SOMETHING_NEW.APP_IPAD_PRO_3GEN_129", "FORBIDDEN")),
+                *((409, code, "HTTP 409 UNKNOWN_CODE for") for code in (
+                    "STATE_ERROR. " + HIDDEN, "STATE_ERROR.a_word", "A_WORD.with@example", "STATE_ERROR.", "_STATE", "A_CODE\n", "A_CODE\nA_CODE", "PIN_1234", "A1_CODE", "A_" + 119 * "B")),
+                (409, "A_" + 118 * "B", "HTTP 409 A_BBB"), (400, HIDDEN, "HTTP 400 UNKNOWN_CODE for"), (302, "", "HTTP 302 for"),
                 (400, {HIDDEN: 1}, "HTTP 400 UNKNOWN_CODE for"), (400, [HIDDEN], "HTTP 400 UNKNOWN_CODE for"), (400, 7, "HTTP 400 UNKNOWN_CODE for")):
             for path in ("apps/" + m.APP_ID, "builds"):  # what ends the run, and what does not
                 self.apple = FakeApple()
@@ -1060,7 +1080,28 @@ class WhatCouldNotBeRead(Case):
                     self.assertIn(said.replace("%s", path.split("/")[-1]), out)
         self.apple = FakeApple()
         self.apple.fail = {"builds": (400, json.dumps({"errors": [{"code": "PARAMETER_ERROR.INVALID", "source": {"parameter": p}} for p in ("filter[app]", HIDDEN)]}).encode())}
-        self.assertIn("HTTP 400 PARAMETER_ERROR.INVALID PARAMETER_ERROR.INVALID filter[app] UNKNOWN_CODE for builds", self.run_it()[1])
+        self.assertIn("HTTP 400 PARAMETER_ERROR.INVALID filter[app] PARAMETER_ERROR.INVALID UNKNOWN_CODE for builds", self.run_it()[1])
+
+    def test_the_reason_that_hangs_in_an_error(self):
+        """Apple's own words for a refused submission are "check associated errors". Those stand below the address of the thing they
+        are about. Of them, too, only the code and the field are told, each pair once."""
+        def error(code, **more):
+            return {"id": HIDDEN, "status": "409", "code": code, "title": HIDDEN, "detail": HIDDEN, **more}
+        text = error("ENTITY_ERROR.ATTRIBUTE.REQUIRED", source={"pointer": "/data/attributes/whatsNew"})
+        first = "STATE_ERROR.ENTITY_STATE_INVALID"
+        for hanging, said in (
+                ({"/v1/appStoreVersions/" + HIDDEN: [error("STATE_ERROR.NOT_READY"), text], "/v1/apps/" + HIDDEN: [text, error(HIDDEN, source={"pointer": "/data/" + HIDDEN})]},
+                 " STATE_ERROR.NOT_READY ENTITY_ERROR.ATTRIBUTE.REQUIRED whatsNew UNKNOWN_CODE UNKNOWN_CODE"),
+                ({HIDDEN: [error("A_B", meta={"associatedErrors": {HIDDEN: [error("C_D")]}})]}, " A_B C_D"),
+                ({HIDDEN: [error("A_B"), HIDDEN, error("C_D")]}, " A_B"), ({HIDDEN: HIDDEN}, ""), ({HIDDEN: None}, ""), ([HIDDEN], ""), (HIDDEN, ""), (None, ""),
+                ({HIDDEN: [error("A_B%d" % n) for n in range(20)]}, "".join(" A_B%d" % n for n in range(9)))):
+            self.apple = FakeApple()
+            self.apple.runs = [run(7, "fill 1.4.42 (10443) " + sha(self.page)[:12])]
+            self.apple.trouble[with_id(HANDED_IN[-1])] = False, (409, json.dumps({"errors": [error(first, meta={"associatedErrors": hanging})]}).encode())
+            with self.subTest(hanging=hanging):
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (1, HANDED_IN), out)
+                self.assertIn("::error::handed in: App Store Connect answered HTTP 409 %s%s for reviewSubmissions, and it does not show when read again. " % (first, said), out)
 
     def test_answers_that_make_no_sense(self):
         for path in ("apps/" + m.APP_ID, "builds"):
@@ -1276,7 +1317,7 @@ class WhatFillDoes(WritingCase):
         self.assertEqual(made, {"fileName": "02-locations.png", "fileSize": len(SHOT["iphone-6.9", "02-locations.png"]), "category": "APP_SCREENSHOTS_AND_PREVIEWS",
                                 "referenceName": in_library("iphone-6.9", "02-locations.png", SHOT["iphone-6.9", "02-locations.png"])})
         self.as_wanted()
-        for state, writes in (("PREPARE_FOR_SUBMISSION", []), ("COMPLETE", []), ("UPLOAD_COMPLETE", []), ("AWAITING_UPLOAD", ONE_PICTURE), ("FAILED", ONE_PICTURE)):
+        for state, writes in (("PREPARE_FOR_SUBMISSION", []), ("COMPLETE", []), ("UPLOAD_COMPLETE", []), *((state, ONE_PICTURE) for state in ("AWAITING_UPLOAD", "FAILED", "REJECTED", "ARCHIVED"))):
             self.setUp()
             self.apple.pictures.pop(1)
             self.apple.library = [{**made, "fileSize": 1, "state": "COMPLETE"}, {**made, "referenceName": HIDDEN, "state": "COMPLETE"},
@@ -1495,6 +1536,16 @@ class WhatFillIsGiven(WritingCase):
                     code, out = self.run_it(mode)
                     self.assertEqual(code, 0, out)
 
+    def test_the_fill_of_another_commit_counts(self):
+        """A repair of the script between fill and send does not cost a second fill: what counts is the sum of page.json in the title."""
+        self.env["GITHUB_SHA"] = "c" * 40
+        title = "1.4.42 (10443) " + sha(self.page)[:12]
+        for runs in ([run(7, "fill " + title)], [run(5, "fill " + title, 5), run(7, "plan 1.4.42 (10443)")]):
+            self.apple = FakeApple()
+            self.apple.runs = [{**one, "head_sha": sign * 40} for one, sign in zip(runs, "ab")]
+            code, out = self.run_it("send")
+            self.assertEqual((code, self.shapes()), (0, HANDED_IN), out)
+
     def test_without_githubs_list(self):
         for change, saying in (({"GITHUB_RUN_NUMBER": ""}, "only started as a run of the workflow"), ({"GITHUB_TOKEN": ""}, "only started as a run of the workflow"),
                                ({"GITHUB_RUN_NUMBER": "x8"}, "only started as a run of the workflow")):
@@ -1565,7 +1616,7 @@ class WhatIsDoneByHalf(WritingCase):
         a.trouble["PUT", "upload/ID"] = False, (200, b"")
         code, out = self.run_it("fill")
         self.assertEqual((code, self.shapes()), (1, NEW_VERSION + 3 * ONE_PICTURE), out)
-        self.assertIn("::error::Apple could not use iphone-6.9/01-connect.png: FAILED. ", out)
+        self.assertIn("::error::Apple could not use iphone-6.9/01-connect.png: FAILED (BYTES_MISSING). ", out)
         self.assertEqual(len(a.shown["v-42"]), 4)
         code, out = self.run_it("fill")  # the other two are in the library
         self.assertEqual((code, self.shapes()), (0, ONE_PICTURE + FILLED[-7:]), out)
@@ -1590,10 +1641,10 @@ class WhatIsDoneByHalf(WritingCase):
         # The same at their place on the page, before an old one leaves it.
         self.nothing_yet().placed_after = 10 ** 9
         code, out = self.run_it("fill")
-        self.assertEqual((code, self.shapes()), (1, FILLED[:-4]), out)
-        self.assertIn("::error::Apple has not finished the new pictures on the page after 5 minutes, and no old one was removed: iphone-6.9/01-connect.png; "
-                      "iphone-6.9/02-locations.png; ipad-13/01-connect.png. THE SET OF PICTURES IS NOT WHOLE. "
-                      "On the page now: iphone-6.9: 2 new, 2 old; ipad-13: 1 new, 1 old; other sizes: 1. Writes sent before this: %d. " % (len(FILLED) - 4), out)
+        self.assertEqual((code, self.shapes()), (1, FILLED[:-6]), out)
+        self.assertIn("::error::after 5 minutes Apple has not finished the new picture iphone-6.9/01-connect.png, and no old one was removed: "
+                      "library PREPARE_FOR_SUBMISSION 1, place ASSET_PROCESSING 1. THE SET OF PICTURES IS NOT WHOLE. "
+                      "On the page now: iphone-6.9: 1 new, 2 old; ipad-13: 0 new, 1 old; other sizes: 1. Writes sent before this: %d. " % (len(FILLED) - 6), out)
 
     def test_where_the_bytes_go(self):
         half = len(SHOT["iphone-6.9", "01-connect.png"]) // 2
@@ -1614,34 +1665,44 @@ class WhatIsDoneByHalf(WritingCase):
                 m.permit_upload(steps, size)
 
     def test_an_old_picture_of_the_version_on_sale(self):
-        """Should Apple show the same entry on both pages, nothing is removed."""
+        """Should Apple show the same entry on both pages, nothing is laid beside it, and nothing is removed."""
+        def as_page_of_1_4_40(a, answer=None):
+            a.fail["v-40/appStoreVersionLocalizations"] = answer or (200, json.dumps(a.listing({}, [item("appStoreVersionLocalizations", "t-0v-42", {"locale": "en-GB"})])).encode())
+        for change, saying in ((lambda a: a.shown["v-42"].__setitem__(0, a.shown["v-40"][0]), "a picture of this version belongs to the version on sale, too, so no picture was touched"),
+                               (as_page_of_1_4_40, "a picture of this version belongs to the version on sale, too, so no picture was touched"),
+                               (lambda a: as_page_of_1_4_40(a, (500, b"")), "HTTP 500")):
+            a = self.nothing_yet()
+            a.after["POST", "appStoreVersions"] = change
+            code, out = self.run_it("fill")
+            self.assertEqual((code, self.shapes()), (1, NEW_VERSION), out)
+            self.assertIn(saying, out.split("::error::")[1])
+            self.assertNotIn("NOT WHOLE", out)
+        # Asked once more before the first old one is removed.
         a = self.nothing_yet()
-        a.after["POST", "appStoreVersions"] = lambda a: a.shown["v-42"].__setitem__(0, a.shown["v-40"][0])
-        code, out = self.run_it("fill")
-        self.assertEqual((code, self.shapes()), (1, FILLED[:-4]), out)
-        self.assertIn("::error::an old picture belongs to the version on sale, too, so none is removed", out)
-        a = self.nothing_yet()
-        a.after["POST", "appStoreVersions"] = lambda a: a.fail.update({"v-40/appStoreVersionLocalizations": (200, json.dumps(
-            a.listing({}, [item("appStoreVersionLocalizations", "t-0v-42", {"locale": "en-GB"})])).encode())})
+        a.after["POST", "appAssetLibraryPlacements"] = as_page_of_1_4_40
         code, out = self.run_it("fill")
         self.assertEqual((code, self.shapes()), (1, FILLED[:-4]), out)
         self.assertIn("::error::an old picture belongs to the version on sale, too, so none is removed", out)
 
     def test_a_new_picture_that_vanishes(self):
-        """What was seen on the page a moment ago is counted once more before an old picture leaves."""
-        a = self.nothing_yet()
+        """What was seen on the page a moment ago is looked at once more, and all of it before an old picture leaves."""
         real = m.placements
-        seen = []
+        for times, saying in ((1, "::error::after 5 minutes Apple has not finished the new picture ipad-13/01-connect.png, and no old one was removed: there is none"),
+                              (2, "::error::not all new pictures stand on the page and are finished, so no old one is removed")):
+            for gone in (True, False):
+                a, seen = self.nothing_yet(), []
 
-        def without_the_last(apple, texts_id):
-            rows = real(apple, texts_id)
-            seen.append(len(rows))
-            return [r for r in rows if not (len(rows) == 7 and len([n for n in seen if n == 7]) > 1 and r.held.get("fileName") == "01-connect.png")]
-        with mock.patch.object(m, "placements", without_the_last):
-            code, out = self.run_it("fill")
-        self.assertEqual((code, self.shapes()), (1, FILLED[:-4]), out)
-        self.assertIn("::error::not all new pictures stand on the page, so no old one is removed", out)
-        self.assertEqual(len(a.shown["v-42"]), 7)
+                def without_the_last(apple, texts_id):
+                    rows = real(apple, texts_id)
+                    seen.append(len(rows))
+                    if seen.count(7) <= times or len(rows) != 7:
+                        return rows
+                    return rows[:-1] if gone else rows[:-1] + [rows[-1]._replace(state="PENDING")]
+                with mock.patch.object(m, "placements", without_the_last):
+                    code, out = self.run_it("fill")
+                self.assertEqual((code, self.shapes()), (1, FILLED[:-4]), out)
+                self.assertIn(saying if gone or times == 2 else "::error::after 5 minutes Apple has not finished the new picture ipad-13/01-connect.png", out)
+                self.assertEqual(len(a.shown["v-42"]), 7)
 
     def test_a_page_that_changes_while_it_is_filled(self):
         """The last look decides, not the writes that went well."""
@@ -1655,6 +1716,174 @@ class WhatIsDoneByHalf(WritingCase):
         code, out = self.run_it("fill")
         self.assertEqual(code, 1, out)
         self.assertIn("::error::not as wanted after the filling: Countries. ", out)
+
+
+FINISHED = ("ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW", "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED")
+# What the log says of a word that is none of these. The first two mean "wait".
+ODD = {"ASSET_PROCESSING": "ASSET_PROCESSING", "PENDING": "PENDING", "INACTIVE": "INACTIVE", "INVALID": "INVALID", "FAILED": "FAILED", "PARENT_REMOVED": "PARENT_REMOVED",
+       "PARENT_": "PARENT_", "SOMETHING_NEW": "SOMETHING_NEW", "active": "UNKNOWN", HIDDEN + " text": "UNKNOWN", "": "NO STATE", None: "NO STATE"}
+
+
+class WhatAppleSaysOfAPicture(WritingCase):
+    """Its place on the page has a word of its own, and Apple gives some that its documentation does not have."""
+
+    def test_the_version_on_sale_in_plan(self):
+        for word, shown in {**{w: w for w in FINISHED}, **ODD}.items():
+            self.nothing_yet().words["v-40", False] = word
+            with self.subTest(word=word):
+                code, out = self.run_it()
+                self.assertEqual(code, 0, out)
+                self.assertIn("  DIFFERENT          pictures iphone-6.9: 2 there, 2 wanted; not as wanted: size, file name, sum%s; library APPROVED 2, place %s 2\n" % (
+                    "" if word in FINISHED else ", finished at Apple", shown), out)
+
+    def test_the_reasons_that_it_gives(self):
+        """Its codes, never its sentence."""
+        a = self.apple
+        a.reasons = [{"code": "IMAGE_TOO_DARK", "description": HIDDEN}, {"code": "A_SECOND_ONE"}, {"code": HIDDEN + " x"}, {"description": HIDDEN}, {"code": "A_SECOND_ONE"}]
+        a.pictures[0][2].update(state="FAILED", stateDetails=[{"code": "NOT_READABLE", "description": HIDDEN}])
+        _, out = self.run_it()
+        self.assertIn("; library APPROVED 1, FAILED (NOT_READABLE) 1, place PARENT_PREPARE_FOR_SUBMISSION (A_SECOND_ONE, IMAGE_TOO_DARK, UNKNOWN) 2\n", out)
+        # Apple tells them only if it is asked.
+        for path, kind in (("appStoreVersionLocalizations/ID/placements", "Placements"), ("appStoreVersionLocalizations/ID/placements", "Images"), ("appAssetLibraryImages/ID", "Images")):
+            self.assertIn("stateDetails", m.READS[path]["fields[appAssetLibrary%s]" % kind].split(","))
+
+    def test_fill_with_the_words_that_mean_finished(self):
+        """They need not be the same for the pictures that Apple took over and for the new ones."""
+        for old in FINISHED:
+            for new in ("ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION"):
+                self.nothing_yet().words.update({("v-42", False): old, ("v-42", True): new})
+                with self.subTest(old=old, new=new):
+                    code, out = self.run_it("fill")
+                    self.assertEqual((code, self.shapes()), (0, FILLED), out)
+                    self.as_wanted()
+
+    def untouched(self, change, saying, waited):
+        """fill writes everything else, and stops before the first picture. The next one goes on from there."""
+        a = self.nothing_yet()
+        a.after["POST", "appStoreVersions"] = change
+        self.slept.clear()
+        code, out = self.run_it("fill")
+        self.assertEqual((code, self.shapes()), (1, NEW_VERSION), out)
+        self.assertIn(saying + ". Writes sent before this: ", out)
+        self.assertNotIn("NOT WHOLE", out)
+        self.assertEqual(self.slept, [5] * 60 if waited else [])
+        return a
+
+    def test_the_pictures_that_apple_took_over(self):
+        what = "the pictures that it took over from the version before, and no picture was touched: "
+        for word, shown in ODD.items():
+            waited = word in ("ASSET_PROCESSING", "PENDING")
+            begin = "::error::after 5 minutes Apple has not finished " if waited else '::error::Apple says neither "finished" nor "wait" of '
+            for some in ("all", "one"):
+                def change(a):
+                    a.words["v-42", False] = word if some == "all" else lambda p: word if p is a.shown["v-42"][2] else "ACTIVE"
+                with self.subTest(word=word, some=some):
+                    n = 4 if some == "all" else 1
+                    a = self.untouched(change, begin + what + "library APPROVED %d, place %s %d" % (n, shown, n), waited)
+                    self.assertEqual(len(a.shown["v-42"]), 4)
+                    a.words.clear()
+                    code, out = self.run_it("fill")
+                    self.assertEqual((code, self.shapes()), (0, FILLED[len(NEW_VERSION):]), out)
+                    self.as_wanted()
+        self.untouched(lambda a: a.shown["v-42"].clear(), "::error::after 5 minutes Apple has not finished " + what + "there is none", True)
+        for state, waited in (("REJECTED", False), ("ARCHIVED", False), (None, False), ("SOMETHING_NEW", False), ("UPLOAD_COMPLETE", True)):
+            with self.subTest(library=state):
+                self.untouched(lambda a: a.shown["v-42"][0].__setitem__(2, {**a.shown["v-42"][0][2], "state": state}), "library %s 1, place PARENT_PREPARE_FOR_SUBMISSION 1" % (
+                    state or "NO STATE"), waited)
+
+    def test_one_new_picture_at_most_beside_the_old_ones(self):
+        """If the first new one does not get finished, no second one is laid, by this fill or a later one, and no old one goes."""
+        for word, shown in ODD.items():
+            waited = word in ("ASSET_PROCESSING", "PENDING")
+            begin = "::error::after 5 minutes Apple has not finished " if waited else '::error::Apple says neither "finished" nor "wait" of '
+            saying = begin + ("the new picture iphone-6.9/01-connect.png, and no old one was removed: library PREPARE_FOR_SUBMISSION 1, place %s 1. THE SET OF PICTURES IS NOT WHOLE. "
+                              "On the page now: iphone-6.9: 1 new, 2 old; ipad-13: 0 new, 1 old; other sizes: 1. " % shown)
+            a = self.nothing_yet()
+            a.words["v-42", True] = word
+            for writes in (FILLED[:-6], [], []):
+                self.slept.clear()
+                with self.subTest(word=word, writes=len(writes)):
+                    code, out = self.run_it("fill")
+                    self.assertEqual((code, self.shapes()), (1, writes), out)
+                    self.assertIn(saying, out)
+                    self.assertEqual(len(self.slept) >= 60, waited)
+                    self.assertEqual(len(a.shown["v-42"]), 5)
+                    a.runs = [run(7, "fill 1.4.42 (10443) " + sha(self.page)[:12])]  # as if it had been green
+                    self.stops("::error::not handed in: ", "send")
+                    a.runs = FakeApple().runs
+            a.words.clear()
+            code, out = self.run_it("fill")
+            self.assertEqual((code, self.shapes()), (0, FILLED[-6:]), out)
+            self.as_wanted()
+
+    def test_a_new_picture_on_the_page_that_apple_takes_for_useless(self):
+        """Then, too, no second one is laid."""
+        a = self.nothing_yet()
+        a.after["POST", "appAssetLibraryPlacements"] = lambda a: a.library[0].update(state="FAILED")
+        for writes, saying in ((FILLED[:-6], "no old one was removed: library FAILED 1, place PARENT_PREPARE_FOR_SUBMISSION 1. "), ([], "Apple could not use iphone-6.9/01-connect.png: FAILED. ")):
+            code, out = self.run_it("fill")
+            self.assertEqual((code, self.shapes()), (1, writes), out)
+            self.assertIn(saying, out)
+            self.assertEqual(len(a.shown["v-42"]), 5)
+
+    def test_a_later_new_picture(self):
+        """Each one is looked at before the next is laid."""
+        a = self.nothing_yet()
+        a.words["v-42", True] = lambda p: "INVALID" if p[2]["fileName"] == "02-locations.png" else "ACTIVE"
+        code, out = self.run_it("fill")
+        self.assertEqual((code, self.shapes()), (1, FILLED[:-5]), out)
+        self.assertIn("of the new picture iphone-6.9/02-locations.png, and no old one was removed: library PREPARE_FOR_SUBMISSION 1, place INVALID 1. ", out)
+
+    def test_a_word_that_changes_in_time(self):
+        for which in (False, True):
+            a, asked = self.nothing_yet(), []
+
+            def soon(p):
+                asked.append(p)
+                return "PENDING" if len(asked) < 60 else "ACTIVE"
+            a.words["v-42", which] = soon
+            self.slept.clear()
+            with self.subTest(ours=which):
+                code, out = self.run_it("fill")
+                self.assertEqual((code, self.shapes()), (0, FILLED), out)
+                self.assertTrue(0 < len(self.slept) < 60)
+                self.as_wanted()
+
+    def test_only_ours_are_left(self):
+        """Then they are the ones to go by."""
+        for word in ("INACTIVE", "ACTIVE"):
+            self.setUp()
+            a = self.apple
+            a.pictures.pop()
+            a.words["v-42", True] = lambda p: word if p is a.pictures[0] else "ACTIVE"
+            code, out = self.run_it("fill")
+            self.assertEqual((code, self.shapes()), (1, []) if word == "INACTIVE" else (0, ONE_PICTURE + ["POST appAssetLibraryPlacements"]), out)
+            if word == "INACTIVE":
+                self.assertIn("no picture was touched: library APPROVED 1, place INACTIVE 1. Nothing was changed", out)
+
+    def test_a_picture_in_the_library_without_a_clear_state(self):
+        """It is ours by its name and its size, so it is not uploaded a second time, whatever Apple says of its state."""
+        p = PAGE["pictures"]["iphone-6.9"][1]
+        for state, shown in (("SOMETHING_NEW", "SOMETHING_NEW"), (None, "NO STATE"), ("in review", "UNKNOWN")):
+            self.setUp()
+            self.apple.pictures.pop(1)
+            self.apple.library = [{"referenceName": in_library("iphone-6.9", p["file"], SHOT["iphone-6.9", p["file"]]), "fileName": p["file"], "fileSize": p["bytes"],
+                                   "state": state, "specId": "spec " + PHONE}]
+            with self.subTest(state=state):
+                self.stops("::error::Apple could not use iphone-6.9/02-locations.png: %s. " % shown)
+                # The same if the list is silent, and the picture by itself is not.
+                self.apple.library[0]["state"], self.apple.bare["images"] = "PREPARE_FOR_SUBMISSION", True
+                code, out = self.run_it("fill")
+                self.assertEqual((code, self.shapes()), (0, ["POST appAssetLibraryPlacements"]), out)
+                self.as_wanted()
+
+    def test_a_picture_of_ours_on_the_page_that_the_library_does_not_list(self):
+        self.nothing_yet().words["v-42", True] = "INACTIVE"
+        self.run_it("fill")
+        self.apple.fail["lib/images"] = 200, json.dumps(self.apple.listing({}, [])).encode()
+        code, out = self.run_it("fill")
+        self.assertEqual((code, self.shapes()), (1, 2 * ONE_PICTURE), out)  # the first one stands on the page, the others are uploaded
+        self.assertIn("On the page now: iphone-6.9: 1 new, 2 old; ", out)
 
 
 class WhatSendDoes(WritingCase):
@@ -1672,6 +1901,32 @@ class WhatSendDoes(WritingCase):
         # A second start finds it handed in, and leaves it.
         self.stops("::error::not handed in: version 1.4.42: WAITING_FOR_REVIEW; ", "send")
 
+    def test_apples_words_for_the_place_of_a_picture(self):
+        for word, shown in {**{w: w for w in FINISHED}, **ODD}.items():
+            self.setUp()
+            self.apple.words["v-42", True] = lambda p: word if p is self.apple.pictures[0] else "ACTIVE"
+            with self.subTest(word=word):
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (0, HANDED_IN) if word in FINISHED else (1, []), out)
+                states = ", ".join(sorted(["ACTIVE 1", shown + " 1"])) if word != "ACTIVE" else "ACTIVE 2"
+                self.assertIn("pictures iphone-6.9: 2 there, 2 wanted%s; library APPROVED 2, place %s\n" % (
+                    "" if word in FINISHED else "; not as wanted: finished at Apple", states), out)
+
+    def test_other_words_once_the_version_is_in_the_submission(self):
+        """The version is in the submission by then, so its pictures can have other states than in the first look."""
+        for place, library, right in (("PARENT_READY_FOR_REVIEW", "READY_FOR_REVIEW", True), ("PENDING", "READY_FOR_REVIEW", False), ("PARENT_READY_FOR_REVIEW", "REJECTED", False)):
+            self.setUp()
+
+            def change(a):
+                a.words["v-42", True] = place
+                for p in a.pictures:
+                    p[2]["state"] = library
+            self.apple.after["POST", "reviewSubmissionItems"] = change
+            with self.subTest(place=place, library=library):
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (0, HANDED_IN) if right else (1, HANDED_IN[:2]), out)
+                self.assertEqual("::error::not handed in: pictures iphone-6.9: DIFFERENT; pictures ipad-13: DIFFERENT. " in out, not right, out)
+
     def test_a_draft_that_is_there(self):
         for inside, writes in (([], HANDED_IN[1:]), (["v-42"], HANDED_IN[2:])):
             self.setUp()
@@ -1684,7 +1939,8 @@ class WhatSendDoes(WritingCase):
         code, out = self.run_it("send")
         self.assertEqual((code, self.shapes()), (0, HANDED_IN[2:]), out)
 
-    def test_what_holds_it_up(self):
+    def holding_up(self):
+        """Each of these by itself holds up a hand-in."""
         def of(what, **some):
             return lambda a: getattr(a, what)["v-42"].update(some)
 
@@ -1696,7 +1952,7 @@ class WhatSendDoes(WritingCase):
 
         def opened(*one):
             return lambda a: a.submissions.append(list(one))
-        self.held([
+        return [
             *(of("versions", appVersionState=state) for state in ("WAITING_FOR_REVIEW", "REJECTED", "METADATA_REJECTED", "PENDING_DEVELOPER_RELEASE", "READY_FOR_DISTRIBUTION")),
             of("versions", releaseType="AFTER_APPROVAL"), of("versions", releaseType="SCHEDULED"), of("versions", earliestReleaseDate="2026-12-31"), of("versions", copyright=None),
             lambda a: a.versions["v-9"].update(appVersionState="PREPARE_FOR_SUBMISSION"),
@@ -1706,24 +1962,43 @@ class WhatSendDoes(WritingCase):
             lambda a: a.pictures.append(["APP_SCREENSHOT", "GROUP_WATCH", {}]), lambda a: a.old_list.update(APP_IPHONE_55=[7]), lambda a: a.old_videos.update(IPHONE_67=[7]),
             lambda a: a.version_build.update({"v-42": "10442"}), lambda a: a.version_build.update({"v-42": None}),
             lambda a: a.phased.update({"v-42": None}), lambda a: a.phased.update({"v-42": "ACTIVE"}),
-            lambda a: a.builds[0][3].update(processingState="PROCESSING"), lambda a: a.builds[0][3].update(usesNonExemptEncryption=None),
-            of("details", notes=OLD_NOTE), of("details", contactEmail="x@example.com"), of("details", contactPhone=None), of("details", demoAccountRequired=False),
+            lambda a: a.builds[0][3].update(processingState="PROCESSING"), lambda a: a.builds[0][3].update(usesNonExemptEncryption=None), lambda a: a.builds[0][3].update(expired=True),
+            of("details", notes=OLD_NOTE), of("details", notes=None), of("details", contactEmail="x@example.com"), of("details", contactPhone=None), of("details", demoAccountRequired=False),
             of("details", demoAccountName=None),
             opened("IOS", "READY_FOR_REVIEW", ["v-40"]), opened("IOS", "READY_FOR_REVIEW", ["v-42", None]), opened("IOS", "IN_REVIEW", ["v-42"]),
             opened("MAC_OS", "READY_FOR_REVIEW", []), opened("MAC_OS", "IN_REVIEW", ["v-mac"]), opened("TV_OS", "READY_FOR_REVIEW", []), opened(HIDDEN, "READY_FOR_REVIEW", ["v-42"]),
             lambda a: a.submissions.extend([["IOS", "READY_FOR_REVIEW", []], ["IOS", "READY_FOR_REVIEW", []]]),
             lambda a: setattr(a, "new_countries", True), lambda a: setattr(a, "new_countries", None),
             lambda a: a.countries.update(FRA=[True, ["AVAILABLE"]]), lambda a: a.countries.update(JPN=[False, ["AVAILABLE"]]), lambda a: a.countries.pop("FRA"),
-            lambda a: a.countries.update(JPN=[False, []]),
-            lambda a: a.fail.update(subscriptionGroups=(403, b"{}")), lambda a: a.fail.update(appInfos=OSError(HIDDEN)),
-        ], "send", "not handed in")
+            lambda a: a.countries.update(JPN=[False, []]), lambda a: a.fail.update(appInfos=OSError(HIDDEN)),
+        ]
+
+    def test_what_holds_it_up(self):
+        self.held(self.holding_up() + [lambda a: a.fail.update(subscriptionGroups=(403, b"{}"))], "send", "not handed in")
         self.setUp()
         del self.apple.versions["v-42"]
         self.stops("::error::not handed in: version 1.4.42: MISSING", "send")
 
+    def test_the_same_when_the_version_is_in_the_submission_already(self):
+        """What changes after the first look is seen in the last one, right before the version is submitted."""
+        self.others = lambda: None  # here the test changes these things, during the run
+        for number, change in enumerate(self.holding_up()):
+            self.setUp()
+            self.apple.after["POST", "reviewSubmissionItems"] = change
+            with self.subTest(change=number):
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (1, HANDED_IN[:2]), out)
+                self.assertRegex(out, r"::error::(not handed in: \w|version 1\.4\.42 in it: Apple took it, and it does not show|OSError in line )")
+        # What Apple changes by itself when the version is put in does not hold it up.
+        self.setUp()
+        self.apple.after["POST", "reviewSubmissionItems"] = lambda a: (a.versions["v-42"].update(appVersionState="READY_FOR_REVIEW"), a.infos.update({"n-next": "READY_FOR_REVIEW"}))
+        code, out = self.run_it("send")
+        self.assertEqual((code, self.shapes()), (0, HANDED_IN), out)
+
     def test_a_half_replaced_set_of_pictures_is_never_handed_in(self):
         """Both sets, in the library's list and in Apple's older one: the number, and place by place the size, the name, the sum and
-        whether Apple has finished it. Nothing else in a set, and no other set. Looked at in the beginning and once more right before submitting."""
+        whether Apple has finished it. Nothing else in a set, and no other set. Looked at in the beginning and once more right before submitting.
+        In the older list the name does not count, so there the cases are also run with other names than ours."""
         old = {"referenceName": HIDDEN, "fileName": "1.png", "fileSize": 5}
 
         def twin(some, i):  # our name and our size, but another picture
@@ -1755,6 +2030,13 @@ class WhatSendDoes(WritingCase):
             **{"one that is " + state: older(lambda some, state=state: some[1].update(assetDeliveryState={"state": state})) for state in ("AWAITING_UPLOAD", "UPLOAD_COMPLETE", "FAILED")},
             "another set": lambda a: a.old_list.update(APP_IPHONE_65=[5]),
         }
+        def renamed(change):
+            def both(a):
+                change(a)
+                for some in a.old_list.values():
+                    some[:] = [{**(p if isinstance(p, dict) else {"fileSize": p}), "fileName": "IMG.PNG"} for p in some]
+            return both
+        in_older_list.update({what + ", with other names": renamed(change) for what, change in in_older_list.items()})
         for where, some, line in (("library", library, "pictures"), ("older list", in_older_list, "(older list|pictures that fill leaves)")):
             for what, change in some.items():
                 with self.subTest(where=where, what=what):
@@ -1769,6 +2051,27 @@ class WhatSendDoes(WritingCase):
                     code, out = self.run_it("send")
                     self.assertEqual((code, self.shapes()), (1, HANDED_IN[:2]), out)
                     self.assertRegex(out, "::error::not handed in: " + line)
+
+    def test_an_older_list_that_is_gone(self):
+        """Not there from the beginning is fine. There in the first look and gone in the last is not."""
+        for name in ("appScreenshotSets", "appPreviewSets"):
+            for status in (404, 410):
+                self.setUp()
+                self.apple.fail[name] = status, b""
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (0, HANDED_IN), out)
+                self.setUp()
+                self.apple.after["POST", "reviewSubmissionItems"] = lambda a: a.fail.update({name: (status, b"")})
+                code, out = self.run_it("send")
+                self.assertEqual((code, self.shapes()), (1, HANDED_IN[:2]), out)
+                self.assertIn("::error::Apple's list %s was there in this run, and now it is not. " % name, out)
+
+    def test_other_file_names_in_the_older_list(self):
+        for some in self.apple.old_list.values():
+            for p in some:
+                p["fileName"] = "IMG.PNG"
+        code, out = self.run_it("send")
+        self.assertEqual((code, self.shapes()), (0, HANDED_IN), out)
 
     def test_the_mac_app_from_1_4_43_on(self):
         self.apple.submissions.append(["MAC_OS", "IN_REVIEW", ["v-mac"]])
@@ -1887,6 +2190,8 @@ class TheRepository(unittest.TestCase):
         self.assertEqual(re.findall(r"^permissions: (.*)$", code, re.M), ["{}"])
         self.assertEqual(re.findall(r"^    permissions:\n((?:      .*\n)+)", code, re.M), ["      actions: read # the list of this workflow's own runs\n      contents: read\n"])
         self.assertIn("persist-credentials: false", code)
+        self.assertIn("\n    timeout-minutes: 60\n", code)
+        self.assertIn('\n      PYTHONUNBUFFERED: "1"\n', code.split("    steps:\n")[0])
         self.assertNotIn("GITHUB_ENV", code)
         steps = code.split("    steps:\n")[1].split("      - ")[1:]
         self.assertNotIn("secrets.", code.split("    steps:\n")[0] + steps[0])

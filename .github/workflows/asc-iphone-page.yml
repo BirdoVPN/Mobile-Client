@@ -20,7 +20,7 @@
 # start only if the run before was green: after a red run comes plan.
 #
 # Uses the same three secrets altool already uses. fill also needs the secret
-# ASC_REVIEW_NOTE, the note for App Review, which is deleted after the release.
+# ASC_REVIEW_NOTE, the note for App Review, which is deleted after the hand-in.
 name: ASC — iPhone store page
 # The script reads these titles to know what ran before.
 run-name: ${{ inputs.mode }} ${{ inputs.version }} (${{ inputs.build }}) ${{ inputs.page }}
@@ -64,7 +64,9 @@ jobs:
     # each run is one that somebody named with its version and build.
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A fill takes 5 to 10 minutes. It may wait twice until Apple has finished the
+    # pictures, with all its reads up to 12 and 6 minutes, and must not be cut off there.
+    timeout-minutes: 60
     permissions:
       actions: read # the list of this workflow's own runs
       contents: read
@@ -73,6 +75,8 @@ jobs:
       VERSION: ${{ inputs.version }}
       BUILD: ${{ inputs.build }}
       PAGE: ${{ inputs.page }}
+      # Each line at once, so a run that is stopped from outside shows how far it came.
+      PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
