@@ -411,7 +411,8 @@ class BirdoVpnService : VpnService() {
         val stopsCompleted: StateFlow<Long> = _stopsCompleted.asStateFlow()
 
         /**
-         * Application context, captured in [onCreate], so [updateState] can ask
+         * Application context, captured at the app's start
+         * ([refreshTileAndWidget]) and in [onCreate], so [updateState] can ask
          * the platform to re-bind the Quick Settings tile. Application context
          * only — process-scoped, so holding it cannot leak the service.
          */
@@ -461,6 +462,25 @@ class BirdoVpnService : VpnService() {
                 // Tile not added to the shade, or the platform refused — never
                 // let a cosmetic refresh break a tunnel state transition.
                 Log.w(TAG, "Quick Settings tile refresh request failed", e)
+            }
+        }
+
+        /**
+         * The tile and the home-screen widget read the state anew. BirdoApp
+         * asks once per process start, from the application's own [context]:
+         * this service may never run in that process. Both only draw what
+         * VpnManager holds, and a failure in either is logged, never thrown.
+         */
+        internal fun refreshTileAndWidget(context: Context) {
+            val application = context.applicationContext
+            appContext = application
+            requestTileRefresh()
+            widgetScope.launch {
+                try {
+                    app.birdo.vpn.widget.BirdoWidget().updateAll(application)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Glance widget refresh at the app's start failed", e)
+                }
             }
         }
 

@@ -1,5 +1,6 @@
 package app.birdo.vpn
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -55,6 +56,34 @@ class SessionRecoveryContractTest {
         assertTrue(
             "the service no longer classifies the resume as a system start",
             service.contains("ACTION_RESUME_SESSION -> SystemStartKind.PROCESS_RESTART"),
+        )
+    }
+
+    @Test
+    fun `every new process asks the tile and the widget once to read the state anew, last and off the main thread`() {
+        val onCreate = app.substringAfter("override fun onCreate() {").substringBefore("\n    }\n")
+        val ask = "BirdoVpnService.refreshTileAndWidget(this)"
+        assertEquals("BirdoApp.onCreate must ask for both pictures once", 1, onCreate.split(ask).size - 1)
+        // The worker's last statement, at its top level: under no condition.
+        val worker = onCreate.substringAfter("Thread({", "").substringBefore("}, \"birdo-startup\").start()", "")
+        assertTrue(
+            "the pictures are not asked for at the end of the startup worker: $worker",
+            worker.trimEnd().endsWith("\n            $ask"),
+        )
+        // The resume stays the first thing a process does, so the pictures are of its outcome.
+        assertTrue(
+            "the resume is no longer the first step of the app's start",
+            onCreate.trimStart().startsWith("super.onCreate()\n        resumeSessionAfterProcessDeath()\n"),
+        )
+    }
+
+    @Test
+    fun `the tile stays an active tile, which Android binds on a tap or when asked`() {
+        val manifest = read("app/src/main/AndroidManifest.xml", "android:name=\".service.BirdoTileService\"")
+        val tile = manifest.substringAfter("android:name=\".service.BirdoTileService\"").substringBefore("</service>")
+        assertTrue(
+            "the tile no longer declares ACTIVE_TILE",
+            Regex("""quicksettings\.ACTIVE_TILE"\s+android:value="true"\s*/>""").containsMatchIn(tile),
         )
     }
 
