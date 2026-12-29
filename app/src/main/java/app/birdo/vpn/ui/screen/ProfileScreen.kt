@@ -946,6 +946,12 @@ internal sealed interface PlanLine {
  * Those dates count only for a plan the server says was sold on the website:
  * an account can have an old website subscription beside its store plan. Twin
  * of iOS `PlanDateLine`.
+ *
+ * MR-3088, MR-3089: an active plan does not always renew. A store plan with
+ * auto-renew off and a plan that no subscription pays for (a voucher, a
+ * grant, crypto) just end at their date, so they say "Access until", as on the
+ * website. An older server does not say which it is, and then the line reads
+ * as before.
  */
 internal fun planLine(
     subscription: SubscriptionStatus?,
@@ -960,7 +966,8 @@ internal fun planLine(
         if (date != null) {
             return when {
                 user.cancelAtPeriodEnd == true -> PlanLine.AccessUntil(date)
-                status == "ACTIVE" || status == "TRIALING" -> PlanLine.Renews(date, user.creditDays ?: 0)
+                status == "ACTIVE" || status == "TRIALING" ->
+                    if (user.renews == false) PlanLine.AccessUntil(date) else PlanLine.Renews(date, user.creditDays ?: 0)
                 // PAST_DUE and anything else that does not renew, as on the website.
                 else -> PlanLine.Expires(date)
             }
@@ -970,7 +977,13 @@ internal fun planLine(
     }
     val date = renewalDateToShow(plan, subscription?.subscriptionEndsAt, today)
     return when {
-        date != null && status == "ACTIVE" -> PlanLine.Renews(date)
+        date != null && status == "ACTIVE" -> when {
+            subscription?.cancelAtPeriodEnd == true || subscription?.renews == false -> PlanLine.AccessUntil(date)
+            // The server says the plan is not set to end, but could not read
+            // whether it renews: no word about the date is known to be true.
+            subscription?.cancelAtPeriodEnd != null && subscription.renews == null -> PlanLine.Active
+            else -> PlanLine.Renews(date)
+        }
         // Canceled / expiring: the date is when access ENDS, calling that
         // "Renews" would be a lie.
         date != null -> PlanLine.AccessUntil(date)
