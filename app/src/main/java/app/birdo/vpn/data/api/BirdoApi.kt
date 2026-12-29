@@ -196,7 +196,8 @@ interface BirdoApi {
      * FIX-MOBILE-COMPAT: Backend has no /users/subscription. The canonical
      * subscription/plan endpoint is GET /vpn/stats which returns
      * { plan, status, activeConnections, maxConnections, bandwidthLimitGb,
-     *   hasPremiumServers, subscriptionEndsAt } — see VpnQueryService.getUsageStats.
+     *   hasPremiumServers, subscriptionEndsAt, cancelAtPeriodEnd, renews }
+     * — see VpnQueryService.getUsageStats.
      */
     @GET("vpn/stats")
     suspend fun getSubscription(): Response<SubscriptionStatus>

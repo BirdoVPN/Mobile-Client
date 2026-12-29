@@ -211,13 +211,19 @@ data class UserProfile(
     val accountNumber: String? = null,
     /**
      * MR-3030: the dates of the account's WEBSITE subscription (birdo-web,
-     * backend/src/payments/billing-dates.ts), never of a store one. All four
-     * are null from an older server. This one is the next charge while the
-     * plan renews, and the end of access, credit included, once
-     * [cancelAtPeriodEnd] is set.
+     * backend/src/payments/billing-dates.ts), never of a store one. All of
+     * them are null from an older server; [renews] came last. This one is the
+     * next charge while the plan renews, and the end of access, credit
+     * included, once [cancelAtPeriodEnd] is set or [renews] is false.
      */
     val nextBillingDate: String? = null,
     val cancelAtPeriodEnd: Boolean? = null,
+    /**
+     * MR-3089: false when nothing is charged at [nextBillingDate], as for a
+     * plan from a voucher, a grant or crypto. Absent from an older server, and
+     * then read as renewing.
+     */
+    val renews: Boolean? = null,
     /** Only while it renews with credit: how many days run after the paid period. */
     val creditDays: Int? = null,
     /** Only while it renews with credit: when access ends if nothing is paid again. */
@@ -232,7 +238,8 @@ data class UserProfile(
  * FIX-MOBILE-COMPAT: Realigned with backend `GET /vpn/stats` (VpnQueryService.getUsageStats).
  * Backend returns: { plan, status, activeConnections, maxConnections, bandwidthLimitGb,
  *                    bandwidthUsedGb, bandwidthPeriodEnd, bandwidthLastSyncAt,
- *                    bandwidthIsFresh, hasPremiumServers, subscriptionEndsAt }
+ *                    bandwidthIsFresh, hasPremiumServers, subscriptionEndsAt,
+ *                    cancelAtPeriodEnd, renews }
  *
  * `bandwidthLimitGb` stays a non-null Long: the backend sends null for unlimited
  * (paid / reward window) and coerceInputValues maps that to 0 — so 0 == unlimited
@@ -256,6 +263,14 @@ data class SubscriptionStatus(
     val bandwidthIsFresh: Boolean? = null,
     val hasPremiumServers: Boolean = false,
     val subscriptionEndsAt: String? = null,
+    /** MR-3088: the plan is set to end; a store plan has auto-renew off. Null from an older server. */
+    val cancelAtPeriodEnd: Boolean? = null,
+    /**
+     * MR-3088, MR-3089: is anything charged at [subscriptionEndsAt]? Null from
+     * an older server, which sends no [cancelAtPeriodEnd] either, and when the
+     * server could not read it.
+     */
+    val renews: Boolean? = null,
     /**
      * Where the plan was bought — the backend resolver's EntitlementSource
      * ("WEB", "APPLE_APP_STORE", "GOOGLE_PLAY", "FREE_FLOOR"). NOT sent by

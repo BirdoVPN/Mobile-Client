@@ -10,7 +10,8 @@ import java.time.LocalDate
 
 /**
  * MR-3030: the plan card shows a website subscription's dates as the website
- * does. Twin of iOS PlanDatesTests.
+ * does. MR-3088, MR-3089: a plan that just ends is not called renewing. Twin of
+ * iOS PlanDatesTests.
  */
 class PlanLineTest {
 
@@ -38,6 +39,10 @@ class PlanLineTest {
     )
     private val setToEnd = me(
         ""","nextBillingDate":"2030-02-10T12:00:00.000Z","cancelAtPeriodEnd":true,"creditDays":null,"accessUntil":null""",
+    )
+
+    private val voucher = me(
+        ""","nextBillingDate":"2030-02-10T12:00:00.000Z","cancelAtPeriodEnd":false,"renews":false,"creditDays":null,"accessUntil":null""",
     )
 
     private fun line(stats: SubscriptionStatus?, me: UserProfile?) = planLine(stats, me, today)
@@ -79,6 +84,56 @@ class PlanLineTest {
             assertEquals("$source", PlanLine.Renews("May 5, 2030"), line(stats, withCredit))
             assertEquals("$source", PlanLine.Renews("May 5, 2030"), line(stats, setToEnd))
         }
+    }
+
+    /** What `/vpn/stats` sends, through the app's own serializer. */
+    private fun statsSent(source: String, fields: String): SubscriptionStatus = NetworkModule.json.decodeFromString(
+        """{"plan":"OPERATIVE","status":"ACTIVE","subscriptionEndsAt":"$endOfAccess","source":"$source"$fields}""",
+    )
+
+    /** MR-3088: auto-renew is off, so nothing is charged at the date. */
+    @Test
+    fun `a store plan with auto-renew off shows when access ends`() {
+        for (source in listOf(StorePurchaseGate.SOURCE_GOOGLE_PLAY, StorePurchaseGate.SOURCE_APP_STORE)) {
+            val off = statsSent(source, ""","cancelAtPeriodEnd":true,"renews":false""")
+            assertEquals(source, PlanLine.AccessUntil("Feb 10, 2030"), line(off, null))
+            // Each of the two fields is enough, and the website's dates change nothing.
+            assertEquals(source, PlanLine.AccessUntil("Feb 10, 2030"), line(off.copy(renews = null), withCredit))
+            assertEquals(source, PlanLine.AccessUntil("Feb 10, 2030"), line(off.copy(cancelAtPeriodEnd = false), withCredit))
+        }
+    }
+
+    @Test
+    fun `a store plan that renews still says so`() {
+        val on = statsSent(StorePurchaseGate.SOURCE_GOOGLE_PLAY, ""","cancelAtPeriodEnd":false,"renews":true""")
+        assertEquals(PlanLine.Renews("Feb 10, 2030"), line(on, null))
+        // The website's own answer is about another subscription.
+        assertEquals(PlanLine.Renews("Feb 10, 2030"), line(on, voucher))
+    }
+
+    /** MR-3089: active like any other plan, and nobody is charged when it ends. */
+    @Test
+    fun `a plan from a voucher shows when access ends`() {
+        assertEquals(PlanLine.AccessUntil("Feb 10, 2030"), line(stats(), voucher))
+        assertEquals(PlanLine.AccessUntil("Feb 10, 2030"), line(stats(status = "trialing"), voucher))
+        // The same when only `/vpn/stats` could be read.
+        val sent = statsSent(StorePurchaseGate.SOURCE_WEB, ""","cancelAtPeriodEnd":false,"renews":false""")
+        assertEquals(PlanLine.AccessUntil("Feb 10, 2030"), line(sent, null))
+    }
+
+    @Test
+    fun `a card plan that renews keeps its credit`() {
+        val renewing = me(
+            ""","nextBillingDate":"2030-01-31T12:00:00.000Z","cancelAtPeriodEnd":false,"renews":true,"creditDays":10,"accessUntil":"$endOfAccess"""",
+        )
+        assertEquals(PlanLine.Renews("Jan 31, 2030", creditDays = 10), line(stats(), renewing))
+    }
+
+    /** The server leaves `renews` out when it could not read it: neither word is known to be true. */
+    @Test
+    fun `when the server cannot tell, the line names no date`() {
+        val unknown = statsSent(StorePurchaseGate.SOURCE_WEB, ""","cancelAtPeriodEnd":false""")
+        assertEquals(PlanLine.Active, line(unknown, null))
     }
 
     @Test
