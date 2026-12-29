@@ -429,6 +429,9 @@ rebuilt for this page.
 
 - The recorded rebuild of the native engines ([android-v1.4.41](#android-native-engines)) is
   our own, on another machine. Nobody outside has reported one yet.
+  If you rebuild a release, please tell us the result, whether your files match or not:
+  [open an issue](https://github.com/BirdoVPN/Mobile-Client/issues/new) with the release, your
+  SHA-256 lines and the system you built on. Issues are public.
 - The APK and AAB lines are published, but a rebuild is not expected to match them yet
   (R8, and the unsigned APK was never measured); `BUILDINFO.txt` names them in
   `not_expected_to_match_yet`.
