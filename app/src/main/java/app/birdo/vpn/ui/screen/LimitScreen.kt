@@ -53,6 +53,8 @@ import app.birdo.vpn.ui.components.BirdoButtonSize
 import app.birdo.vpn.ui.components.BirdoButtonVariant
 import app.birdo.vpn.ui.components.BirdoCard
 import app.birdo.vpn.ui.components.FairUseNote
+import app.birdo.vpn.ui.components.FigureCells
+import app.birdo.vpn.ui.components.TextBesideBadge
 import app.birdo.vpn.ui.theme.BirdoAccent
 import app.birdo.vpn.ui.theme.BirdoColors
 import app.birdo.vpn.ui.theme.BirdoRed
@@ -126,31 +128,30 @@ fun LimitScreen(
             // ── Plan header: name on the left, allowance pill on the right ──
             Column {
                 SectionLabel(stringResource(R.string.limit_section_your_plan))
-                Row(
+                // The pill keeps its width (A2-024), and the name its words:
+                // at 200 % font scale the pill goes under the name (MR-3121).
+                TextBesideBadge(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
+                    gap = 8.dp,
+                    badge = {
+                        if (subscription != null) {
+                            AllowancePill(
+                                text = if (hasCap) {
+                                    stringResource(R.string.data_gb_per_month, limitGb)
+                                } else {
+                                    stringResource(R.string.subscription_unlimited)
+                                },
+                                palette = palette,
+                            )
+                        }
+                    },
                 ) {
-                    // The name takes what the pill leaves and wraps: at 200 %
-                    // font scale "Sovereign plan" measured first and squeezed
-                    // the pill (A2-024).
                     Text(
                         planDisplayName(subscription?.plan),
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         color = palette.onSurface,
-                        modifier = Modifier.weight(1f),
                     )
-                    if (subscription != null) {
-                        Spacer(Modifier.width(8.dp))
-                        AllowancePill(
-                            text = if (hasCap) {
-                                stringResource(R.string.data_gb_per_month, limitGb)
-                            } else {
-                                stringResource(R.string.subscription_unlimited)
-                            },
-                            palette = palette,
-                        )
-                    }
                 }
             }
 
@@ -261,40 +262,28 @@ fun LimitScreen(
                         HorizontalDivider(color = palette.hairlineSoft, thickness = 1.dp)
                         Spacer(Modifier.height(14.dp))
 
-                        // Used / Left / Resets — equal columns with hairline separators.
-                        // Intrinsic height, so the separators grow with cells
-                        // whose text wraps at large font scales (A2-024).
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(IntrinsicSize.Min),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatCell(
-                                stringResource(R.string.limit_stat_used),
-                                stringResource(R.string.data_gb, gbFigure(usedGb)),
-                                meterColor,
-                                palette,
-                                Modifier.weight(1f),
-                            )
-                            StatDivider(palette)
-                            StatCell(
-                                stringResource(R.string.limit_stat_left),
-                                stringResource(R.string.data_gb, gbFigure(remainingGb)),
-                                palette.onSurface,
-                                palette,
-                                Modifier.weight(1f),
-                            )
-                            StatDivider(palette)
-                            StatCell(
-                                stringResource(R.string.limit_stat_resets),
-                                formatResetDate(subscription.bandwidthPeriodEnd)
-                                    ?: stringResource(R.string.limit_resets_monthly),
-                                palette.onSurface,
-                                palette,
-                                Modifier.weight(1f),
-                            )
-                        }
+                        // Used / Left / Resets — equal columns with hairline
+                        // separators, one line each where a word would break.
+                        FigureCells(
+                            labels = {
+                                StatLabel(stringResource(R.string.limit_stat_used))
+                                StatLabel(stringResource(R.string.limit_stat_left))
+                                StatLabel(stringResource(R.string.limit_stat_resets))
+                            },
+                            values = {
+                                StatValue(stringResource(R.string.data_gb, gbFigure(usedGb)), meterColor)
+                                StatValue(stringResource(R.string.data_gb, gbFigure(remainingGb)), palette.onSurface)
+                                StatValue(
+                                    formatResetDate(subscription.bandwidthPeriodEnd)
+                                        ?: stringResource(R.string.limit_resets_monthly),
+                                    palette.onSurface,
+                                )
+                            },
+                            valueGap = 3.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                            centered = true,
+                            hairline = palette.hairlineSoft,
+                        )
 
                         Spacer(Modifier.height(14.dp))
                         Text(
@@ -576,39 +565,19 @@ private fun UnlimitedState(
 }
 
 @Composable
-private fun StatCell(
-    label: String,
-    value: String,
-    valueColor: Color,
-    palette: app.birdo.vpn.ui.theme.BirdoSemanticPalette,
-    modifier: Modifier = Modifier,
-) {
-    Column(modifier = modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            label.uppercase(),
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 1.2.sp,
-            color = palette.onSurfaceMuted,
-        )
-        Text(
-            value,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = valueColor,
-            modifier = Modifier.padding(top = 3.dp),
-        )
-    }
+private fun StatLabel(text: String) {
+    Text(
+        text.uppercase(),
+        fontSize = 10.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 1.2.sp,
+        color = BirdoColors.current.onSurfaceMuted,
+    )
 }
 
 @Composable
-private fun StatDivider(palette: app.birdo.vpn.ui.theme.BirdoSemanticPalette) {
-    Box(
-        Modifier
-            .width(1.dp)
-            .fillMaxHeight(0.8f)
-            .background(palette.hairlineSoft),
-    )
+private fun StatValue(text: String, color: Color) {
+    Text(text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = color)
 }
 
 @Composable

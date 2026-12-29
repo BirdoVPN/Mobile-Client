@@ -37,6 +37,8 @@ import app.birdo.vpn.ui.components.BirdoIconAction
 import app.birdo.vpn.ui.components.BirdoSegmentedControl
 import app.birdo.vpn.ui.components.BirdoTopBar
 import app.birdo.vpn.ui.components.FairUseNote
+import app.birdo.vpn.ui.components.FigureCells
+import app.birdo.vpn.ui.components.TextBesideBadge
 import app.birdo.vpn.ui.theme.*
 
 private data class PlanInfo(
@@ -497,8 +499,9 @@ fun SubscriptionScreen(
             }
 
             // The terms a subscription is bought under. Birdo's own pages,
-            // not a purchase route, so they belong in every build.
-            Row(
+            // not a purchase route, so they belong in every build. They wrap: at
+            // 200 % font scale the second one broke inside its words (MR-3121).
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Center,
             ) {
@@ -543,54 +546,60 @@ private fun CurrentPlanHero(sub: SubscriptionStatus, onOpenUrl: (String) -> Unit
                     Icon(Icons.Default.WorkspacePremium, null, tint = planAccent, modifier = Modifier.size(24.dp))
                 }
                 Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        sub.plan.uppercase(),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = palette.onSurface,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        stringResource(if (isActive) R.string.subscription_active else R.string.subscription_inactive),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isActive) BirdoGreen else palette.onSurfaceMuted,
-                    )
-                }
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = if (isActive) BirdoGreen.copy(alpha = 0.18f) else palette.surfaceRaised,
+                // The badge goes under the text where a word would break (MR-3121).
+                TextBesideBadge(
+                    badge = {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (isActive) BirdoGreen.copy(alpha = 0.18f) else palette.surfaceRaised,
+                        ) {
+                            Text(
+                                stringResource(if (isActive) R.string.subscription_badge_active else R.string.subscription_badge_inactive),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                color = if (isActive) BirdoGreen else palette.onSurfaceMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
                 ) {
-                    Text(
-                        stringResource(if (isActive) R.string.subscription_badge_active else R.string.subscription_badge_inactive),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        color = if (isActive) BirdoGreen else palette.onSurfaceMuted,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Column {
+                        Text(
+                            sub.plan.uppercase(),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.onSurface,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            stringResource(if (isActive) R.string.subscription_active else R.string.subscription_inactive),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isActive) BirdoGreen else palette.onSurfaceMuted,
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(14.dp))
-            Row(modifier = Modifier.fillMaxWidth()) {
-                MetricCell(
-                    stringResource(R.string.subscription_metric_devices),
-                    "${sub.activeConnections}/${sub.maxConnections}",
-                    Modifier.weight(1f),
-                )
-                MetricCell(
-                    stringResource(R.string.subscription_metric_data),
-                    if (sub.bandwidthLimitGb > 0) {
-                        stringResource(R.string.data_gb, sub.bandwidthLimitGb.toString())
-                    } else {
-                        stringResource(R.string.subscription_unlimited)
-                    },
-                    Modifier.weight(1f),
-                )
-                MetricCell(
-                    stringResource(R.string.subscription_metric_premium),
-                    stringResource(if (sub.hasPremiumServers) R.string.yes else R.string.no),
-                    Modifier.weight(1f),
-                )
-            }
+            FigureCells(
+                labels = {
+                    MetricLabel(stringResource(R.string.subscription_metric_devices))
+                    MetricLabel(stringResource(R.string.subscription_metric_data))
+                    MetricLabel(stringResource(R.string.subscription_metric_premium))
+                },
+                values = {
+                    MetricValue("${sub.activeConnections}/${sub.maxConnections}")
+                    MetricValue(
+                        if (sub.bandwidthLimitGb > 0) {
+                            stringResource(R.string.data_gb, sub.bandwidthLimitGb.toString())
+                        } else {
+                            stringResource(R.string.subscription_unlimited)
+                        },
+                    )
+                    MetricValue(stringResource(if (sub.hasPremiumServers) R.string.yes else R.string.no))
+                },
+                valueGap = 2.dp,
+                modifier = Modifier.fillMaxWidth(),
+            )
             if (sub.bandwidthLimitGb <= 0) {
                 FairUseNote(devices = sub.maxConnections, onOpenUrl = onOpenUrl, modifier = Modifier.padding(top = 6.dp))
             }
@@ -599,13 +608,13 @@ private fun CurrentPlanHero(sub: SubscriptionStatus, onOpenUrl: (String) -> Unit
 }
 
 @Composable
-private fun MetricCell(label: String, value: String, modifier: Modifier = Modifier) {
-    val palette = BirdoColors.current
-    Column(modifier = modifier) {
-        Text(label, color = palette.onSurfaceMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
-        Spacer(Modifier.height(2.dp))
-        Text(value, color = palette.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-    }
+private fun MetricLabel(text: String) {
+    Text(text, color = BirdoColors.current.onSurfaceMuted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp)
+}
+
+@Composable
+private fun MetricValue(text: String) {
+    Text(text, color = BirdoColors.current.onSurface, fontSize = 14.sp, fontWeight = FontWeight.Bold)
 }
 
 @Composable

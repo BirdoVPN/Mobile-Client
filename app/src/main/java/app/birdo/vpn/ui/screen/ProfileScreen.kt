@@ -100,6 +100,7 @@ import app.birdo.vpn.ui.theme.BirdoSurface
 import app.birdo.vpn.ui.theme.BirdoWhite60
 import app.birdo.vpn.ui.theme.BirdoWhite80
 import app.birdo.vpn.ui.components.SignOutConfirmDialog
+import app.birdo.vpn.ui.components.TextBesideBadge
 import app.birdo.vpn.ui.viewmodel.ACCOUNT_NUMBER_LENGTH
 import app.birdo.vpn.ui.viewmodel.DeleteAccountField
 import app.birdo.vpn.ui.viewmodel.EMAIL_CODE_LENGTH
@@ -678,36 +679,38 @@ private fun SubscriptionCard(
                     )
                 }
                 Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = planTitle(plan),
-                        color = palette.onBackground,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = when (line) {
-                            is PlanLine.Renews ->
-                                if (line.creditDays > 0) {
-                                    pluralStringResource(
-                                        R.plurals.profile_renews_then_credit,
-                                        line.creditDays,
-                                        line.date,
-                                        line.creditDays,
-                                    )
-                                } else {
-                                    stringResource(R.string.profile_renews, line.date)
-                                }
-                            is PlanLine.AccessUntil -> stringResource(R.string.profile_access_until, line.date)
-                            is PlanLine.Expires -> stringResource(R.string.profile_expires, line.date)
-                            PlanLine.Active -> stringResource(R.string.subscription_active)
-                            PlanLine.Free -> stringResource(R.string.profile_free_plan_upsell)
-                        },
-                        color = palette.onSurfaceMuted,
-                        fontSize = 12.sp,
-                    )
+                // The badge goes under the text where a word would break (MR-3121).
+                TextBesideBadge(badge = { StatusPillSmall(active = isActive) }, modifier = Modifier.weight(1f)) {
+                    Column {
+                        Text(
+                            text = planTitle(plan),
+                            color = palette.onBackground,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = when (line) {
+                                is PlanLine.Renews ->
+                                    if (line.creditDays > 0) {
+                                        pluralStringResource(
+                                            R.plurals.profile_renews_then_credit,
+                                            line.creditDays,
+                                            line.date,
+                                            line.creditDays,
+                                        )
+                                    } else {
+                                        stringResource(R.string.profile_renews, line.date)
+                                    }
+                                is PlanLine.AccessUntil -> stringResource(R.string.profile_access_until, line.date)
+                                is PlanLine.Expires -> stringResource(R.string.profile_expires, line.date)
+                                PlanLine.Active -> stringResource(R.string.subscription_active)
+                                PlanLine.Free -> stringResource(R.string.profile_free_plan_upsell)
+                            },
+                            color = palette.onSurfaceMuted,
+                            fontSize = 12.sp,
+                        )
+                    }
                 }
-                StatusPillSmall(active = isActive)
             }
 
             // Plan benefits chips. They wrap: three in a Row did not fit at
