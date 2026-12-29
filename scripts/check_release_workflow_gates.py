@@ -51,7 +51,7 @@ import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 WF = os.path.join(ROOT, ".github", "workflows")
-APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
+APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml", "codeql-swift-macos.yml"]
 GO_PIN = "iosApp/.go-version"
 ASC_KEY = "secrets.APPSTORE_API_KEY_BASE64"
 # The whole `if:` of a job that uploads to Apple or puts an iOS file on a release:

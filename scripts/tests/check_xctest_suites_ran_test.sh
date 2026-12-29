@@ -55,6 +55,7 @@ EOF
 suite_line() { printf "Test Suite '%s' started at 2026-10-15 14:00:23.113.\n" "$1"; }
 { suite_line AlphaTests; suite_line BetaTests; suite_line GammaTests; } > "$t/all.log"
 { suite_line AlphaTests; suite_line GammaTests; } > "$t/missing-beta.log"
+suite_line AlphaTests > "$t/only-alpha.log"
 : > "$t/empty.log"
 mkdir -p "$t/NoSuites"
 printf 'struct Nothing {}\n' > "$t/NoSuites/Nothing.swift"
@@ -67,6 +68,12 @@ expect "a missing log fails"                    1 "missing or empty"            
 expect "no suites found is a broken scan"       1 "found no XCTestCase class"       "$t/all.log" "$t/NoSuites"
 expect "a wrong directory is a broken scan"     1 "found no XCTestCase class"       "$t/all.log" "$t/NoSuchDir"
 expect "usage"                                  2 "usage:"                          "$t/all.log"
+expect "a suite named as empty may be silent"   0 "all 2 suites"                    "$t/missing-beta.log" "$t/Tests" BetaTests
+expect "the log says which one was empty"       0 "not expected: BetaTests"         "$t/missing-beta.log" "$t/Tests" BetaTests
+expect "it does not excuse another suite"       1 "GammaTests never reported"       "$t/only-alpha.log" "$t/Tests" BetaTests
+expect "a suite named as empty reported"        1 "take it off the list"            "$t/all.log" "$t/Tests" BetaTests
+expect "a suite named as empty is not declared" 1 "declares no such suite"          "$t/all.log" "$t/Tests" DeltaTests
+expect "a longer name is another name"          1 "BetaTests never reported"        "$t/missing-beta.log" "$t/Tests" MoreBetaTests
 
 # The real bundle, cross-checked against the file names: every
 # iosApp/BirdoVPNTests/<Name>Tests.swift declares a suite <Name>Tests, so a log

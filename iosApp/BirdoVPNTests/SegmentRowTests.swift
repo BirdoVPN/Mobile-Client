@@ -49,6 +49,8 @@ final class SegmentRowTests: XCTestCase {
         }
     }
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// The case the fix is for: at XXXL the Yearly label wraps past the 40 pt
     /// minimum, and Monthly beside it is as tall, not 40.
     func testAWrappedLabelPullsItsNeighbourUp() {
@@ -58,7 +60,10 @@ final class SegmentRowTests: XCTestCase {
         XCTAssertGreaterThan(found[1], 40.5, "the Yearly label no longer wraps here; widen the case")
         XCTAssertEqual(found[0], found[1], accuracy: 0.5)
     }
+    #endif
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// Review of #636 (L1): stacked (the accessibility sizes) no segment
     /// takes a flexible height. Each is exactly as tall as it is alone: the
     /// wrapped "Yearly · Save up to 20%" is neither squeezed nor cut, and
@@ -74,6 +79,7 @@ final class SegmentRowTests: XCTestCase {
             XCTAssertGreaterThan(stacked[1], stacked[0] + 0.5, "the wrapped Yearly label is taller at \(size)")
         }
     }
+    #endif
 
     func testOnlyTheSideBySideRowFillsTheRowHeight() throws {
         let row = try source("iosApp/Views/Components/SegmentRow.swift")
@@ -147,6 +153,8 @@ final class SegmentRowTests: XCTestCase {
         XCTAssertEqual(store.period, "/yr")
     }
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// Laid out at AX5 in a phone's width, the split price keeps every
     /// character: the period goes under the amount rather than being cut.
     func testASplitPriceKeepsItsPeriodAtAX5() {
@@ -180,4 +188,5 @@ final class SegmentRowTests: XCTestCase {
         }
         XCTAssertGreaterThan(height, lineHeight * 1.5, "at AX5 the period moved under the amount")
     }
+    #endif
 }

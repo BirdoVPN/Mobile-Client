@@ -46,6 +46,8 @@ final class LargeTextLayoutTests: XCTestCase {
 
     // MARK: - Titles and names
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// The bug and the fix, for one long word.
     func testASingleWordShrinksOntoOneLineInsteadOfBreaking() {
         let font = BirdoFontToken(size: 17, weight: .semibold)
@@ -62,7 +64,10 @@ final class LargeTextLayoutTests: XCTestCase {
             }
         }
     }
+    #endif
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// Several words wrap, whatever the limit is at the ordinary sizes.
     func testSeveralWordsWrapWithoutALimit() {
         let font = BirdoFontToken(size: 15, weight: .semibold)
@@ -71,6 +76,7 @@ final class LargeTextLayoutTests: XCTestCase {
         XCTAssertEqual(now.height, free.height, accuracy: 0.5)
         XCTAssertGreaterThan(now.height, oneLine("Browse", font, .accessibility5).height * 1.5)
     }
+    #endif
 
     /// Every row title of Settings and VPN Settings, read from the source, so
     /// a new row is checked too.
@@ -165,6 +171,8 @@ final class LargeTextLayoutTests: XCTestCase {
 
     // MARK: - The Subscription footer
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     func testNoFootnoteLinkBreaksInsideAWord() {
         for size in largeSizes {
             for screen in screens {
@@ -187,6 +195,7 @@ final class LargeTextLayoutTests: XCTestCase {
             }
         }
     }
+    #endif
 
     func testTheFootnoteLinksStayOnOneLineAtTheDefaultSize() {
         let now = laidOut(FootnoteLinks { FootnoteTexts(boxes: nil) }, width: 343, size: .large)
@@ -195,6 +204,8 @@ final class LargeTextLayoutTests: XCTestCase {
 
     // MARK: - Buttons
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     func testAButtonsTitleIsNeverCut() {
         let title = "Create a new anonymous account"
         let font = BirdoFontToken(size: 14, weight: .semibold)
@@ -215,10 +226,12 @@ final class LargeTextLayoutTests: XCTestCase {
         let needed = laidOut(Text(title).font(font), width: 375 - 2 * 32, size: .accessibility5).height
         XCTAssertLessThan(before, needed - 1, "two lines hold the whole title: this case no longer shows the bug")
     }
+    #endif
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// MR-3102: at the large sizes the title decides the button's height, and it
-    /// stood 2 pt from the edge. 8 pt stay free above and below it. At the default
-    /// size the button is as high as it is asked to be, as before.
+    /// stood 2 pt from the edge. 8 pt stay free above and below it.
     func testAButtonKeepsRoomAboveAndBelowItsTitle() {
         let title = "Create a new anonymous account"
         let font = BirdoFontToken(size: 14, weight: .semibold)
@@ -231,6 +244,11 @@ final class LargeTextLayoutTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(button, text + 2 * 8 - 0.5, "\(width) pt at \(size)")
             }
         }
+    }
+    #endif
+
+    /// At the default size a button is as high as it is asked to be, as before.
+    func testAButtonIsAsHighAsItIsAskedToBeAtTheDefaultSize() {
         for height: CGFloat in [44, 48, 52] {
             let button = PrimaryButton("Restore Purchases", variant: .secondary, icon: "arrow.clockwise", height: height) {}
             XCTAssertEqual(laidOut(button, width: 343, size: .large).height, height, accuracy: 0.5)
@@ -239,6 +257,8 @@ final class LargeTextLayoutTests: XCTestCase {
 
     // MARK: - Text fields
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// The sign-in sheet on an iPhone 17 Pro at the largest size showed
     /// "Enter the 24-digit…" under the account number.
     func testAFieldsLabelAndHelpAreNeverCut() {
@@ -264,9 +284,12 @@ final class LargeTextLayoutTests: XCTestCase {
             }
         }
     }
+    #endif
 
     // MARK: - The licence text
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// MR-3102: every plain word of the bundled text fits on a line at the
     /// largest size the screen lets it grow to. Web addresses, paths and the
     /// rulers are longer than a line at any size. Without that limit words broke.
@@ -289,6 +312,7 @@ final class LargeTextLayoutTests: XCTestCase {
         XCTAssertGreaterThan(oneLine(longest, BirdoFontToken(size: 12, design: .monospaced), .accessibility5).width, width,
                              "\(longest) fits without the limit: is it still needed?")
     }
+    #endif
 
     // MARK: - The screens use them (they cannot be compiled into this bundle)
 

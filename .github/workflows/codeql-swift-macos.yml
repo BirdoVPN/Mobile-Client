@@ -1,0 +1,140 @@
+# CodeQL — Swift, the macOS app
+#
+# codeql-swift.yml builds the app and the tunnel for iOS. CodeQL's Swift
+# extractor sees only what that build compiles, so a line under #if os(macOS)
+# was scanned by nothing. This is the same scan over a macOS build.
+#
+# WHEN IT RUNS: once a week, and by hand (before a mac-v* tag). Not on pull
+# requests: a traced build holds a macOS runner for about 25 minutes, and all
+# the code the two apps share is scanned there already.
+#
+# The steps mirror codeql-swift.yml and the macOS job of apple-ci.yml. If their
+# build chain changes, change it here too: a broken chain makes this scan red,
+# not silent.
+name: CodeQL Swift (macOS)
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'   # Mondays 09:00 UTC, two hours after codeql-swift.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Must track project.yml's deploymentTarget (see macos.yml).
+  MAC_DEPLOYMENT_TARGET: '14.0'
+
+jobs:
+  analyze-macos:
+    name: Analyze (swift, macOS)
+    # The weekly run only in this repository, never in a fork.
+    if: github.event_name != 'schedule' || github.repository == 'BirdoVPN/Mobile-Client'
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      security-events: write
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/apple-toolchain
+
+      - name: Restore the BirdoPQ Rust cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/birdo-pq-ios/target
+          key: birdo-pq-ios-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'native/birdo-pq-ios/Cargo.lock', 'scripts/build-birdo-pq-xcframework.sh') }}
+          restore-keys: birdo-pq-ios-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build BirdoPQNative.xcframework
+        run: |
+          rustc --version
+          bash ./scripts/build-birdo-pq-xcframework.sh
+
+      # The pinned Go of every Apple workflow (MR-2102).
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: iosApp/.go-version
+          cache-dependency-path: iosApp/Vendor/wireguard-apple/Sources/WireGuardKitGo/go.sum
+
+      - name: Build libwg-go.a (macOS)
+        run: |
+          set -euo pipefail
+          WG_LIB_DIR="$GITHUB_WORKSPACE/iosApp/.build-wg/macosx"
+          mkdir -p "$WG_LIB_DIR"
+          cd iosApp/Vendor/wireguard-apple/Sources/WireGuardKitGo
+          # With the deployment target set: see macos.yml.
+          make ARCHS=arm64 PLATFORM_NAME=macosx \
+            DEPLOYMENT_TARGET_CLANG_FLAG_NAME=mmacosx-version-min \
+            DEPLOYMENT_TARGET_CLANG_ENV_NAME=MACOSX_DEPLOYMENT_TARGET \
+            MACOSX_DEPLOYMENT_TARGET="$MAC_DEPLOYMENT_TARGET" \
+            SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+            CONFIGURATION_BUILD_DIR="$WG_LIB_DIR" \
+            CONFIGURATION_TEMP_DIR="$RUNNER_TEMP/wggo-mac"
+          echo "WG_LIB_DIR=$WG_LIB_DIR" >> "$GITHUB_ENV"
+
+      - name: Derive version from version.properties
+        # project.yml reads these; a scan build with no version still has to
+        # produce the same target settings as the release build.
+        run: |
+          set -euo pipefail
+          MAJOR=$(grep '^VERSION_MAJOR=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          MINOR=$(grep '^VERSION_MINOR=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          PATCH=$(grep '^VERSION_PATCH=' version.properties | cut -d= -f2 | tr -d '[:space:]')
+          echo "BIRDO_MARKETING_VERSION=${MAJOR}.${MINOR}.${PATCH}" >> "$GITHUB_ENV"
+          echo "BIRDO_PROJECT_VERSION=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))" >> "$GITHUB_ENV"
+
+      - name: Generate Xcode project
+        working-directory: iosApp
+        run: xcodegen generate
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: swift
+          build-mode: manual
+          config-file: ./.github/codeql/codeql-config-swift.yml
+
+      # The flags of codeql-swift.yml: Release's compilation conditions, but
+      # batch mode and no optimiser, so extraction runs on every core.
+      - name: Build macOS app for CodeQL (no signing)
+        working-directory: iosApp
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project BirdoVPN.xcodeproj \
+            -scheme BirdoVPN \
+            -destination 'generic/platform=macOS' \
+            -configuration Release \
+            SYMROOT="$PWD/build" \
+            MARKETING_VERSION="$BIRDO_MARKETING_VERSION" \
+            CURRENT_PROJECT_VERSION="$BIRDO_PROJECT_VERSION" \
+            ARCHS=arm64 \
+            LIBRARY_SEARCH_PATHS="$WG_LIB_DIR" \
+            SWIFT_COMPILATION_MODE=singlefile \
+            SWIFT_OPTIMIZATION_LEVEL=-Onone \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: '/language:swift-macos'

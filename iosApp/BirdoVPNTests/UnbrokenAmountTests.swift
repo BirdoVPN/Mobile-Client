@@ -130,6 +130,8 @@ final class UnbrokenAmountTests: XCTestCase {
 
     // MARK: - The bug
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// The bug, as both call sites drew the amount before: one Text, free to
     /// wrap. At AX5 in a phone's width the dotted amount needs more than one
     /// line, and with no space in it the break falls inside the number.
@@ -144,9 +146,12 @@ final class UnbrokenAmountTests: XCTestCase {
             XCTAssertGreaterThan(old.height, line.height * 1.5, "\(font.size) pt: the old Text did not wrap")
         }
     }
+    #endif
 
     // MARK: - The fix
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// At AX3 and AX5, in both widths and both fonts, each synthetic 13-digit
     /// amount is exactly the candidate ViewThatFits picks: one line, at the
     /// largest step that fits. A break inside the number would be two lines.
@@ -166,6 +171,7 @@ final class UnbrokenAmountTests: XCTestCase {
         }
         XCTAssertTrue(stepped, "no case needed a smaller step: this test shows nothing")
     }
+    #endif
 
     /// MR-2874's done-when (lead 03:50Z): the longest plausible localized
     /// prices, top-of-range 7-digit (and 6-digit) VND and IDR amounts,
@@ -190,6 +196,8 @@ final class UnbrokenAmountTests: XCTestCase {
         }
     }
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// Right to left, with bidi marks: an Arabic amount in Arabic-Indic
     /// digits wrapped in right-to-left marks, and two amounts formatted at
     /// runtime for ar_SA and he_IL. The marks are no place to break, and the
@@ -217,7 +225,10 @@ final class UnbrokenAmountTests: XCTestCase {
         }
         XCTAssertTrue(stepped, "the marked amount never needed a smaller step: this test shows nothing")
     }
+    #endif
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// An ordinary space is a fine place to break: "CHF 1,099.00" in the
     /// Subscribe button at AX5 on the narrowest width is "CHF" over
     /// "1,099.00" at full size, as #647 shows it, not the whole amount made
@@ -233,6 +244,7 @@ final class UnbrokenAmountTests: XCTestCase {
         XCTAssertEqual(got.width, max(code.width, number.width), accuracy: 0.5)
         XCTAssertEqual(got.height, code.height + number.height, accuracy: 0.5)
     }
+    #endif
 
     /// At the default size an amount alone is one line at full size.
     func testAtTheDefaultSizeTheAmountIsUnchanged() {
