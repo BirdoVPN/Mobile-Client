@@ -429,7 +429,7 @@ jobs:
       # macos.yml, ios.yml, android.yml and fdroid.yml run only on tags and
       # dispatches, so a gate removed from one would first be missed on release
       # day. This reads them on every pull request: Go pinned, uploads behind
-      # tests, hashed pip where the App Store Connect key is, F-Droid and the
+      # tests, hashed pip where a store's key is, F-Droid and the
       # draft release consistent, Apple CI able to be required (MR-2102, MR-2060),
       # and one pin-expiry gate in both Android workflows (MR-1669).
       - name: Release and Apple CI gates are wired

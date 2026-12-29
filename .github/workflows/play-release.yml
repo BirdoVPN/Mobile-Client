@@ -57,8 +57,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # This job holds the key that can publish on Google Play, so nothing it
+      # installs may float: exact versions and wheel hashes, every transitive
+      # package included, binary wheels only (MR-3605; the file says how to bump).
       - name: Install deps
-        run: python3 -m pip install --user 'google-auth==2.40.3' 'requests==2.32.3'
+        run: |
+          python3 -m pip install --user --quiet --disable-pip-version-check \
+            --require-hashes --only-binary=:all: -r .github/scripts/play-requirements.txt
       - name: Fetch the AAB
         if: ${{ inputs.mode == 'promote' }}
         env:

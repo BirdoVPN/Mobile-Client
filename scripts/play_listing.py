@@ -46,7 +46,7 @@ try:
     from google.oauth2 import service_account
     from google.auth.transport.requests import AuthorizedSession
 except ImportError:  # pragma: no cover
-    sys.exit("missing deps: python3 -m pip install google-auth requests")
+    sys.exit("missing deps: python3 -m pip install --require-hashes --only-binary=:all: -r .github/scripts/play-requirements.txt")
 
 PACKAGE = "app.birdo.vpn"
 BASE = f"https://androidpublisher.googleapis.com/androidpublisher/v3/applications/{PACKAGE}"

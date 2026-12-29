@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951),
-the two uploads to Apple (MR-3152), the version in the tag (MR-3159) and the iOS file on a
-GitHub release (MR-3553).
+the two uploads to Apple (MR-3152), the version in the tag (MR-3159), the iOS file on a
+GitHub release (MR-3553) and the Python packages beside a store's key (MR-3605).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
@@ -34,6 +34,11 @@ UPLOADS = (
     (".github/workflows/macos.yml", "      (github.event_name == 'push' && startsWith(github.ref, "
      "'refs/tags/mac-v')) ||\n"),
 )
+# (workflow that holds a store's key and installs Python packages, the key, the list it installs from)
+PLAY_KEY, PLAY_LIST = "PLAY_SERVICE_ACCOUNT_JSON", ".github/scripts/play-requirements.txt"
+HASHED = (("asc-metadata.yml", "APPSTORE_API_KEY_BASE64", ".github/scripts/asc-requirements.txt"),
+          ("github-latest-from-play.yml", PLAY_KEY, PLAY_LIST), ("play-crashes.yml", PLAY_KEY, PLAY_LIST),
+          ("play-listing.yml", PLAY_KEY, PLAY_LIST), ("play-release.yml", PLAY_KEY, PLAY_LIST))
 VAULT_STEP = "      - name: Retrieve Android keystore from Azure Key Vault\n"
 SIGN_STEP = "      - name: Build Release APK and AAB\n"
 CLEAN_STEP = "      - name: Clean up keystore\n        if: ${{ always() }}\n"
@@ -278,6 +283,68 @@ class GuardTest(unittest.TestCase):
             with self.subTest(why):
                 self.write(rel, text.replace(old, new))
                 self.refused(message)
+
+    def install_of(self, name: str) -> tuple[str, str, str]:
+        """A workflow's path, its text and its one pip command, continued line included."""
+        rel = f".github/workflows/{name}"
+        text = read(os.path.join(ROOT, rel))
+        found = re.findall(r"^ +(python3? -m pip install [^\n]*\\\n[^\n]*)$", text, re.M)
+        self.assertEqual(len(found), 1, f"{name} no longer has exactly one pip install over two lines")
+        self.assertEqual(text.count(found[0]), 1)
+        return rel, text, found[0]
+
+    def test_packages_that_float_beside_a_stores_key(self) -> None:
+        for name, key, _ in HASHED:
+            rel, text, install = self.install_of(name)
+            flat = re.sub(r"\\\n\s*", "", install)
+            for why, new in (("two exact versions, the rest open", "python3 -m pip install --user 'google-auth==2.63.7' 'requests==2.34.2'"),
+                             ("no hashes asked for", flat.replace(" --require-hashes", "")),
+                             ("source packages allowed", flat.replace(" --only-binary=:all:", "")),
+                             ("one more install behind the good one", f"{flat} && pip install pyjwt"),
+                             ("one more install after a semicolon", f"{flat}; python3 -m pip install pyjwt"),
+                             ("an option before the word install", "python3 -m pip --quiet install pyjwt"),
+                             ("fetched now, installed later", "python3 -m pip download -d wheels pyjwt")):
+                with self.subTest(name=name, why=why):
+                    self.assertNotEqual(new, flat)
+                    self.write(rel, text.replace(install, new))
+                    self.refused(f"{name}: holds {key} but runs `")
+            for other in ("pipx run zizmor", "uvx zizmor", "uv pip install zizmor", "easy_install zizmor"):
+                with self.subTest(name=name, other=other):
+                    self.write(rel, text.replace(install, other))
+                    self.refused(f"{name}: holds {key}, so only pip with hashes may fetch Python packages, but it runs `{other}`")
+            self.write(rel, text)
+
+    def test_a_key_spelled_another_way_is_still_a_key(self) -> None:
+        for expression in ("secrets['PLAY_SERVICE_ACCOUNT_JSON']", "Secrets.Play_Service_Account_Json", "secrets.APPSTORE_API_KEY_BASE64"):
+            with self.subTest(expression):
+                self.write(".github/workflows/zz.yml", "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
+                           f"      - run: pip install requests\n        env:\n          K: ${{{{ {expression} }}}}\n")
+                self.refused("but runs `- run: pip install requests` without --require-hashes")
+
+    def test_a_list_with_an_entry_that_floats(self) -> None:
+        for rel in sorted({lst for _, _, lst in HASHED}):
+            text = read(os.path.join(ROOT, rel))
+            entry = re.search(r"^requests==\S+ \\\n    --hash=sha256:[0-9a-f]{64}\n", text, re.M).group(0)
+            for why, new in (("no hash", "requests==2.34.2\n"), ("no version", "requests\n"), ("a range", "requests>=2.34\n"),
+                             ("another index", entry + "--extra-index-url https://example.com/simple\n"),
+                             ("another list", entry + "-r more.txt\n")):
+                with self.subTest(rel=rel, why=why):
+                    self.write(rel, text.replace(entry, new))
+                    self.refused(f"{rel}: every entry needs name==version and --hash=sha256:")
+            self.write(rel, text)
+
+    def test_a_list_that_is_not_there(self) -> None:
+        os.remove(os.path.join(self.root, PLAY_LIST))
+        self.refused("cannot read ")
+
+    def test_installs_that_pass(self) -> None:
+        head = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n    steps:\n"
+        for why, step in (("no store's key in the workflow", "      - run: pip install requests\n"),
+                          ("a comment beside a key", f"      # pip install requests would float\n      - run: echo ${{{{ secrets.{PLAY_KEY} }}}}\n")):
+            with self.subTest(why):
+                self.write(".github/workflows/zz.yml", head + step)
+                rc, out = self.guard()
+                self.assertEqual(rc, 0, out)
 
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""
