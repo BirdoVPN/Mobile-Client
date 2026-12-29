@@ -83,6 +83,10 @@ class BirdoApp : Application() {
                     android.util.Log.e("BirdoApp", "Play Billing init failed", e)
                 }
             }
+            // The tile and the widget read the state anew at each app start.
+            // Last in here: the tile's bind takes the token store opened
+            // above, and Android has answered the resume by now.
+            BirdoVpnService.refreshTileAndWidget(this)
         }, "birdo-startup").start()
     }
 
