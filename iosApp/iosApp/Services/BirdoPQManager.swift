@@ -121,14 +121,13 @@ final class BirdoPQManager: @unchecked Sendable {
     /// `"mlkem1024-rustcrypto"` since 1.4.30, `"mlkem1024-clean"` (PQClean
     /// CLEAN C) before it. A build-time fact, not a probe.
     ///
-    /// Android's twin is `RosenpassNative.nativeImplName()`, tagged on Sentry
-    /// as `birdo.pq.impl` (`CpuFeatures.TAG_PQ_IMPL`) since the 1.4.25 SIGILL
-    /// post-mortem, so a native crash can be attributed to one implementation
-    /// or the other. iOS has NO crash reporter today — `debugLog` compiles to
-    /// nothing in Release — so this is not yet attached to crash metadata; it
-    /// is read at first use, and is the value a reporter would attach when one
-    /// is added. Said plainly rather than described as crash attribution it is
-    /// not yet. What iOS does keep since MR-2287 is the REASON a PQ connect
+    /// Android's twin is `RosenpassNative.nativeImplName()`, which a debug build
+    /// logs once the library has loaded (`CpuFeatures`, since the 1.4.25 SIGILL
+    /// post-mortem). Neither app sends crash reports, so on both platforms this
+    /// value is in a debug log only: here it is read at first use, and `debugLog`
+    /// compiles to nothing in Release. Which implementation a release build has
+    /// follows from its version, as above.
+    /// What iOS does keep since MR-2287 is the REASON a PQ connect
     /// failed: `tryDecapsulate` throws a `PQFailure`, whose code is in the
     /// message the user sees, and which the opt-in failure counts
     /// (`FailureCounts`, off until the owner decides) would count.

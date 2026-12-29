@@ -10,6 +10,7 @@ import app.birdo.vpn.R
 import app.birdo.vpn.data.auth.TokenManager
 import app.birdo.vpn.data.repository.ApiResult
 import app.birdo.vpn.data.repository.BirdoRepository
+import app.birdo.vpn.data.repository.FailureReason
 import app.birdo.vpn.data.repository.StringLookup
 import com.android.billingclient.api.AcknowledgePurchaseParams
 import com.android.billingclient.api.BillingClient
@@ -484,9 +485,11 @@ class PlayBillingManager internal constructor(
         if (intent !is ApiResult.Success) {
             // Nothing has been charged: the Play sheet was never shown, and the
             // copy has to say so rather than leaving the user wondering.
-            val notice = when ((intent as? ApiResult.Error)?.code) {
-                null -> R.string.billing_launch_failed
-                429 -> R.string.billing_launch_rate_limited
+            val refusal = intent as? ApiResult.Error
+            val notice = when {
+                refusal == null -> R.string.billing_launch_failed
+                refusal.reason == FailureReason.SUBSCRIBED_ELSEWHERE -> R.string.subscription_managed_elsewhere
+                refusal.code == 429 -> R.string.billing_launch_rate_limited
                 else -> R.string.billing_launch_failed_offline
             }
             _state.update {

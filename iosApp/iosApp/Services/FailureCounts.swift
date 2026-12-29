@@ -84,19 +84,16 @@ struct FailureCountsReport: Codable, Equatable, Sendable {
 
 /// Opt-in, counts-only failure diagnostics for the iOS and macOS app.
 ///
-/// ## The consent model is Android's crash-report choice
+/// ## The consent model
 ///
-/// `AppPreferences.crashReportsEnabled` and `CrashReporting` on Android:
 ///   - OFF by default, and nothing turns it on except the user.
-///   - While off, nothing is captured. Here `record` is a no-op, so no count
-///     can predate the opt-in (Android drops an event that predates consent,
-///     `CrashReporting.predatesConsent`; here there is none to drop).
-///   - Turning it off discards everything held but not yet sent (Android
-///     deletes the SDK's outbox, `CrashReporting.discardUnsentReports`).
-///   - While off there is nothing to send: `takeReport` is nil.
+///   - While off, nothing is captured: `record` is a no-op, so no count can
+///     predate the opt-in.
+///   - Turning it off discards everything held.
+///   - While off there is nothing to take: `takeReport` is nil.
 ///
-/// Where Android sends a scrubbed crash event to Sentry, this keeps a number
-/// per reason code. That is all it can hold.
+/// It keeps a number per reason code. That is all it can hold. Android has no
+/// counterpart: that app sends no crash or error reports and keeps no counts.
 ///
 /// ## One app version at a time
 ///

@@ -3,11 +3,10 @@ import XCTest
 /// MR-2287 (A-M37) — pins `FailureCounts`, the opt-in, counts-only failure
 /// diagnostics, compiled directly into this un-hosted bundle.
 ///
-/// The consent model is Android's crash-report choice
-/// (`AppPreferences.crashReportsEnabled`, `CrashReporting`): off by default,
-/// nothing captured while off, opting out discards what is held, and nothing
-/// is ever handed to a sender without consent. And what a report carries is a
-/// code and a number: no account, device, server, address or time.
+/// The consent model: off by default, nothing captured while off, opting out
+/// discards what is held, and nothing is ever handed out without consent. And
+/// what a report carries is a code and a number: no account, device, server,
+/// address or time.
 final class FailureCountsTests: XCTestCase {
 
     private var suiteName = ""

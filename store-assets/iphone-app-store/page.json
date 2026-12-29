@@ -1,0 +1,63 @@
+{
+  "version": "1.4.42",
+  "build": "10443",
+  "language": "en-GB",
+  "texts": [
+    {
+      "field": "whatsNew",
+      "sha256": "0d4b0babd40ab03872df5b8f80fc5ffd392b222a9c335a7a09d556f7ddd49bbf"
+    },
+    {
+      "field": "promotionalText",
+      "sha256": "493d35f7ffb1b360aed4ecf02e1ecc3f8b3eb2d421b0683429ff34742b791bc9"
+    },
+    {
+      "field": "description",
+      "sha256": "ec8cc7c0e07222881bb195fb4a09150b3a652182c9e210768f925000a5aaca4a"
+    },
+    {
+      "field": "keywords",
+      "sha256": "5ef42cb7d0908d4f24dab2468d70b45463ac1f20a2b050ec26a29befc9d07f87"
+    },
+    {
+      "field": "name",
+      "sha256": "bc2abb2e0fce5ab7899ff9e173106788fb8acc5e98e0f671cde5098dcb335622"
+    },
+    {
+      "field": "subtitle",
+      "sha256": "bd5b9cb7c6030aa68f7072e5a9fc5d438c9f7733e9e0123c167c9a0433cf0b0a"
+    }
+  ],
+  "reviewNote": "5651f653dcd0745c32808d0ab46e5cbabc90a77654b8a1c260ac5550c917aee9",
+  "pictures": {
+    "iphone-6.9": [
+      {
+        "file": "01-connect.png",
+        "bytes": 1201245,
+        "sha256": "513975eeebb8696daceb3cc089b2881f1100922a8a85b64f46cd20c3353b7d83"
+      },
+      {
+        "file": "02-locations.png",
+        "bytes": 308592,
+        "sha256": "9762d537bda583580f25cbef211296b19272631fee626a61b54b5d2f3b4bf3de"
+      },
+      {
+        "file": "03-settings.png",
+        "bytes": 264376,
+        "sha256": "d1129749d02fe7a5d28a60212825099fd9ab7a23c96649a84008dc738aec295e"
+      }
+    ],
+    "ipad-13": [
+      {
+        "file": "01-connect.png",
+        "bytes": 2164723,
+        "sha256": "b91e32fe93ddd01592f731f0debf9b2b265f4b3a6e44cc9d03bb12824943e440"
+      },
+      {
+        "file": "02-locations.png",
+        "bytes": 225706,
+        "sha256": "468ebede18b148e4f32ea902001188f9395ed2a2793592443a18d05a4fbc0a58"
+      }
+    ]
+  }
+}

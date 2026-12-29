@@ -8,15 +8,26 @@ import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 /**
  * D-6: the plumbing under ApiRoutePolicy — which client a call goes to, and
@@ -37,6 +48,7 @@ class ApiRoutingTest {
     private fun client(call: Call, pool: ConnectionPool): OkHttpClient = mockk {
         every { newCall(any()) } returns call
         every { connectionPool } returns pool
+        every { dispatcher } returns Dispatcher()
     }
 
     @Test
@@ -154,6 +166,116 @@ class ApiRoutingTest {
         } finally {
             unmockkObject(DohResolver, ApiRoutePolicy)
         }
+    }
+
+    /** Answers one request, only when told to, and leaves the connection open: closing it is the client's part. */
+    private class HeldServer : AutoCloseable {
+        private val server = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        private val released = CountDownLatch(1)
+        private val asked = CountDownLatch(1)
+        val request: Request = Request.Builder().url("http://127.0.0.1:${server.localPort}/").build()
+
+        init {
+            thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream().bufferedReader()
+                        while (input.readLine()?.isNotEmpty() == true) { /* request head */ }
+                        asked.countDown()
+                        released.await()
+                        socket.getOutputStream().write("HTTP/1.1 204 No Content\r\n\r\n".toByteArray())
+                        socket.getOutputStream().flush()
+                        input.readLine()
+                    }
+                }
+            }
+        }
+
+        fun awaitRequest() = assertTrue("the request never arrived", asked.await(10, TimeUnit.SECONDS))
+
+        fun answer() = released.countDown()
+
+        override fun close() {
+            released.countDown()
+            server.close()
+        }
+    }
+
+    /**
+     * Sends one call through a real bypass client, runs [whileUnderWay] before
+     * the server answers, and returns how many of the client's connections are
+     * still open once the call is over and the client has nothing left to do.
+     */
+    private fun openAfterOneCall(
+        dohPool: ConnectionPool,
+        useBypass: () -> Boolean,
+        tagged: Boolean = false,
+        whileUnderWay: (RoutingCallFactory) -> Unit = {},
+    ): Int = HeldServer().use { server ->
+        val bypass = OkHttpClient()
+        try {
+            val factory = RoutingCallFactory(
+                client(mockk(), mockk(relaxed = true)),
+                bypass,
+                alsoAroundTunnel = listOf(dohPool),
+                useBypass = useBypass,
+            )
+            // The factory's own callback, then the end of the wait: no guessing when it has run.
+            val own = bypass.dispatcher.idleCallback
+            val idle = CountDownLatch(1)
+            bypass.dispatcher.idleCallback = Runnable {
+                own?.run()
+                idle.countDown()
+            }
+            var failure: IOException? = null
+            val request = server.request.newBuilder()
+                .apply { if (tagged) tag(AroundTunnel::class.java, AroundTunnel) }
+                .build()
+            factory.newCall(request).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    failure = e
+                }
+
+                override fun onResponse(call: Call, response: Response) = response.close()
+            })
+            server.awaitRequest()
+            whileUnderWay(factory)
+            assertEquals("the call under way keeps its connection", 1, bypass.connectionPool.connectionCount())
+            server.answer()
+            assertTrue("the call never ended", idle.await(10, TimeUnit.SECONDS))
+            assertEquals("the call itself is not cut off", null, failure)
+            bypass.connectionPool.connectionCount()
+        } finally {
+            bypass.dispatcher.executorService.shutdown()
+            bypass.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `a call under way when the path changes takes its connection with it when it ends`() {
+        val dohPool = mockk<ConnectionPool>(relaxed = true)
+        val bypass = AtomicBoolean(true)
+        val open = openAfterOneCall(dohPool, bypass::get) { factory ->
+            // The first call through the tunnel: the change of path, which finds a busy connection.
+            bypass.set(false)
+            factory.newCall(request)
+            verify(exactly = 1) { dohPool.evictAll() }
+        }
+        assertEquals("a connection stayed open after its call", 0, open)
+        verify(exactly = 2) { dohPool.evictAll() }
+    }
+
+    @Test
+    fun `a call tagged AroundTunnel takes its connection with it when it ends`() {
+        assertEquals(0, openAfterOneCall(mockk(relaxed = true), { false }, tagged = true))
+    }
+
+    /** Sign-in, the server list and /connect follow each other: they keep sharing one connection. */
+    @Test
+    fun `while calls go around the tunnel, a finished one leaves its connection for the next`() {
+        val dohPool = mockk<ConnectionPool>(relaxed = true)
+        assertEquals(1, openAfterOneCall(dohPool, { true }))
+        verify(exactly = 0) { dohPool.evictAll() }
     }
 
     @Test

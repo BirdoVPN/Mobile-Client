@@ -99,7 +99,7 @@ The app was already hardened across previous work; verified this pass:
    (`native/rosenpass-jni/.cargo/config.toml`); a CI gate
    (`scripts/check_16kb_alignment.sh`) fails the build before signing if **any**
    `.so` inside the built AAB (`base/lib/**` — our libs *and* every AAR-merged
-   lib: wg-go, xray, Sentry, glance, datastore) is not 16 KB-aligned. Required
+   lib: wg-go, xray, glance, datastore) is not 16 KB-aligned. Required
    for API-35 targets.
 
 **Fixes from the adversarial re-audit (same PR / follow-up):**

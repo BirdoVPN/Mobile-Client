@@ -6,7 +6,7 @@ import java.io.File
 /**
  * Removes what the crash reporter of earlier versions left on the device.
  *
- * The app sends no crash or error reports any more and never starts the SDK.
+ * The app sends no crash or error reports any more, and the SDK is out of it.
  * An install that updates from a version with the reporter can still hold
  * reports that were waiting to be sent, and the SDK's own install id. Both are
  * deleted unread at every process start; on a device without them this is two

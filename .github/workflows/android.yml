@@ -435,7 +435,7 @@ jobs:
       # sign/upload — a non-aligned lib is rejected by the Play Console. We check
       # the libs INSIDE the built AAB (base/lib/**), so this covers not just our
       # own libs (xray, rosenpass-jni) but every .so merged in from AAR
-      # dependencies (wg-go, Sentry, glance, datastore) — the ones the source
+      # dependencies (wg-go, glance, datastore) — the ones the source
       # jniLibs dir does not contain.
       - name: Verify 16 KB native library alignment (64-bit ABIs)
         run: |

@@ -49,16 +49,23 @@ under with: (${{ inputs.NAME }}) or under matrix: (${{ matrix.NAME }}), or
 an input's default: (a composite action's, workflow_call's or
 workflow_dispatch's; MR-2918).
 
-A command is read as the shell gets it (MR-2918): lines continued with \\,
-or with a PowerShell ` or a cmd ^ after a space, or ending in |, || or &&
-(or followed by a line that starts with |, as PowerShell 7 allows; a
+A command is read as the shell gets it (MR-2918): lines continued with \\ (in
+PowerShell with ` after a space, in cmd with ^ after one), or ending in |, |&,
+|| or && (or followed by a line that starts with |, as PowerShell 7 allows; a
 trailing # comment, a \\ or ` at its end included, and blank or comment
 lines between do not end it), are one command, reported at its first line;
 YAML's folded lines (a > block, or a plain or quoted value continued on
 more-indented lines) are one line; and a ;, &, |, && or || ends a command
 only outside quotes, never the & of a redirection (2>&1, &>) nor the | of
->|. The wrapper counts as Gradle however it is started: ./gradlew, gradle,
-.\\gradlew.bat, .\\gradlew, or a path ending in either (/ or \\).
+>|. A \\ escapes the next character, but not in PowerShell, where ` does, nor in
+cmd: there "C:\\x\\" ends at its second quote. A .sh or .bash file is read as the
+shell reads it, a .ps1 or .psm1 as PowerShell does, a .bat or .cmd as cmd does,
+and every other file (YAML: a step's shell may be any) in all three ways
+(MR-2979). The wrapper counts as Gradle however it is started: ./gradlew, gradle,
+.\\gradlew.bat, .\\gradlew, or a path ending in either (/ or \\). Only after a
+command that lists or searches (ls, dir, grep, Get-ChildItem, Get-Item,
+Test-Path, Select-String) the bare word gradle is the directory: grep -F x
+gradle passes no flag to Gradle (MR-2979).
 
 Not seen (a reviewer still reads these): a flag put together while the job
 runs (from pieces, a file, a command's output, eval, read or mapfile); one
@@ -147,11 +154,24 @@ API = re.compile(r"disableDependencyVerification|[Dd]ependencyVerificationMode")
 # either is a flag given to Gradle. PowerShell and cmd start the wrapper as
 # .\gradlew.bat or .\gradlew (MR-2918).
 GRADLE_COMMAND = re.compile(
-    r"(?:^|[\s(\"'])(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh|gradlew-retry-transient\.sh)[\"']?(?=\s|$)")
+    r"(?:^|[\s(`\"'])(?:\S*[/\\])?(?:gradlew?(?:\.bat)?|gradlew-offline-first\.sh|gradlew-retry-transient\.sh)[\"']?(?=\s|$)")
+# MR-2979: a command that lists or searches starts no other program, so a bare
+# gradle after it is the directory. Every other command may start one (sudo,
+# env, bash -c, xargs, find -exec), and so may a (, `, {, ;, & or | still inside
+# the segment: there a bare gradle counts as before.
+LISTS_OR_SEARCHES = re.compile(
+    r"^\s*(?:-\s+)?(?:[\w.-]+:\s+)?(?:(?:if|elif|while|until|then|else|do|!)\s+)*"
+    r"(?:grep|egrep|fgrep|ls|dir|Get-ChildItem|gci|Get-Item|gi|Test-Path|Select-String|sls)\s[^(`{;&|]*$", re.IGNORECASE)
+GRADLE_DIRECTORY = re.compile(r"(?<!\S)[\"']?(?:[^\s\"']*[/\\])?gradle[\"']?(?=\s|$)")
 SHORT_FLAG = re.compile(r"(?<![^\s\"'])-[FM]")
-# A line continued with \ (shell), or with ` or ^ after a space (PowerShell,
-# cmd; MR-2918), tested on the line without its trailing # comment.
-CONTINUATION = re.compile(r"\\$|(?<=\s)[`^]$")
+# How a kind of shell reads a command (MR-2979): the character that escapes the
+# next one (cmd: none that a quote depends on), and what continues a line, tested
+# on the line without its trailing # comment. Only the shell's own mark counts:
+# after a mark of another shell the next line is a command of its own.
+SHELL = ("\\", re.compile(r"(?<!\\)(?:\\\\)*\\$"))
+POWERSHELL = ("`", re.compile(r"(?<=\s)`$"))
+CMD = ("", re.compile(r"(?<=\s)\^$"))
+READINGS = {".sh": (SHELL,), ".bash": (SHELL,), ".ps1": (POWERSHELL,), ".psm1": (POWERSHELL,), ".bat": (CMD,), ".cmd": (CMD,)}
 # MR-2918: a line ending in |, || or && goes on too, and a line starting with |
 # goes on from the one before; a YAML block scalar's "key: |" or "- |" is not
 # a pipe.
@@ -289,24 +309,39 @@ def _code_lines(path: str, text: str) -> list[tuple[int, str]]:
             if marker is None or not line.lstrip().startswith(marker)]
 
 
-def _ends_in_operator(stripped: str) -> bool:
-    """stripped, without a trailing comment, ends in |, || or && outside
-    quotes, so the command goes on on the next line (MR-2918). Not a YAML
-    block scalar's own "key: |" or "- |" line, nor the | of >|."""
-    code = _without_comment(stripped).rstrip()
-    if not code.endswith(("|", "&&")) or YAML_BLOCK_START.match(code):
+def _starts_gradle(segment: str) -> bool:
+    """segment starts Gradle, or may: it names the wrapper, or a bare gradle
+    that is not the directory given to a command that lists or searches."""
+    if LISTS_OR_SEARCHES.match(segment):
+        segment = GRADLE_DIRECTORY.sub(" ", segment)
+    return bool(GRADLE_COMMAND.search(segment))
+
+
+def _readings(path: str) -> tuple[tuple[str, re.Pattern[str]], ...]:
+    """The ways to read the commands of path: its own shell's if its name tells
+    which one, else all three (MR-2979)."""
+    return READINGS.get(os.path.splitext(path)[1].lower(), (SHELL, POWERSHELL, CMD))
+
+
+def _ends_in_operator(stripped: str, escape: str) -> bool:
+    """stripped, without a trailing comment, ends in |, |&, || or && outside
+    quotes, so the command goes on on the next line (MR-2918, MR-2979). Not a
+    YAML block scalar's own "key: |" or "- |" line, nor the | of >|."""
+    code = _without_comment(stripped, escape).rstrip()
+    if not code.endswith(("|", "|&", "&&")) or YAML_BLOCK_START.match(code):
         return False
-    return not _pipelines(code)[-1][-1].strip()
+    return not _pipelines(code, escape)[-1][-1].strip()
 
 
-def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+def _logical_commands(lines: list[tuple[int, str]], reading: tuple[str, re.Pattern[str]]) -> list[tuple[int, str]]:
     """Continued lines joined into one command line, numbered by its first:
-    a line ending in \\ (or ` or ^ after a space), or in |, || or && outside
-    quotes, goes on on the next (past blank lines and lines that are only a #
-    comment); either is read with the line's trailing # comment dropped, so a
-    \\ or ` at the end of the comment is part of it. A line starting with |
-    (PowerShell 7) goes on from the last one before it that is not blank or
-    only a comment."""
+    a line ending in the reading's own mark (\\, or ` or ^ after a space), or in
+    |, |&, || or && outside quotes, goes on on the next (past blank lines and
+    lines that are only a # comment); either is read with the line's trailing #
+    comment dropped, so a \\ or ` at the end of the comment is part of it. A line
+    starting with | (PowerShell 7) goes on from the last one before it that is
+    not blank or only a comment."""
+    escape, continuation = reading
     joined: list[tuple[int, str]] = []
     pending: tuple[int, str, bool] | None = None  # (number, text, continued after an operator)
     for number, line in lines:
@@ -319,12 +354,12 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
             while k and (not joined[k][1].strip() or joined[k][1].lstrip().startswith("#")):
                 k -= 1
             number, before = joined.pop(k)
-            line = _without_comment(before).rstrip() + " " + line.strip()
+            line = _without_comment(before, escape).rstrip() + " " + line.strip()
         stripped = line.rstrip()
-        code = _without_comment(stripped).rstrip()
-        if CONTINUATION.search(code):
+        code = _without_comment(stripped, escape).rstrip()
+        if continuation.search(code):
             pending = (number, code[:-1], False)
-        elif _ends_in_operator(stripped):
+        elif _ends_in_operator(stripped, escape):
             pending = (number, code, True)
         else:
             pending = None
@@ -334,10 +369,12 @@ def _logical_commands(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
     return joined
 
 
-def _pipelines(command: str) -> list[list[str]]:
+def _pipelines(command: str, escape: str) -> list[list[str]]:
     """command cut at ;, &, && and || into pipelines, and each pipeline at |
     (or |&) into its commands; outside quotes only (MR-2918). The & of a
     redirection (2>&1, >&2, &>, &>>) and the | of >| cut nothing."""
+    if not re.search(r"[;&|]", command):  # most lines: nothing to cut
+        return [[command]]
     pipelines: list[list[str]] = []
     pipeline: list[str] = []
     quote, start, i = "", 0, 0
@@ -346,11 +383,11 @@ def _pipelines(command: str) -> list[list[str]]:
         if quote:
             if c == quote:
                 quote = ""
-            elif c == "\\" and quote == '"':
+            elif c == escape and quote == '"':
                 i += 1
         elif c in "\"'":
             quote = c
-        elif c == "\\":
+        elif c == escape:
             i += 1
         elif c == "|" and not (i and command[i - 1] == ">"):
             pipeline.append(command[start:i])
@@ -371,25 +408,27 @@ def _pipelines(command: str) -> list[list[str]]:
     return pipelines
 
 
-def _segments(command: str) -> list[str]:
+def _segments(command: str, escape: str) -> list[str]:
     """command cut at ;, &, |, && and || outside quotes: its simple commands."""
-    return [segment for pipeline in _pipelines(command) for segment in pipeline]
+    return [segment for pipeline in _pipelines(command, escape) for segment in pipeline]
 
 
-def _without_comment(text: str) -> str:
+def _without_comment(text: str, escape: str) -> str:
     """text up to a # that starts a word outside quotes (a shell or
     PowerShell comment)."""
+    if "#" not in text:
+        return text
     quote, i = "", 0
     while i < len(text):
         c = text[i]
         if quote:
             if c == quote:
                 quote = ""
-            elif c == "\\" and quote == '"':
+            elif c == escape and quote == '"':
                 i += 1
         elif c in "\"'":
             quote = c
-        elif c == "\\":
+        elif c == escape:
             i += 1
         elif c == "#" and (i == 0 or text[i - 1].isspace()):
             return text[:i]
@@ -397,7 +436,7 @@ def _without_comment(text: str) -> str:
     return text
 
 
-def _copy_targets(segment: str) -> list[str]:
+def _copy_targets(segment: str, escape: str) -> list[str]:
     """The words a copy command may write to: for cp, install and ln, the
     directory given by -t DIR, -tDIR or --target-directory (or a prefix of it,
     from --t) if any, case kept (-T says the last word is the file itself);
@@ -407,11 +446,17 @@ def _copy_targets(segment: str) -> list[str]:
     after the copy command are its own: the words before it (a wrapper such
     as sudo, env, xargs, ionice or timeout, its options and its own --)
     name nothing. After a -- among the copy's own words, every word is a
-    name, never an option."""
-    text = REDIRECTION.sub(" ", _without_comment(segment))
-    command = COPY_COMMAND.search(text)
-    gnu = bool(command) and command.group(1) in ("cp", "install", "ln")
-    after = text[command.end() if command else 0:].split()
+    name, never an option. A word that reads like a copy command may be
+    something else (sudo -u install cp ...), so each one is read as the
+    command in turn (MR-2979)."""
+    text = REDIRECTION.sub(" ", _without_comment(segment, escape))
+    commands = [(m.group(1) in ("cp", "install", "ln"), m.end()) for m in COPY_COMMAND.finditer(text)] or [(False, 0)]
+    return [target for gnu, start in commands for target in _targets_after(text[start:].split(), gnu)]
+
+
+def _targets_after(after: list[str], gnu: bool) -> list[str]:
+    """_copy_targets for the words after one copy command; gnu: it is cp,
+    install or ln, whose -t names a directory."""
     end = after.index("--") if "--" in after else len(after)
     own, names = after[:end], after[end + 1:]
     targets: list[str] = []
@@ -451,7 +496,7 @@ def _defaults_apart(text: str) -> str:
     return EXPANSION_DEFAULT.sub(lambda m: m.group(1) + " ", text)
 
 
-def _shell_word(text: str) -> tuple[str, bool]:
+def _shell_word(text: str, escape: str) -> tuple[str, bool]:
     """The shell word text starts with (quotes kept; a (...) array literal or
     $(...) taken whole), and whether it ends within text."""
     depth, quote, i = 0, "", 0
@@ -460,11 +505,11 @@ def _shell_word(text: str) -> tuple[str, bool]:
         if quote:
             if c == quote:
                 quote = ""
-            elif c == "\\" and quote == '"':
+            elif c == escape and quote == '"':
                 i += 1
         elif c in "\"'":
             quote = c
-        elif c == "\\":
+        elif c == escape:
             i += 1
         elif c == "(":
             depth += 1
@@ -498,10 +543,12 @@ def _without_substitutions(text: str) -> str:
 Variable = tuple[tuple[str, ...], str]
 
 
-def _shell_values(path: str, lines: list[tuple[int, str]]) -> list[tuple[int, Variable, str]]:
+def _shell_values(path: str, lines: list[tuple[int, str]],
+                  reading: tuple[str, re.Pattern[str]]) -> list[tuple[int, Variable, str]]:
     """(line number, variable, value) per shell assignment. An array literal or
     a quoted value may run on over the following lines."""
-    commands = _logical_commands(lines)
+    escape = reading[0]
+    commands = _logical_commands(lines, reading)
     found = []
     for k, (number, command) in enumerate(commands):
         for m in ASSIGNMENT.finditer(command):
@@ -514,12 +561,12 @@ def _shell_values(path: str, lines: list[tuple[int, str]]) -> list[tuple[int, Va
                 end = rest.find(before)
                 found.append((number, variable, rest if end < 0 else rest[:end]))
                 continue
-            value, ended = _shell_word(rest)
+            value, ended = _shell_word(rest, escape)
             following = k + 1
             while not ended and following < min(len(commands), k + 200):
                 rest += "\n" + commands[following][1]
                 following += 1
-                value, ended = _shell_word(rest)
+                value, ended = _shell_word(rest, escape)
             found.append((number, variable, value))
     return found
 
@@ -670,7 +717,7 @@ def check(root: str) -> tuple[list[str], int]:
         folded = _yaml_folded(text) if path.endswith((".yml", ".yaml")) else []
         files.append((path, lines, folded))
         if not path.endswith(".properties"):
-            values += [(path, *found) for found in _shell_values(path, lines)]
+            values += [(path, *found) for reading in _readings(path) for found in _shell_values(path, lines, reading)]
         if path.endswith((".yml", ".yaml")):
             values += [(path, *found) for found in _yaml_values(path, text)]
     flagged = _flag_variables(values)
@@ -685,7 +732,7 @@ def check(root: str) -> tuple[list[str], int]:
             return True, " (through $%s, set at %s:%d)" % (variable[1], *metadata_names[variable])
         return False, ""
 
-    def edits_metadata(path: str, pipeline: list[str]) -> tuple[bool, str]:
+    def edits_metadata(path: str, pipeline: list[str], escape: str) -> tuple[bool, str]:
         """Whether a command of the pipeline deletes, moves or writes the
         metadata file, and how it names it (names_metadata)."""
         named = (False, "")  # whether an earlier command of the pipeline names it
@@ -703,7 +750,7 @@ def check(root: str) -> tuple[list[str], int]:
                 if hit[0]:
                     return hit
             if any(COPY_COMMAND.search(form) for form in forms):
-                targets = _copy_targets(segment)
+                targets = _copy_targets(segment, escape)
                 for target in targets:
                     hit = names_metadata(path, target)
                     if hit[0]:
@@ -737,24 +784,24 @@ def check(root: str) -> tuple[list[str], int]:
                 else:
                     error(path, number, "passes --dependency-verification (only baseline-profile.yml's "
                           "recording line may, and only once)")
-        for number, command in _logical_commands(lines) + folded:
+        for escape, number, command in [(r[0], *c) for r in _readings(path) for c in _logical_commands(lines, r) + folded]:
             entry = (path, command.strip())
             if entry in ALLOWED_METADATA_EDIT_LINES and entry not in allowed_edits_seen:
                 allowed_edits_seen.add(entry)
             elif path != WRITER:
-                for pipeline in _pipelines(EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)):
-                    edits, through = edits_metadata(path, pipeline)
+                for pipeline in _pipelines(EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command), escape):
+                    edits, through = edits_metadata(path, pipeline, escape)
                     if edits:
                         error(path, number, f"deletes, moves or edits {METADATA}{through}: the builds after it "
                               f"verify against something else or nothing (only {WRITER}, which writes it, may)")
                         break
             # A ${{ }} expression may hold || (a default): keep it in one segment.
             command = EXPRESSION.sub(lambda m: re.sub(r"[|&;]", " ", m.group(0)), command)
-            for segment in _segments(command):
+            for segment in _segments(command, escape):
                 if not properties:
                     segment = _defaults_apart(segment)
                 forms = (segment,) if properties else (segment, _unquoted(segment))
-                if not any(GRADLE_COMMAND.search(form) for form in forms):
+                if not any(_starts_gradle(form) for form in forms):
                     continue
                 if any(SHORT_FLAG.search(form) for form in forms):
                     error(path, number, "passes -F (--dependency-verification) or -M "

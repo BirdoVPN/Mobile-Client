@@ -1066,7 +1066,8 @@ fun BirdoNavGraph(
                                 thisStore = StorePurchaseGate.SOURCE_GOOGLE_PLAY,
                                 thisStoreOwnsSubscription = billingState.ownsBirdoSubscription,
                             )
-                        if (offer != null && activity != null && !paidElsewhere) {
+                        // A plan that is not known may be one paid somewhere else.
+                        if (offer != null && activity != null && vpnState.subscription != null && !paidElsewhere) {
                             billingViewModel.purchase(activity, offer) {
                                 navController.navigate(Screen.Login.route)
                             }
@@ -1087,6 +1088,9 @@ fun BirdoNavGraph(
                             thisStore = StorePurchaseGate.SOURCE_GOOGLE_PLAY,
                             thisStoreOwnsSubscription = billingState.ownsBirdoSubscription,
                         )
+                    // Until the plan is known nothing is sold, and the screen says why.
+                    val planNotRead = currentSub == null && !vpnState.isLoadingSubscription &&
+                        vpnState.subscriptionError != null
 
                     SubscriptionScreen(
                         currentSubscription = vpnState.subscription,
@@ -1118,12 +1122,18 @@ fun BirdoNavGraph(
                                 offer.formattedPrice + offer.period.priceSuffix
                             }
                         },
-                        storefrontMessage =
-                            (storefront as? StorefrontState.Unavailable)?.let { stringResource(it.messageRes) },
+                        storefrontMessage = when {
+                            planNotRead -> stringResource(R.string.subscription_plan_not_read)
+                            currentSub == null -> stringResource(R.string.subscription_checking_plan)
+                            else -> (storefront as? StorefrontState.Unavailable)?.let { stringResource(it.messageRes) }
+                        },
                         storefrontLoading = storefront is StorefrontState.Loading,
-                        storefrontCanRetry =
-                            (storefront as? StorefrontState.Unavailable)?.canRetry == true,
-                        onRetryStorefront = { billingViewModel.refresh() },
+                        storefrontCanRetry = planNotRead ||
+                            (currentSub != null && (storefront as? StorefrontState.Unavailable)?.canRetry == true),
+                        onRetryStorefront = {
+                            billingViewModel.refresh()
+                            if (currentSub == null) vpnViewModel.fetchSubscription()
+                        },
                         onRestorePurchases = { billingViewModel.restorePurchases() },
                         isRestoring = billingState.isRestoring,
                         billingMessage = billingState.notice?.text,

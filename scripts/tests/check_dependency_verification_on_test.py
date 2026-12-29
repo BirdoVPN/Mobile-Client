@@ -444,7 +444,6 @@ class GuardTest(unittest.TestCase):
                           "wget -O gradle/verification-metadata.xml \"$URL\"",
                           "wget -q --output-document=gradle/verification-metadata.xml \"$URL\"",
                           "xmlstarlet ed -L -d '//component' gradle/verification-metadata.xml")
-        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | Remove-Item",
                           "Get-Item gradle\\verification-metadata.xml | ri",
                           "Get-Item gradle\\verification-metadata.xml | ForEach-Object { Remove-Item $_ }",
@@ -520,7 +519,6 @@ class GuardTest(unittest.TestCase):
                           "git ls-files gradle |\n  grep verification-metadata.xml |\n\n  xargs rm -f",
                           "cd gradle &&\n  rm verification-metadata.xml",
                           "test -s gradle/verification-metadata.xml ||\n  rm -f gradle/verification-metadata.xml")
-        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml |\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml\n  | Remove-Item", path="scripts/fix.ps1")
         with self.subTest(run="run: | block"):
@@ -546,7 +544,6 @@ class GuardTest(unittest.TestCase):
         # command; nor does a ": |" that is not a YAML key's own block.
         self.assert_edits("git ls-files gradle | grep verification-metadata.xml | # the file\n  xargs rm -f",
                           "ls gradle/verification-metadata.xml | tr -d : |\n  xargs rm -f")
-        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | # the file\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml |\n  # the file\n  Remove-Item",
                           "Get-ChildItem gradle -Filter verification-metadata.xml\n  # the file\n  | Remove-Item",
@@ -591,14 +588,12 @@ class GuardTest(unittest.TestCase):
         # trailing comment is part of the comment, not a continuation; the |
         # before the comment still goes on to the next line.
         self.assert_edits("git ls-files gradle | grep verification-metadata.xml | # the file\\\n  xargs rm -f")
-        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml | # note `\n  Remove-Item",
                           path="scripts/fix.ps1")
 
     def test_a_blank_line_before_a_line_starting_with_a_pipe_fails(self):
         # MR-2918 review r5: blank lines between a PowerShell command and a
         # line that starts with | do not end the command either.
-        # A bare "gradle" before -Filter also trips the -F rule today; only the metadata message is checked.
         self.assert_edits("Get-ChildItem gradle -Filter verification-metadata.xml\n\n  | Remove-Item",
                           path="scripts/fix.ps1")
 
@@ -625,6 +620,126 @@ class GuardTest(unittest.TestCase):
         rc, out = self.run_guard({
             "scripts/keep.sh": "#!/bin/bash\n"
             "xargs -t cp -t \"$RUNNER_TEMP\" gradle/verification-metadata.xml\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_bare_gradle_that_is_the_directory_passes(self):
+        # MR-2979: -F and -Filter are the listing or searching command's own.
+        rc, out = self.run_guard({
+            "scripts/list.sh": "#!/bin/bash\n"
+            "grep -F x gradle\n"
+            "ls -F ./gradle\n"
+            "if ! grep -F -r x gradle; then echo none; fi\n"
+            "./gradlew projects | grep -F gradle\n",
+            "scripts/list.ps1": "# list\nGet-ChildItem gradle -Filter x\ngci .\\gradle -File\nTest-Path gradle -Filter x\n",
+            ".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+            + "      - run: grep -F x gradle\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_bare_gradle_that_may_be_the_program_fails(self):
+        # MR-2979: after anything but a listing or searching command, and
+        # wherever another command can start inside one.
+        for run in ("gradle -F off help",
+                    "sudo gradle -F off help",
+                    "env X=1 gradle -Foff help",
+                    "JAVA_HOME=/jdk gradle -F off help",
+                    "if gradle -F off help; then echo ok; fi",
+                    "bash -c \"gradle -F off help\"",
+                    "\"ls gradle; gradle -F off help\"",
+                    "find . -name x -exec gradle -F off help +",
+                    "ls gradle && gradle -F off help",
+                    "ls $(X=1 gradle -F off help)",
+                    "grep x <(gradle -F off help)",
+                    "ls `gradle -F off help`",
+                    "FILES=`./gradlew -F off -q files`",
+                    "ls ./gradlew -F off"):
+            with self.subTest(run=run):
+                self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                                   + f"      - run: {run}\n"},
+                                  "android-ci.yml:8 passes -F (--dependency-verification) or -M")
+        # A quote that is none in cmd, and one opened on the line before: the
+        # & and the ; end the listing, though the guard sees them inside quotes.
+        for path, text in (("scripts/list.bat", "@echo off\ndir it's & gradle -F off help\n"),
+                           ("scripts/list.sh", "echo \"a\nls x\" ; gradle -F off help\n")):
+            with self.subTest(path=path):
+                self.assert_fails({path: text}, f"{path}:2 passes -F (--dependency-verification) or -M")
+
+    def test_a_line_goes_on_only_after_its_own_shells_mark(self):
+        # MR-2979: \ continues a line in the shell, ` in PowerShell and ^ in
+        # cmd. After another shell's mark, or an escaped one, the next line is
+        # a command of its own, not more words for ls.
+        flag = "passes -F (--dependency-verification) or -M"
+        for path, listing in (("scripts/a.ps1", "Get-ChildItem C:\\x\\"),
+                              ("scripts/a.ps1", "Get-ChildItem x ^"),
+                              ("scripts/a.bat", "dir C:\\x\\"),
+                              ("scripts/a.cmd", "dir x `"),
+                              ("scripts/a.sh", "ls x ^"),
+                              ("scripts/a.sh", "ls x \\\\")):
+            with self.subTest(path=path, listing=listing):
+                self.assert_fails({path: f"# list\n{listing}\ngradle -F off help\n"}, f"{path}:3 {flag}")
+        for shell, listing in (("pwsh", "ls C:\\x\\"), ("cmd", "dir C:\\x\\"), ("bash", "ls x ^")):
+            with self.subTest(shell=shell):
+                self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                                   + f"      - shell: {shell}\n        run: |\n"
+                                   + f"          {listing}\n          gradle -F off help\n"},
+                                  f"android-ci.yml:11 {flag}")
+        # After its own mark it does go on.
+        for path, first in (("scripts/a.ps1", ".\\gradlew.bat help `"), ("scripts/a.bat", "gradlew.bat help ^"),
+                            ("scripts/a.sh", "./gradlew help \\")):
+            with self.subTest(path=path, first=first):
+                self.assert_fails({path: f"# build\n{first}\n  -F off\n"}, f"{path}:2 {flag}")
+
+    def test_a_backslash_escapes_nothing_in_cmd(self):
+        # MR-2979: "C:\x\" ends at its second quote there too.
+        self.assert_edits("copy x \"gradle\\verification-metadata.xml\" & echo \"C:\\x\\\" & echo done", path="scripts/a.bat")
+        self.assert_edits("dir \"C:\\x\\\" & copy x gradle\\verification-metadata.xml & echo done", path="scripts/a.cmd")
+
+    def test_a_backslash_escapes_nothing_in_powershell(self):
+        # MR-2979: "C:\x\gradle\" ends at its second quote there, so the |
+        # after it is a pipe; also before a trailing comment, and in a step
+        # that runs under pwsh.
+        listing = 'Get-ChildItem "C:\\x\\gradle\\" -Filter verification-metadata.xml |'
+        self.assert_edits(listing + " Remove-Item",
+                          listing + "\n  Remove-Item",
+                          listing + " # the file\n  Remove-Item", path="scripts/fix.ps1")
+        self.assert_edits(listing + "\n  Remove-Item", path="scripts/fix.psm1")
+        with self.subTest(case="shell: pwsh"):
+            self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                               + f"      - shell: pwsh\n        run: |\n          {listing}\n            Remove-Item\n"},
+                              "android-ci.yml:10 deletes, moves or edits gradle/verification-metadata.xml")
+
+    def test_an_escaped_quote_ends_no_word(self):
+        # MR-2979: \" in the shell, `" in PowerShell. The ; after the word ends
+        # the Gradle command, so the -F after it is grep's.
+        rc, out = self.run_guard({
+            "scripts/note.sh": "#!/bin/bash\n./gradlew \"-Pnote=\\\"a\" help; grep -F x notes.txt\n",
+            "scripts/note.ps1": "# note\n.\\gradlew.bat \"-Pnote=`\"a\" help; grep -F x notes.txt\n"})
+        self.assertEqual(rc, 0, out)
+        # In YAML the shell's reading counts as well as the other two: here
+        # only it sees that cp's last word is the metadata file.
+        self.assert_fails({".github/workflows/android-ci.yml": CLEAN[".github/workflows/android-ci.yml"]
+                           + "      - run: |\n          echo \"a \\\"b\"; cp x gradle/verification-metadata.xml; echo done\n"},
+                          "android-ci.yml:9 deletes, moves or edits gradle/verification-metadata.xml")
+
+    def test_a_value_in_powershell_ends_at_its_quote(self):
+        # MR-2979: the -F of the next line is not part of DIR's value.
+        rc, out = self.run_guard({
+            "scripts/build.ps1": "# build\n$o = @{A=1;DIR=\"C:\\x\\\"}\ngrep -F x notes.txt\n.\\gradlew.bat $DIR help\n"})
+        self.assertEqual(rc, 0, out)
+
+    def test_a_line_ending_in_a_pipe_for_both_outputs_fails(self):
+        # MR-2979: bash's |& goes on on the next line as | does.
+        self.assert_edits("git ls-files gradle | grep verification-metadata.xml |&\n  xargs rm -f",
+                          "git ls-files gradle | grep verification-metadata.xml |& # the file\n\n  xargs rm -f")
+
+    def test_a_word_that_only_reads_like_a_copy_command_hides_no_copy(self):
+        # MR-2979: install is a user's or a group's name, or a file's.
+        self.assert_edits("sudo -u install rsync -t a gradle/verification-metadata.xml",
+                          "sudo -g install cp -T a gradle/verification-metadata.xml",
+                          "sudo -u install scp -T ci:/v.xml gradle/verification-metadata.xml",
+                          "cp -t gradle \"$T/verification-metadata.xml\" install \"$T/x\"")
+        rc, out = self.run_guard({
+            "scripts/keep.sh": "#!/bin/bash\n"
+            "sudo -u install cp -t \"$RUNNER_TEMP\" gradle/verification-metadata.xml extra\n"})
         self.assertEqual(rc, 0, out)
 
     def test_the_baseline_profile_line_passes_once_only(self):

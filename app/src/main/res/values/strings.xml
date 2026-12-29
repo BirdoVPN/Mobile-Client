@@ -237,7 +237,7 @@
     <string name="vpn_settings_mtu_auto">Automatic (server default)</string>
     <string name="vpn_settings_mtu_hint">e.g. 1420</string>
     <string name="vpn_settings_mtu_range">Valid range: 1280–1500</string>
-    <string name="vpn_settings_changes_note">Changes apply when you leave this screen — if you’re connected, the VPN reconnects for a moment (still protected) to apply them</string>
+    <string name="vpn_settings_changes_note">If you’re connected, the VPN reconnects for a moment to apply changes</string>
     <string name="vpn_settings_section_security">Security</string>
     <string name="vpn_settings_stealth_title">Stealth Mode</string>
     <string name="vpn_settings_birdoshield_title">BirdoShield</string>
@@ -321,6 +321,8 @@
     <string name="subscription_restore">Restore purchases</string>
     <string name="subscription_retry">Try again</string>
     <string name="subscription_loading_prices">Loading subscription prices…</string>
+    <string name="subscription_checking_plan">Checking your plan…</string>
+    <string name="subscription_plan_not_read">Birdo could not read your plan, so nothing can be bought here right now.</string>
     <string name="subscription_play_manage">Manage or cancel your subscription in the Google Play Store.</string>
     <!-- A-9 / A-16: shown instead of purchase buttons when the account's paid
          plan was bought outside Google Play. Names no other purchase route:
@@ -371,20 +373,21 @@
          connected. Never reintroduce "RAM-only", "volatile", "diskless",
          "zero logs" or "non-reversible". -->
     <string name="consent_no_logs_title">No Activity Logs</string>
-    <string name="consent_no_logs_desc">Our VPN servers don\'t record the sites you visit, your DNS queries or your traffic. While you\'re connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. We also count your data use per billing period.</string>
+    <string name="consent_no_logs_desc">Our VPN servers don\'t record the sites you visit, your DNS queries or your traffic. While you\'re connected, our account system keeps a live record of your session (server, device, connect time). It is deleted when you disconnect and is left out of our nightly backups. For accounts on the free plan we also count data use per billing period.</string>
     <string name="consent_minimal_data_title">What Your Account Holds</string>
-    <string name="consent_minimal_data_desc">Your email (or anonymous account number), plan, the devices you add, and your usage totals. Full list: birdo.app/privacy.</string>
+    <string name="consent_minimal_data_desc">Your email (or anonymous account number), plan, the devices you add, and, on the free plan, your usage totals. Full list: birdo.app/privacy.</string>
     <string name="consent_no_data_sales_title">No Data Sales</string>
     <string name="consent_no_data_sales_desc">Your data is never sold, shared with advertisers, or used for profiling.</string>
     <string name="consent_read_privacy_policy">Read the full Privacy Policy</string>
     <!-- B-13: the consent screen links BOTH documents, states the Terms\' age
-         requirement, and "I Agree & Continue" accepts both. -->
+         requirement, and "I Agree & Continue" agrees to the Terms and
+         acknowledges the Privacy Policy (MR-3424). -->
     <string name="consent_read_terms">Read the Terms of Service</string>
     <string name="consent_age_notice">You must be 18 or over to use BirdoVPN.</string>
-    <string name="consent_terms_notice">By tapping \"I Agree &amp; Continue\" you accept the Terms of Service and the Privacy Policy.</string>
+    <string name="consent_terms_notice">By tapping \"I Agree &amp; Continue\" you agree to the Terms of Service and acknowledge that you have read the Privacy Policy.</string>
     <string name="consent_agree">I Agree &amp; Continue</string>
     <string name="consent_decline">Decline</string>
-    <string name="consent_required_notice">You must accept the Terms of Service and the Privacy Policy to use BirdoVPN.</string>
+    <string name="consent_required_notice">To use BirdoVPN, you must agree to the Terms of Service and acknowledge that you have read the Privacy Policy.</string>
 
     <string name="offline_banner">No internet connection</string>
 
