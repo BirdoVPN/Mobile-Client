@@ -76,6 +76,12 @@ SCREENS = {
 }
 OLD_LIST = {"APP_IPHONE_67": "iphone-6.9", "APP_IPAD_PRO_3GEN_129": "ipad-13"}  # the same two in Apple's deprecated list
 PICTURE, CATEGORY = "APP_SCREENSHOT", "APP_SCREENSHOTS_AND_PREVIEWS"
+# Apple's words for the place of a picture on a page. Its documentation has the five PARENT_ ones, ASSET_PROCESSING and FAILED.
+# Its server gives others, too, and Apple does not say what they mean: https://developer.apple.com/forums/thread/856375. That
+# ACTIVE is a finished one, and PENDING one to wait for, is how we read them. Any other word, or none, is neither.
+PLACE_READY = {"ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW", "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"}
+PLACE_WAITS = {"ASSET_PROCESSING", "PENDING"}
+USELESS = {"AWAITING_UPLOAD", "FAILED", "REJECTED", "ARCHIVED"}  # in the library. Such a picture is left alone, and its file uploaded anew
 
 FILLING, HAND_IN, RELEASE = "a filling", "a hand-in", "a release"
 ALL = (FILLING, HAND_IN, RELEASE)
@@ -109,11 +115,11 @@ READS = {
         "fields[appAssetLibraryRefData]": "placementProfileGroups,placementTypes,imageSpecs,features"},
     "apps/ID/assetLibrary": {"fields[appAssetLibraries]": "images"},
     "appAssetLibraries/ID/images": {"filter[category]": CATEGORY, "fields[appAssetLibraryImages]": "referenceName,fileSize,state"},
-    "appAssetLibraryImages/ID": {"fields[appAssetLibraryImages]": "state,specId"},
+    "appAssetLibraryImages/ID": {"fields[appAssetLibraryImages]": "state,stateDetails,specId"},
     "appStoreVersionLocalizations/ID/placements": {
         "sort": "placementGroupPosition", "include": "image",
-        "fields[appAssetLibraryPlacements]": "placementType,placementGroup,state,image",
-        "fields[appAssetLibraryImages]": "referenceName,fileName,fileSize,state"},
+        "fields[appAssetLibraryPlacements]": "placementType,placementGroup,state,stateDetails,image",
+        "fields[appAssetLibraryImages]": "referenceName,fileName,fileSize,state,stateDetails"},
     "appStoreVersionLocalizations/ID/appScreenshotSets": {
         "include": "appScreenshots", "limit[appScreenshots]": 50, "fields[appScreenshots]": "fileSize,fileName,sourceFileChecksum,assetDeliveryState",
         "fields[appScreenshotSets]": "screenshotDisplayType,appScreenshots"},
@@ -253,13 +259,12 @@ def permit_upload(parts, size):
 
 # ── Talking to Apple ─────────────────────────────────────────────────────────
 
-# An error can repeat what the page holds, so only words from these lists are printed: codes, and fields by name.
+# An error can repeat what the page holds, so only this is printed of it: fields by name, and what has the form of Apple's
+# codes, which is words in capitals that "_" and "." join, such as STATE_ERROR.ENTITY_STATE_INVALID.
 FIELDS = {*LIMITS, "platform", "versionString", "releaseType", "earliestReleaseDate", "phasedReleaseState", "notes", "contactEmail", "fileName", "fileSize",
           "referenceName", "category", "uploaded", "placementType", "placementGroup", "submitted", "app", "appStoreVersion", "appStoreVersionLocalization",
           "assetLibrary", "image", "orderedPlacements", "reviewSubmission", *(name for fields in READS.values() for name in fields)}
-CODES = r"(STATE_ERROR|ENTITY_ERROR|ENTITY_INVALID|ENTITY_UNPROCESSABLE|PARAMETER_ERROR|PATH_ERROR|NOT_FOUND|NOT_AUTHORIZED|" \
-        r"FORBIDDEN|FORBIDDEN_ERROR|METHOD_NOT_ALLOWED|RATE_LIMIT_EXCEEDED|UNEXPECTED_ERROR)" \
-        r"(\.(ATTRIBUTE|RELATIONSHIP|INVALID|REQUIRED|ILLEGAL|UNKNOWN|NOT_ALLOWED|REQUIRED_AGREEMENTS_MISSING_OR_EXPIRED))*"
+CODE = r"FORBIDDEN|(?!.{121})(?!.*[0-9]{4})[A-Z]+([_.][A-Z0-9]+)+"
 MEANINGS = (  # the first that fits
     ("AGREEMENTS", "Apple asks for an agreement. Only the account's owner can accept one"),
     ("HTTP 401", "The key was not accepted"),
@@ -268,13 +273,21 @@ MEANINGS = (  # the first that fits
 
 
 def error_words(raw):
+    """Of each error its code and the field it names, and the same of the errors that hang in it, where Apple gives the reason."""
+    said = []
+
+    def add(errors):
+        for e in errors:
+            code, source = str(e.get("code") or ""), e.get("source") or {}
+            fields = [re.sub("^/data/(attributes|relationships)/", "", str(source[at])) for at in ("parameter", "pointer") if source.get(at)]
+            said.append(" ".join(([code if re.fullmatch(CODE, code) else "UNKNOWN_CODE"] if code else []) + [f if f in FIELDS else "UNKNOWN_CODE" for f in fields]))
+            for inside in ((e.get("meta") or {}).get("associatedErrors") or {}).values():
+                add(inside)
     try:
-        errors = json.loads(raw)["errors"]
-        words = [e.get("code") for e in errors] + [(e.get("source") or {}).get(at) for e in errors for at in ("parameter", "pointer")]
-        words = [re.sub("^/data/(attributes|relationships)/", "", w) if isinstance(w, str) else "?" for w in words if w]
+        add(json.loads(raw)["errors"])
     except (ValueError, KeyError, TypeError, AttributeError):
-        return []
-    return [w if w in FIELDS or re.fullmatch(CODES, w) else "UNKNOWN_CODE" for w in words][:10]
+        pass  # what was read until there still counts
+    return list(dict.fromkeys(filter(None, said)))[:10]
 
 
 def why(e):
@@ -290,7 +303,7 @@ def why(e):
 class Apple:
     def __init__(self, token, sent=None):
         self.token, self.seen = token, {"apps": {APP_ID}}
-        self.own, self.writes = {"apps": {APP_ID}}, {}
+        self.own, self.writes, self.older = {"apps": {APP_ID}}, {}, set()
         self.sent = [] if sent is None else sent  # what went out and was no read; main() needs it after an error, too
 
     def part(self, item):
@@ -384,13 +397,16 @@ class Apple:
 
     def older_list(self, path, kind, parts):
         """{Apple's name for a screen: what it says of each picture}, of the lists from before the picture library. Apple is
-        giving them up, so there may be no such list any more: None."""
+        giving them up, so there may be no such list any more: None. But not if this run has read it before."""
         try:
             sets, included = self.listed(path)
         except AppleError as e:
             if e.status not in (404, 410):
                 raise
+            if path in self.older:
+                raise Stop("Apple's list %s was there in this run, and now it is not" % path.split("/")[-1])
             return None
+        self.older.add(path)
         about, held = {i["id"]: i["attributes"] for i in included if i["type"] == parts}, {}
         for s in sets:
             ids = [p["id"] for p in linked(s, parts) or ()]
@@ -631,7 +647,7 @@ def look_at_name(apple, wanted, page):
 # groups: {our screen: Apple's group}. specs: {group: the kinds of picture it takes}. sizes: {kind: (width, height)}.
 # devices: the groups of iPhones and iPads. most: {group: how many pictures it holds}.
 Table = collections.namedtuple("Table", "groups specs sizes devices most")
-Placed = collections.namedtuple("Placed", "id kind group image held state")
+Placed = collections.namedtuple("Placed", "id kind group image held state details")
 
 
 def picture_table(apple):
@@ -657,7 +673,8 @@ def placements(apple, texts_id):
     for row in rows:
         (apple.mine if texts_id in apple.own.get("appStoreVersionLocalizations", ()) else apple.part)(row)
     return [Placed(row["id"], row["attributes"].get("placementType"), row["attributes"].get("placementGroup"), linked(row, "image").get("id"),
-                   images.get(linked(row, "image").get("id")) or {}, str(row["attributes"].get("state"))) for row in rows]
+                   images.get(linked(row, "image").get("id")) or {}, str(row["attributes"].get("state") or ""), row["attributes"].get("stateDetails"))
+            for row in rows]
 
 
 def is_ours(held, p):
@@ -667,20 +684,37 @@ def is_ours(held, p):
 
 def finished(r):
     """Processed at Apple, in the library and at its place on the page."""
-    return r.held.get("state") in PICTURE_READY and r.state.startswith("PARENT_")
+    return r.held.get("state") in PICTURE_READY and r.state in PLACE_READY
+
+
+def told(state, details=None):
+    """A state of a picture for the log, with the codes that Apple gives as its reasons."""
+    codes = sorted({word(d.get("code")) for d in details or ()})
+    return (word(state) if state else "NO STATE") + (" (%s)" % ", ".join(codes) if codes else "")
+
+
+def counted(states):
+    return ", ".join("%s %d" % one for one in sorted(collections.Counter(states).items()))
+
+
+def states_of(rows):
+    """What Apple says of these pictures, in the library and at their places, and of how many."""
+    return "library %s, place %s" % (counted(told(r.held.get("state"), r.held.get("stateDetails")) for r in rows), counted(told(r.state, r.details) for r in rows))
 
 
 Shown = collections.namedtuple("Shown", "held has_sum finished")  # one picture of a set, for picture_line()
 
 
-def picture_line(what, some, ours, filled_in=False, more=""):
-    """Compares a set of pictures with ours: how many, and place by place the size, the file name, the sum and whether Apple has finished it."""
+def picture_line(what, some, ours, filled_in=False, more="", only_told=()):
+    """Compares a set of pictures with ours: how many, and place by place the size, the file name, the sum and whether Apple has finished it.
+    What is in only_told holds up nothing."""
     apart = {"number": len(some) != len(ours)}
     for shown, p in zip(some, ours):
         for name, right in (("size", shown.held.get("fileSize") == p["bytes"]), ("file name", shown.held.get("fileName") == p["file"]), ("sum", shown.has_sum(p)),
                             ("finished at Apple", shown.finished)):
             apart[name] = apart.get(name) or not right
-    names = ", ".join(name for name, wrong in apart.items() if wrong)
+    names = ", ".join(name for name, wrong in apart.items() if wrong and name not in only_told)
+    more = "".join("; another %s, which holds up nothing" % name for name in only_told if apart.get(name)) + more
     detail = "%d there, %d wanted%s%s" % (len(some), len(ours), "; not as wanted: " + names if some and names else "", more)
     return Line(what, same(not names) if some else "MISSING", detail, (HAND_IN, RELEASE), filled_in)
 
@@ -697,15 +731,20 @@ def look_at_pictures(apple, wanted, page):
             kind["%s %s" % (word(r.kind), word(r.group))] += 1
     lines = []
     for screen, ours in wanted.pictures.items():
-        lines.append(picture_line("pictures " + screen, [Shown(r.held, lambda p, held=r.held: is_ours(held, p), finished(r)) for r in held[screen]], ours, True))
+        lines.append(picture_line("pictures " + screen, [Shown(r.held, lambda p, held=r.held: is_ours(held, p), finished(r)) for r in held[screen]], ours, True,
+                                  "; " + states_of(held[screen]) if held[screen] else ""))
     # Apple does not say that its older list and the library hold the same, so both have to be as wanted.
     older = apple.older_list("appStoreVersionLocalizations/%s/appScreenshotSets" % page.texts_id, "screenshotDisplayType", "appScreenshots")
     for kind, screen in OLD_LIST.items() if older is not None else ():
         some, ours = older.pop(kind, []), wanted.pictures[screen]
+        more = "" if [s.get("fileSize") for s in some] == [r.held.get("fileSize") for r in held[screen]] else "; other sizes than in the library"
+        if some:
+            more += "; state " + counted(told((s.get("assetDeliveryState") or {}).get("state")) for s in some)
         # This list has a checksum of its own, but only for a picture that was once uploaded with one. The library's have none.
+        # Whether it shows the file names of the library, Apple does not say. So another one is only told.
         lines.append(picture_line("older list, " + kind, [
             Shown(s, lambda p, md5=s.get("sourceFileChecksum"), screen=screen: md5 in (None, "", wanted.md5(screen, p)),
-                  (s.get("assetDeliveryState") or {}).get("state") == "COMPLETE") for s in some], ours, more="" if [s.get("fileSize") for s in some] == [r.held.get("fileSize") for r in held[screen]] else "; other sizes than in the library"))
+                  (s.get("assetDeliveryState") or {}).get("state") == "COMPLETE") for s in some], ours, only_told=("file name",), more=more))
     if older is None:
         lines.append(Line("older list of pictures", "NONE", "Apple does not have it any more"))
     others.update({"older list " + kind: len(some) for kind, some in (older or {}).items()})
@@ -982,16 +1021,23 @@ def check_pictures(apple, page, files, table):
 def put_pictures(apple, page, files, table):
     """The new pictures first. An old one leaves the page only when all new ones are finished at Apple and stand on it."""
     def here():
-        return placements(apple, page.texts_id)
+        return [r for r in placements(apple, page.texts_id) if r.kind == PICTURE and r.group in table.devices]
 
+    def taken_over():  # after a fill that stopped some of ours can stand there, too. They count here only if no others are left
+        rows = here()
+        return [r for r in rows if not any(r.group == table.groups[p.screen] and is_ours(r.held, p.wanted) for p in files.pictures)] or rows
+    # They are finished pictures in a draft. If what Apple says of them is not clear to us, it would not be of a new one.
+    wait_for_places(taken_over, "the pictures that it took over from the version before", "no picture was touched")
+    rows, images = here(), []
+    if shown_on_sale(apple, page) & {r.id for r in rows}:
+        raise Stop("a picture of this version belongs to the version on sale, too, so no picture was touched")
     library = apple.mine(apple.call("GET", "apps/%s/assetLibrary" % APP_ID)["data"])["id"]
     stored, _ = apple.listed("appAssetLibraries/%s/images" % library)
-    rows, images = here(), []
     for p in files.pictures:
-        known = [r.image for r in rows if (r.kind, r.group) == (PICTURE, table.groups[p.screen]) and is_ours(r.held, p.wanted) and finished(r)]
-        # An upload that was begun and not finished (AWAITING_UPLOAD) shows nowhere and is left alone.
+        # One of ours that stands on the page is the one to go on with, whatever Apple says of it. No second one is laid beside it.
+        known = [r.image for r in rows if r.group == table.groups[p.screen] and is_ours(r.held, p.wanted)]
         known += [i["id"] for i in stored if (i["attributes"].get("referenceName"), i["attributes"].get("fileSize")) == (p.values["referenceName"], len(p.data))
-                  and state_of(i) in PICTURE_READY | {"UPLOAD_COMPLETE"}]
+                  and i["attributes"].get("state") not in USELESS]
         images.append(apple.mine({"type": "appAssetLibraryImages", "id": known[0]})["id"] if known else upload(apple, library, p))
     wait_until_finished(apple, [(p, image, table.specs[table.groups[p.screen]]) for p, image in zip(files.pictures, images)])
     print("  The new pictures go onto the page now, beside the old ones. The set is whole only when the old ones are off it")
@@ -1018,22 +1064,23 @@ def replace_pictures(apple, page, files, table, images):
     def here():
         return placements(apple, page.texts_id)
 
-    new, names = {screen: [] for screen in table.groups}, {}
+    new = {screen: [] for screen in table.groups}
     for p, image in zip(files.pictures, images):
+        name = "%s/%s" % (p.screen, p.wanted["file"])
+
         def there(spot=(PICTURE, table.groups[p.screen], image)):
             return next((r.id for r in here() if (r.kind, r.group, r.image) == spot), None)
         new[p.screen].append(there() or apple.write(
-            "picture %s/%s on the page" % (p.screen, p.wanted["file"]), there, "POST", "appAssetLibraryPlacements",
+            "picture %s on the page" % name, there, "POST", "appAssetLibraryPlacements",
             {"placementType": PICTURE, "placementGroup": table.groups[p.screen]},
             {"image": ("appAssetLibraryImages", image), "appStoreVersionLocalization": ("appStoreVersionLocalizations", page.texts_id)}))
-        names[new[p.screen][-1]] = "%s/%s" % (p.screen, p.wanted["file"])
-    wait_for(lambda: [names[r.id] for r in here() if r.id in names and not finished(r)],
-             "Apple has not finished the new pictures on the page after 5 minutes, and no old one was removed")
-    rows, ours = here(), set(names)
+        # Before the next one is laid. So if Apple's word for a new picture is not clear to us, the first one shows it.
+        wait_for_places(lambda id=new[p.screen][-1]: [r for r in here() if r.id == id], "the new picture " + name, "no old one was removed")
+    rows, ours = here(), {id for ids in new.values() for id in ids}
     old = [r for r in rows if r.kind == PICTURE and r.group in table.devices and r.id not in ours]
     if old:
-        if len(ours) != len(files.pictures) or not ours <= {r.id for r in rows}:
-            raise Stop("not all new pictures stand on the page, so no old one is removed")
+        if len(ours) != len(files.pictures) or not ours <= {r.id for r in rows if finished(r)}:
+            raise Stop("not all new pictures stand on the page and are finished, so no old one is removed")
         if shown_on_sale(apple, page) & {r.id for r in old}:
             raise Stop("an old picture belongs to the version on sale, too, so none is removed")
         apple.own["old pictures"] = {r.id for r in old}
@@ -1087,6 +1134,17 @@ def wait_for(open_ones, what):
     stop_if(some, what)
 
 
+def wait_for_places(rows, what, left):
+    """Until all of them are finished at their places. A word that says neither that nor "wait" ends it at once."""
+    def open_ones():
+        there = rows()
+        some = [r for r in there if not finished(r)]
+        if any(r.held.get("state") not in PICTURE_READY | {"UPLOAD_COMPLETE"} or r.state not in PLACE_READY | PLACE_WAITS for r in some):
+            raise Stop('Apple says neither "finished" nor "wait" of %s, and %s: %s' % (what, left, states_of(some)))
+        return [states_of(some)] if some else [] if there else ["there is none"]
+    wait_for(open_ones, "after 5 minutes Apple has not finished %s, and %s" % (what, left))
+
+
 def wait_until_finished(apple, images):
     def open_ones():
         some = []
@@ -1098,7 +1156,7 @@ def wait_until_finished(apple, images):
             elif state_of(found) == "UPLOAD_COMPLETE":
                 some.append(name)
             else:
-                raise Stop("Apple could not use %s: %s" % (name, state_of(found)))
+                raise Stop("Apple could not use %s: %s" % (name, told(found["attributes"].get("state"), found["attributes"].get("stateDetails"))))
         return some
     wait_for(open_ones, "Apple has not finished the uploaded pictures after 5 minutes, and none was put on the page")
 
@@ -1122,10 +1180,10 @@ def hand_in(apple, wanted):
     if not ours.inside:
         ours = apple.write("version %s in it" % wanted.version, holds_it, "POST", "reviewSubmissionItems", None,
                            {"reviewSubmission": ("reviewSubmissions", ours.id), "appStoreVersion": ("appStoreVersions", page.id)})
-    # Once more, right before the step that counts: this version, both sets of pictures, this build, by hand and over 7 days, and
-    # nothing else in the submission.
+    # Once more, right before the step that counts: everything that can hold up a hand-in, and nothing else in the submission.
     now = Page(apple, wanted)
-    lines = [line for look_at in (look_at_version, look_at_pictures, look_at_release, look_at_submissions) for line in look_at(apple, wanted, now)]
+    lines = [line for look_at in (look_at_version, look_at_texts, look_at_name, look_at_build, look_at_note, look_at_countries, look_at_pictures,
+                                  look_at_release, look_at_submissions) for line in look_at(apple, wanted, now)]
     stop_if(held_up(lines, HAND_IN) + ([] if now.id == page.id and holds_it() else ["the submission does not hold this version alone"]), "not handed in")
 
     def handed_in():
