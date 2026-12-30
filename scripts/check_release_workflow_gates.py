@@ -25,7 +25,8 @@ fails if any of these stops holding:
   * fdroid.yml collects the same releases its guard admits: no drafts and no
     prereleases;
   * android.yml's draft release targets the built commit and is a prerelease
-    on purpose (`prerelease: true`, not an expression);
+    on purpose (`prerelease: true`, not an expression); a second run for the same
+    tag replaces a draft's files only, and at a published release it stops, with all that comes after it;
   * android.yml hands the release signing values to the one step that signs and
     to no other, and no workflow or composite action writes them to $GITHUB_ENV
     (MR-2951: that would put them in every later step's environment) or reads
@@ -225,11 +226,47 @@ if not re.search(r"select\(\.isDraft==false and \.isPrerelease==false\)", fd):
     fail("fdroid.yml: 'Collect release APKs' must select isDraft==false and isPrerelease==false, like the guard")
 
 # -- The Android draft release ---------------------------------------------------
-draft = jobs_of(read(os.path.join(WF, "android.yml"))).get("draft-release", "")
-if "target_commitish: ${{ github.sha }}" not in draft:
-    fail("android.yml: draft-release must set target_commitish: ${{ github.sha }}")
-if not re.search(r"^\s+prerelease: true\s*$", draft, re.M):
-    fail("android.yml: draft-release must say `prerelease: true` (owner decision 2026-10-01), not an expression")
+# Its last three steps, in this order: the look, the first run for a tag, and a second
+# run for it, which must leave the notes and a published release alone.
+LOOK_STEP = "Is there already a release for this tag?"
+DRAFT_STEPS = {"Create draft GitHub Release": "false", "Replace the files of the existing draft": "true"}
+LOOK_LINES = ["GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", "TAG: ${{ steps.tag.outputs.tag }}"]
+# Without `draft: true` the action publishes the draft; `prerelease: true` is the owner's decision of 2026-10-01.
+FIRST_LINES = ["tag_name: ${{ steps.tag.outputs.tag }}", "target_commitish: ${{ github.sha }}", "draft: true", "prerelease: true"]
+SECOND_LINES = [*FIRST_LINES, "fail_on_unmatched_files: false", "files: |", "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}"]
+release_jobs = jobs_of(read(os.path.join(WF, "android.yml")))
+draft_steps = steps_of(release_jobs.get("draft-release", ""))
+releasing = [step for step, block in draft_steps if re.search(r"action-gh-release@|\bgh\s+(?:release|api)\b", block)]
+if not releasing == [step for step, _ in draft_steps][-3:] == [LOOK_STEP, *DRAFT_STEPS]:
+    fail(f"android.yml: draft-release must end with the steps {[LOOK_STEP, *DRAFT_STEPS]}, and no other step of it "
+         f"may read or write a release; these do: {releasing}")
+else:
+    blocks = [block for _, block in draft_steps[-3:]]
+    look, first, second = [re.findall(r"^          (\S[^\n]*)$", block, re.M) for block in blocks]
+    if not re.search(r"^        id: existing$", blocks[0], re.M) or re.search(r"^        (?:if|continue-on-error):", blocks[0], re.M):
+        fail(f"android.yml: step '{LOOK_STEP}' must have id: existing, and no if: or continue-on-error:")
+    if look[:2] != LOOK_LINES:
+        fail(f"android.yml: step '{LOOK_STEP}' must have the env {LOOK_LINES}, the tag of the two steps after it")
+    for (step, there), block in zip(DRAFT_STEPS.items(), blocks[1:]):
+        if f"\n        if: steps.existing.outputs.draft == '{there}'\n" not in block:
+            fail(f"android.yml: step '{step}' must run only if steps.existing.outputs.draft == '{there}'")
+    for line in FIRST_LINES:
+        if line not in first:
+            fail(f"android.yml: step '{list(DRAFT_STEPS)[0]}' must set `{line}`")
+    if second != SECOND_LINES:
+        fail(f"android.yml: step '{list(DRAFT_STEPS)[1]}' must set exactly {SECOND_LINES}, so that edited notes and the title "
+             f"stay and the draft stays a draft; it sets {second}")
+    files = [re.findall(r"^          files: \|\n((?:            [^\n]*\n)+)", block, re.M) for block in blocks[1:]]
+    if len(files[0]) != 1 or files[0] != files[1]:
+        fail("android.yml: both steps of draft-release that write the release must name the same files")
+# When the look stops, nothing public may follow: the source release waits for this job, and the Play upload for that one.
+for job, before in (("draft-release", ""), ("xray-source-release", "draft-release"), ("play-upload", "xray-source-release")):
+    head = re.sub(r"^    steps:\n(?:      [^\n]*\n|[ \t]*\n)*", "", code(release_jobs.get(job, "")), flags=re.M)
+    if before and before not in needs_of(head):
+        fail(f"android.yml: {job} must wait for {before} (`needs:`), which stops when the release is published already")
+    if re.search(r"^    continue-on-error:|\b(?:always|cancelled|failure|success)\s*\(", head, re.M | re.I):
+        fail(f"android.yml: {job} must have no continue-on-error: and no always(), cancelled(), failure() or success() of its own: "
+             "a published release stops all three jobs")
 
 # -- The release signing values reach one step (MR-2951) -------------------------
 # They were written to $GITHUB_ENV, so cosign's installer, upload-artifact and
