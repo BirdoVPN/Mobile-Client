@@ -19,8 +19,9 @@ fails if any of these stops holding:
     (MR-3553);
   * the three release workflows stop, in their first job, a tag that does not
     name the version of its commit (MR-3159);
-  * a workflow that can read the App Store Connect key installs Python
-    packages only with --require-hashes from a hashed requirements file;
+  * a workflow that can read the App Store Connect key or the Google Play key
+    installs Python packages only with pip, --require-hashes and
+    --only-binary=:all:, from a requirements file with a hash for each package;
   * fdroid.yml collects the same releases its guard admits: no drafts and no
     prereleases;
   * android.yml's draft release targets the built commit and is a prerelease
@@ -43,7 +44,7 @@ formatting change that breaks a pattern fails here loudly, not silently.
 
 Usage: scripts/check_release_workflow_gates.py [repo-root]
 Test:  python3 scripts/tests/check_release_workflow_gates_test.py (the signing values, the uploads to Apple,
-       the version in the tag)
+       the version in the tag, the Python packages beside a store's key)
 """
 import os
 import re
@@ -53,7 +54,12 @@ ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 WF = os.path.join(ROOT, ".github", "workflows")
 APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
 GO_PIN = "iosApp/.go-version"
-ASC_KEY = "secrets.APPSTORE_API_KEY_BASE64"
+# The keys that can publish in a store, by name: an expression can spell the
+# context in more than one way, and ignores letter case.
+STORE_KEY = re.compile(r"\b(?:APPSTORE_API_KEY_BASE64|PLAY_SERVICE_ACCOUNT_JSON)\b", re.I)
+# Every way a run script may fetch Python packages; only pip, with hashes, is allowed beside such a key.
+PIP = re.compile(r"\bpip3?(?:\.\d+)?\s(?:.*\s)?(?:install|download|wheel)\b")
+OTHER_INSTALLER = re.compile(r"\b(?:pipx|uvx|easy_install|pipenv|poetry|conda|mamba)\b|\buv\s+(?:pip|run|tool|add|sync)\b")
 # The whole `if:` of a job that uploads to Apple or puts an iOS file on a release:
 # a second way in would show here.
 UPLOAD_IF = {
@@ -184,26 +190,32 @@ for name, wanted in TAG_STEPS.items():
     if re.search(r"^    (?:if|continue-on-error):", code(gate), re.M):
         fail(f"{name}: job tag-on-main must always run and must fail the run (no job-level if: or continue-on-error:)")
 
-# -- No floating Python packages where the App Store Connect key is ------------
+# -- No floating Python packages where a store's key is --------------------------
+# App Store Connect: MR-2102. Google Play: MR-3605.
 for name in sorted(os.listdir(WF)):
     if not name.endswith((".yml", ".yaml")):
         continue
     text = read(os.path.join(WF, name))
-    if ASC_KEY not in text:
+    held = " and ".join(sorted({m.group(0).upper() for m in STORE_KEY.finditer(text)}))
+    if not held:
         continue
-    for cmd in re.findall(r"pip3? install(?:[^\n]*\\\n)*[^\n]*", text):
-        flat = cmd.replace("\\\n", " ")
-        m = re.search(r"-r\s+(\S+)", flat)
-        if "--require-hashes" not in flat or not m:
-            fail(f"{name}: holds {ASC_KEY} but runs `{flat.strip()}` without --require-hashes -r <file>")
+    # One command each: continued lines joined, `a && b` and the like taken apart.
+    for cmd in re.split(r"\n|&&|\|\|?|;", re.sub(r"\\\n\s*", " ", code(text))):
+        cmd = cmd.strip()
+        if OTHER_INSTALLER.search(cmd):
+            fail(f"{name}: holds {held}, so only pip with hashes may fetch Python packages, but it runs `{cmd}`")
+        if not PIP.search(cmd):
             continue
-        req = read(os.path.join(ROOT, m.group(1)))
-        for entry in re.split(r"(?<!\\)\n", req):
-            entry = entry.strip()
-            if not entry or entry.startswith("#"):
-                continue
-            if not re.match(r"[A-Za-z0-9._-]+==[^\s\\]+", entry) or "--hash=sha256:" not in entry:
-                fail(f"{m.group(1)}: every entry needs name==version and --hash=sha256:, got {entry.splitlines()[0]!r}")
+        lists = re.findall(r"(?:\s-r\s*|\s--requirement[ =])(\S+)", cmd)
+        if "--require-hashes" not in cmd or "--only-binary=:all:" not in cmd or not lists:
+            fail(f"{name}: holds {held} but runs `{cmd}` without --require-hashes --only-binary=:all: -r <file>")
+        for path in lists:
+            for entry in re.split(r"(?<!\\)\n", read(os.path.join(ROOT, path))):
+                entry = entry.strip()
+                if not entry or entry.startswith("#"):
+                    continue
+                if not re.match(r"[A-Za-z0-9._-]+==[^\s\\]+", entry) or "--hash=sha256:" not in entry:
+                    fail(f"{path}: every entry needs name==version and --hash=sha256:, got {entry.splitlines()[0]!r}")
 
 # -- F-Droid indexes what its guard admits -------------------------------------
 fd = read(os.path.join(WF, "fdroid.yml"))
@@ -361,7 +373,7 @@ if failures:
         print(f"::error::check_release_workflow_gates: {f}")
     sys.exit(1)
 print("check_release_workflow_gates: Go pinned to", pin, "in", ", ".join(APPLE_WORKFLOWS) + ";",
-      "uploads gated on tests; hashed pip where the ASC key is; F-Droid and draft-release consistent;",
+      "uploads gated on tests; hashed pip where a store's key is; F-Droid and draft-release consistent;",
       "the signing values in one step of android.yml; every release tag names its version;",
       "one pin expiry gate in", ", ".join(sorted(pin_gates)) + ";",
       "Apple CI and CodeQL Swift start on every pull request")
