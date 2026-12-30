@@ -10,6 +10,9 @@ name: Android Release
 #   workflow_dispatch      -> the same as a tag, for inputs.release_tag /
 #                             inputs.play_track.
 #
+# A second run for a tag keeps the title and the notes of its draft. Once the
+# release is published, a second run publishes nothing (see draft-release).
+#
 # NO CACHES anywhere in this file, on purpose. A cache written by any run that
 # executed pull-request code must never be restored into a build that is then
 # signed and shipped (zizmor: cache-poisoning). A release is rare; a slower,
@@ -701,6 +704,55 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Release tag: $TAG"
 
+      # A second run for the same tag (a re-run, or a dispatch that names it) must
+      # not undo what was done to the release since the first. action-gh-release
+      # v3.0.6 writes its `body:` over the notes of a release it finds
+      # (src/github.ts:771-780), and it replaces the files of a published release
+      # too. So:
+      #   no release     -> the next step creates the draft;
+      #   a draft        -> the step after that replaces its files only;
+      #   published      -> stop. xray-source-release waits for this job, and
+      #                     play-upload for that one: they publish nothing;
+      #   not readable   -> stop: the next steps need the same API.
+      # Drafts are only in the release list, not at releases/tags/<tag>.
+      - name: Is there already a release for this tag?
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # One line for each release, and one more for a draft whose notes do not
+          # hold the commit of this run: the notes are kept, the files are not.
+          filter='.[] | "\(.tag_name) draft=\(.draft)", (select(.draft and ((.body // "") | contains("'"$GITHUB_SHA"'") | not)) | "\(.tag_name) notes lack this commit")'
+          releases="" listed=false
+          for attempt in 1 2 3; do
+            if releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "$filter"); then
+              listed=true
+              break
+            fi
+            echo "release listing failed (attempt $attempt/3)"
+            sleep 5
+          done
+          if [ "$listed" != true ]; then
+            echo "::error::could not list the releases, so this run cannot tell whether $TAG has edited notes or is published. It changed no release - re-run this job later"
+            exit 1
+          fi
+          if grep -qxF -- "$TAG draft=false" <<<"$releases"; then
+            echo "::error::$TAG is already published - its files and notes are never replaced, and this run publishes nothing. Release a new version instead"
+            exit 1
+          fi
+          if grep -qxF -- "$TAG draft=true" <<<"$releases"; then
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+            if grep -qxF -- "$TAG notes lack this commit" <<<"$releases"; then
+              echo "::warning::$TAG already has a draft release: its files are replaced by those of commit $GITHUB_SHA, but its notes are kept and do not name that commit. If they name another one, correct them before you publish"
+            else
+              echo "::notice::$TAG already has a draft release: its files are replaced by those of commit $GITHUB_SHA, its title and notes are kept"
+            fi
+          else
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # target_commitish: a dispatch names a tag that may not exist yet, and a
       # draft without a target is tagged from main's head at PUBLISH time --
       # days later, a different commit from the one these assets were built
@@ -712,7 +764,8 @@ jobs:
       # at 100%, when github-latest-from-play.yml clears the flag and marks it
       # Latest. It used to read `contains(tag, '-')`, which is true for every
       # tag here ("android-v...") and looked like a semver-suffix test.
-      - name: Create / update draft GitHub Release
+      - name: Create draft GitHub Release
+        if: steps.existing.outputs.draft == 'false'
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
@@ -775,6 +828,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # No `body:`, `name:` or `generate_release_notes:` here: each of them would
+      # change what somebody may have edited on the draft.
+      - name: Replace the files of the existing draft
+        if: steps.existing.outputs.draft == 'true'
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          prerelease: true
+          fail_on_unmatched_files: false
+          files: |
+            release-apk/*.apk
+            release-apk/*.apk.sigstore
+            release-apk/*.aab
+            release-apk/*.aab.sigstore
+            release-apk/SHA256SUMS.txt
+            release-apk/SHA256SUMS.txt.sigstore
+            release-apk/xray-core-*-corresponding-source.tar.gz
+            release-apk/UNSIGNED-SHA256SUMS.txt
+            release-apk/BUILDINFO.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # -- The always-public corresponding source (owner decision L1) -----------
   # The draft above stays a draft until the owner publishes it, while the Play
   # upload below can reach users the same day, so the licence notices' link to
@@ -784,7 +861,9 @@ jobs:
   # xray-source-android-v1.2.3), the URL third_party_notices.txt gives.
   #   - never a draft, never "Latest" (github-latest-from-play.yml moves Latest,
   #     and only ever to android-v* tags); the tag does not match android-v*;
-  #   - a re-run replaces its files in place;
+  #   - a re-run replaces its files in place while the app's release is a
+  #     draft. Once that is published, draft-release stops and this job, which
+  #     waits for it, does not start: the source stays the published build's;
   #   - the Play upload waits for it, so no build reaches Play before its
   #     source is public.
   # Only for a REAL release: an android-v* tag push, or a dispatch that names
@@ -795,7 +874,7 @@ jobs:
     name: Publish the Xray corresponding source (public)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    needs: [release, lint, test, native, pq-cpu-proof]
+    needs: [release, lint, test, native, pq-cpu-proof, draft-release]
     if: ${{ startsWith(github.ref, 'refs/tags/android-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') }}
     permissions:
       contents: write

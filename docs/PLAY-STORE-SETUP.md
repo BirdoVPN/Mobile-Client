@@ -77,20 +77,33 @@ job is skipped and nothing reaches Play.
 
 ## Part C — Releasing (automated thereafter)
 
-- **Internal track (default):** push a version tag ->
+- **A release (production, first 10% of the customers):** push a version tag ->
   ```
   git tag android-v1.0.0 && git push origin android-v1.0.0
   ```
   The tag must be `android-v` and the version in `version.properties` of the
   tagged commit; otherwise the run stops before it builds anything.
-  CI builds + signs the AAB, then uploads it to the **internal** track
-  (`status: completed`, so internal testers get it immediately). It also drafts
-  a GitHub Release with the sideload APK.
+  CI builds + signs the AAB and drafts a GitHub Release with the sideload APK.
+  After a person has approved the upload, it sends the AAB to the **production**
+  track as a staged rollout of 10%.
 
-- **Promote to another track:** Actions -> *Android Release* ->
-  **Run workflow** -> pick `play_track` = `alpha` / `beta` / `production`.
-  (For production, consider a **staged rollout** — set `status: inProgress` +
-  a `userFraction` in the `play-upload` step instead of `completed`.)
+- **Internal testers only:** do not push the tag, that starts a release to
+  production. Actions -> *Android Release* -> **Run workflow** on `main`, with
+  `play_track` = `internal` and `release_tag` = `android-v` and the version in
+  `version.properties`. Without `release_tag` nothing reaches Play.
+
+- **Another track, for a build that Play has already:** Play Console -> the
+  track the build is on -> **Promote release**. Do not run *Android Release*
+  again for it: Play refuses a `versionCode` it has seen, and the run stops once
+  the GitHub Release is published.
+
+- **A build that Play does not have yet** (its upload was refused): Actions ->
+  *Play Release Control* (`play-release.yml`) -> **Run workflow** -> `mode` =
+  `promote`, `track` = `internal` / `alpha` / `beta` / `production`,
+  `release_tag` = `android-v` and the version. Publish the GitHub Release first
+  (as a pre-release): this run cannot read a draft. It puts the AAB of that GitHub
+  Release on the track as a **draft**; a person then submits it in the Play
+  Console. `mode` = `halt` stops a staged rollout.
 
 - **Release notes** come from `distribution/whatsnew/whatsnew-en-US` — edit per
   release (≤ 500 chars). Add `whatsnew-<lang>` files for more locales.

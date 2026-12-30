@@ -15,6 +15,7 @@ Run: python3 scripts/tests/check_release_workflow_gates_test.py
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ HASHED = (("asc-metadata.yml", "APPSTORE_API_KEY_BASE64", ".github/scripts/asc-r
 VAULT_STEP = "      - name: Retrieve Android keystore from Azure Key Vault\n"
 SIGN_STEP = "      - name: Build Release APK and AAB\n"
 CLEAN_STEP = "      - name: Clean up keystore\n        if: ${{ always() }}\n"
+LOOK_STEP = "      - name: Is there already a release for this tag?\n"
 CLEAN_UP = ('        run: rm -f "$RUNNER_TEMP/birdo-release.jks" '
             '"$(dirname "$GITHUB_OUTPUT")"/set_output_*\n')
 KEY_OUTPUT = '          echo "key_password=$KEY_PASS" >> "$GITHUB_OUTPUT"\n'
@@ -346,6 +348,57 @@ class GuardTest(unittest.TestCase):
                 rc, out = self.guard()
                 self.assertEqual(rc, 0, out)
 
+    def test_a_second_run_that_undoes_the_edited_notes(self) -> None:
+        text = read(os.path.join(ROOT, ANDROID))
+        create, again = "      - name: Create draft GitHub Release\n", "      - name: Replace the files of the existing draft\n"
+        when = [f"        if: steps.existing.outputs.draft == '{there}'\n" for there in ("false", "true")]
+        self.assertEqual([text.count(s) for s in (LOOK_STEP, "        id: existing\n", create, when[0], again, when[1])], [1] * 6)
+        uses = re.search(r"^        uses: softprops/action-gh-release@.*\n", text, re.M).group(0)
+        steps, first = "draft-release must end with the steps", "'Create draft GitHub Release' must set `"
+        exact, same = "'Replace the files of the existing draft' must set exactly", "must name the same files"
+        env, tag = "the tag of the two steps after it", "${{ steps.tag.outputs.tag }}"
+        draft, source, play = "  draft-release:\n", "  xray-source-release:\n", "  play-upload:\n"
+        free = "must have no continue-on-error: and no always(), cancelled(), failure() or success() of its own"
+        cases = [
+            ("no look", LOOK_STEP, LOOK_STEP, "      - name: Something else\n", steps),
+            ("no second step", again, uses, "        run: 'true'\n", steps),
+            ("another step uses the action", LOOK_STEP, LOOK_STEP, "      - name: One more\n" + uses + LOOK_STEP, steps),
+            ("another step edits the notes", LOOK_STEP, LOOK_STEP,
+             "      - name: One more\n        run: gh release edit \"$T\" --notes x\n" + LOOK_STEP, steps),
+            ("a step after the look", create, create, "      - name: One more\n        run: 'true'\n" + create, steps),
+            ("the look may fail", LOOK_STEP, LOOK_STEP, LOOK_STEP + "        continue-on-error: true\n", "and no if: or"),
+            ("the look only sometimes", LOOK_STEP, LOOK_STEP, LOOK_STEP + "        if: github.run_attempt > 1\n", "and no if: or"),
+            ("the look without its id", LOOK_STEP, "        id: existing\n", "", "must have id: existing"),
+            ("the look for another tag", LOOK_STEP, f"          TAG: {tag}\n", "          TAG: ${{ github.ref_name }}\n", env),
+            ("the first step always", create, when[0], "", "must run only if steps.existing.outputs.draft == 'false'"),
+            ("the second step always", again, when[1], "", "must run only if steps.existing.outputs.draft == 'true'"),
+            ("a file only the first time", again, "            release-apk/BUILDINFO.txt\n", "", same),
+            ("a file only the second time", create, "            release-apk/*.aab\n", "", same),
+            ("the source does not wait", source, ", draft-release]\n", "]\n", "xray-source-release must wait for draft-release"),
+            ("the Play upload does not wait", play, ", xray-source-release]\n", "]\n", "play-upload must wait for xray-source-release"),
+            ("the look's job may fail", draft, "    steps:\n", "    continue-on-error: true\n    steps:\n", f"draft-release {free}"),
+            ("the source all the same", source, "    if: ${{ ", "    if: ${{ always() && ", f"xray-source-release {free}"),
+            ("the source also on a tag", source, "    if: ${{ ", "    if: ${{ success() || github.event_name == 'push' && ", f"xray-source-release {free}"),
+            ("the Play upload all the same", play, "    if: ${{ ", "    if: ${{ !Cancelled() && ", f"play-upload {free}")]
+        for key, value, other in (("tag_name", tag, "${{ github.ref_name }}"), ("target_commitish", "${{ github.sha }}", "main"),
+                                  ("draft", "true", "false"), ("prerelease", "true", "false")):
+            line = f"          {key}: {value}\n"
+            for why, new in (("gone", ""), ("another", f"          {key}: {other}\n")):
+                cases += [(f"the first step, {key} {why}", create, line, new, first + line.strip()),
+                          (f"the second step, {key} {why}", again, line, new, exact)]
+        pre = "          prerelease: true\n"
+        for more in ("body: made up", "Body: made up", '"body": made up', "body_path: made-up.md", "name: made up",
+                     "generate_release_notes: true", "append_body: true"):
+            cases.append((f"the second step with {more}", again, pre, f"{pre}          {more}\n", exact))
+        token = "          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n"
+        cases.append(("the notes as the action's own variable", again, token, token + "          INPUT_BODY: made up\n", exact))
+        for why, at, old, new, message in cases:
+            with self.subTest(why):
+                start = text.index(at)
+                self.assertIn(old, text[start:])
+                self.write(ANDROID, text[:start] + text[start:].replace(old, new, 1))
+                self.refused(message)
+
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""
         step = textwrap.indent(textwrap.dedent(step), "      ")
@@ -515,6 +568,88 @@ class UploadTest(unittest.TestCase):
                     got, out = self.run_step(rel, head, file, event, attempt, answer, rc)
                     self.assertEqual(got, wanted, out)
                     self.assertIn(words, out)
+
+
+class DraftTest(unittest.TestCase):
+    """The look for an existing release: the step's own script, with `gh` and `sleep` replaced by functions."""
+
+    TAG = "android-v9.9.9"
+    LACKS = "notes lack this commit"
+    # None of these is TAG's own release. The first one is what TAG's first run publishes beside the draft.
+    OTHERS = ("xray-source-android-v9.9.9 draft=false", "android-v9.9.8 draft=false", "android-v9.9.99 draft=false",
+              "android-v9x9.9 draft=false", "android-v9.9.9-rc1 draft=true", "old-android-v9.9.9 draft=true",
+              f"old-android-v9.9.9 {LACKS}", f"android-v9.9x9 {LACKS}")
+    # What the filter in it prints is checked in test_what_the_filter_prints.
+    CALL = (r'api --paginate repos/made/up/releases?per_page=100 --jq .[] | "\(.tag_name) draft=\(.draft)", '
+            r'(select(.draft and ((.body // "") | contains("c0ffee12") | not)) | "\(.tag_name) notes lack this commit")')
+    # `gh` answers this call only. A try that fails has printed a part of the list already.
+    STUBS = """\
+sleep() { :; }
+gh() {
+  echo x >> "$GITHUB_OUTPUT.tries"
+  if [ "$*" != "$CALL" ]; then echo "not the wanted call: gh $*" >&2; return 9; fi
+  if [ "$(grep -c x "$GITHUB_OUTPUT.tries")" -le "$FAILURES" ]; then echo "android-v9.9.8 draft=false"; return 1; fi
+  printf '%s' "$RELEASES"
+}
+"""
+
+    def look(self, releases: tuple[str, ...], failures: int = 0) -> tuple[int, str, str, int]:
+        """Exit code, what it prints, its outputs and the calls of `gh`, of which the first `failures` fail."""
+        step = read(os.path.join(ROOT, ANDROID)).split(LOOK_STEP, 1)[1]
+        body = re.search(r"^        run: \|\n((?:          [^\n]*\n|[ \t]*\n)+)", step, re.M)
+        self.assertIsNotNone(body, "the step has no run:")
+        with tempfile.TemporaryDirectory(prefix="release-look-") as tmp:
+            tmp = tmp.replace(os.sep, "/")
+            with open(f"{tmp}/step.sh", "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(self.STUBS + textwrap.dedent(body.group(1)))
+            for name in ("output", "output.tries"):
+                open(f"{tmp}/{name}", "w", encoding="utf-8").close()
+            env = {**os.environ, "GITHUB_OUTPUT": f"{tmp}/output", "GITHUB_REPOSITORY": "made/up", "GITHUB_SHA": "c0ffee12",
+                   "TAG": self.TAG, "CALL": self.CALL, "FAILURES": str(failures), "RELEASES": "".join(f"{r}\n" for r in releases)}
+            bash = shutil.which("bash")
+            self.assertIsNotNone(bash, "this test needs bash")
+            done = subprocess.run([bash, "--noprofile", "--norc", "-eo", "pipefail", f"{tmp}/step.sh"],
+                                  env=env, capture_output=True, text=True, encoding="utf-8", check=False)
+            return done.returncode, done.stdout + done.stderr, read(f"{tmp}/output"), len(read(f"{tmp}/output.tries").splitlines())
+
+    def test_a_draft_may_be_written(self) -> None:
+        draft, lacks = f"{self.TAG} draft=true", f"{self.TAG} {self.LACKS}"
+        for why, releases, says in (("no release at all", (), []), ("only others", self.OTHERS, []),
+                                    ("a draft", (*self.OTHERS, draft), ["notice"]), ("a draft, first", (draft, *self.OTHERS), ["notice"]),
+                                    ("a draft with the notes of another commit", (*self.OTHERS, draft, lacks), ["warning"])):
+            for failures in (0, 2):
+                with self.subTest(why, failures=failures):
+                    rc, out, output, tries = self.look(releases, failures)
+                    self.assertEqual((rc, output, tries), (0, f"draft={'true' if says else 'false'}\n", failures + 1), out)
+                    self.assertEqual(re.findall(rf"(?m)^::(\w+)::{re.escape(self.TAG)} already has a draft release.* c0ffee12", out), says, out)
+                    self.assertNotIn("::error::", out)
+
+    def test_it_stops(self) -> None:
+        draft, published = f"{self.TAG} draft=true", f"{self.TAG} draft=false"
+        done, unread = f"::error::{self.TAG} is already published", "::error::could not list the releases"
+        for why, releases, failures, message in (
+                ("published", (*self.OTHERS, published), 0, done), ("published, seen at the third try", (published,), 2, done),
+                ("published, and a draft before it", (draft, published), 0, done),
+                ("published, and a draft after it", (published, draft), 0, done),
+                ("the list cannot be read", self.OTHERS, 3, unread)):
+            with self.subTest(why):
+                rc, out, output, tries = self.look(releases, failures)
+                self.assertEqual((rc, output, tries), (1, "", min(failures + 1, 3)), out)
+                self.assertIn(message, out)
+
+    def test_what_the_filter_prints(self) -> None:
+        jq = shutil.which("jq")
+        if jq is None and not os.environ.get("CI"):
+            self.skipTest("this test needs jq")
+        self.assertIsNotNone(jq, "this test needs jq")
+        releases = [{"tag_name": tag, "draft": draft, "body": body} for tag, draft, body in (
+            ("published", False, "**Commit:** `beef3456`"), ("this-commit", True, "Edited.\n**Commit:** `c0ffee12`\n"),
+            ("another-commit", True, "Edited.\n**Commit:** `beef3456`\n"), ("no-notes", True, None))]
+        done = subprocess.run([jq, "-r", self.CALL.split(" --jq ", 1)[1]], input=json.dumps(releases),
+                              capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual(done.stdout.splitlines(), [
+            "published draft=false", "this-commit draft=true", "another-commit draft=true", f"another-commit {self.LACKS}",
+            "no-notes draft=true", f"no-notes {self.LACKS}"], done.stderr)
 
 
 class StartTest(unittest.TestCase):
