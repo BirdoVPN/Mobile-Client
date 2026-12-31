@@ -172,7 +172,6 @@ private val plans = listOf(
             PlanFeature.Plain(R.string.subscription_feature_split_tunneling),
             PlanFeature.Plain(R.string.subscription_feature_stealth),
             PlanFeature.Plain(R.string.subscription_feature_multi_hop),
-            PlanFeature.Plain(R.string.subscription_feature_port_forwarding),
             PlanFeature.Plain(R.string.subscription_feature_custom_dns),
             PlanFeature.Plain(R.string.subscription_feature_two_factor),
             PlanFeature.Plain(R.string.subscription_feature_hide_app_contents),

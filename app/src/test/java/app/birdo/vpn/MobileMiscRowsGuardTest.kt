@@ -271,13 +271,15 @@ class MobileMiscRowsGuardTest {
             "splitTunneling" to "R.string.subscription_feature_split_tunneling",
             "stealthMode" to "R.string.subscription_feature_stealth",
             "multiHop" to "R.string.subscription_feature_multi_hop",
-            "portForwarding" to "R.string.subscription_feature_port_forwarding",
             "customDns" to "R.string.subscription_feature_custom_dns",
         )
+        // Port forwarding is not sold any more (owner, 2026-12-24); the server's
+        // table may still name it, for rules that already exist.
+        assertFalse("the paywall sells port forwarding again", Regex("(?i)port.?forward").containsMatchIn(screen))
         serverTable.forEach { (plan, features) ->
             val card = screen.substringAfter("id = \"$plan\",").substringBefore("PlanInfo(")
             assertTrue("no paywall card for $plan", card.length < screen.length)
-            features.forEach { (feature, included) ->
+            (features - "portForwarding").forEach { (feature, included) ->
                 assertEquals("$plan card and $feature", included, lines.getValue(feature) in card)
             }
         }
