@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Self-test for scripts/check_release_workflow_gates.py: the release signing values (MR-2951),
 the two uploads to Apple (MR-3152), the version in the tag (MR-3159), the iOS file on a
-GitHub release (MR-3553) and the Python packages beside a store's key (MR-3605).
+GitHub release (MR-3553), the Python packages beside a store's key (MR-3605) and the jobs
+that wait for the check of the tag (MR-3310).
 
 android.yml runs only on main and on tags, so a step that hands the signing
 passwords to every later step again would look fine on a pull request. Each case
@@ -398,6 +399,48 @@ class GuardTest(unittest.TestCase):
                 self.assertIn(old, text[start:])
                 self.write(ANDROID, text[:start] + text[start:].replace(old, new, 1))
                 self.refused(message)
+
+    def test_a_job_that_does_not_wait_for_the_tag_check(self) -> None:
+        for name, waiting in (("android.yml", 5), ("ios.yml", 2), ("macos.yml", 3)):
+            rel = f".github/workflows/{name}"
+            text = read(os.path.join(ROOT, rel))
+            needs = "    needs: tag-on-main\n"
+            jobs = re.findall(rf"^  ([a-z-]+):\n(?:(?!  [a-z-]+:\n).*\n)*?{needs}", text, re.M)
+            self.assertEqual((len(jobs), text.count(needs)), (waiting, waiting), jobs)
+            parts = text.split(needs)
+            for i, job in enumerate(jobs):
+                start = needs.join(parts[:i + 1])
+                rest = needs.join(parts[i + 1:])
+                with self.subTest(rel=rel, job=job, why="no needs:"):
+                    self.write(rel, start + rest)
+                    self.refused(f"{name}: job {job} must need tag-on-main, directly or through a job it needs")
+                with self.subTest(rel=rel, job=job, why="needs: commented out"):
+                    self.write(rel, start + "    #" + needs.lstrip() + rest)
+                    self.refused(f"{name}: job {job} must need tag-on-main")
+            with self.subTest(rel=rel, why="none waits"):
+                self.write(rel, text.replace(needs, ""))
+                self.refused(f"{name}: job {jobs[0]} must need tag-on-main")
+            for key in ("extra:", "extra:  # only on Mondays", "'extra':", '"extra": &extra', "extra: {}"):
+                with self.subTest(rel=rel, why="a new job", key=key):
+                    self.write(rel, text.rstrip("\n") + f"\n\n  {key}\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n")
+                    self.refused(f"{name}: job extra must need tag-on-main")
+            with self.subTest(rel=rel, why="a new job in the last line, without a line end"):
+                self.write(rel, text.rstrip("\n") + "\n\n  extra: {}")
+                self.refused(f"{name}: job extra must need tag-on-main")
+            for condition in ("if: always()", "'if': always()", '"if": always()', "if : always()",
+                              "if: >-\n     always()", "if: ${{ !cancelled() }}", "if: success() || github.ref == 'x'", "if: >-\n      github.ref == 'x' ||\n      Always ()",
+                              "if: >-\n      github.ref == 'x' ||\n\n      failure()", "# why\n  # at two spaces\n    if: always()"):
+                extra = f"\n\n  extra:\n    needs: tag-on-main\n    {condition}\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
+                with self.subTest(rel=rel, why=condition):
+                    self.write(rel, text.rstrip("\n") + extra)
+                    self.refused(f"{name}: job extra must not run after a failed tag-on-main")
+            with self.subTest(rel=rel, why="the condition is the last line, without a line end"):
+                self.write(rel, text.rstrip("\n") + "\n\n  extra:\n    needs: tag-on-main\n    steps:\n      - run: true\n    if: always()")
+                self.refused(f"{name}: job extra must not run after a failed tag-on-main")
+            with self.subTest(rel=rel, why="a new job that waits is fine, also with a step that always runs"):
+                self.write(rel, text.rstrip("\n") + "\n\n  extra:\n    needs: [tag-on-main]\n    if: github.ref == 'x'\n    steps:\n      - run: true\n        if: always()\n")
+                self.assertEqual(self.guard()[0], 0)
+            self.write(rel, text)
 
     def in_other_files(self, step: str):
         """Put one step into a new workflow, then into a new composite action; yields the file's path."""

@@ -18,7 +18,8 @@ fails if any of these stops holding:
     the release, never on a tag, and only after that run's upload to TestFlight
     (MR-3553);
   * the three release workflows stop, in their first job, a tag that does not
-    name the version of its commit (MR-3159);
+    name the version of its commit (MR-3159), and every other job waits for that
+    job and does not run when it failed (MR-3310);
   * a workflow that can read the App Store Connect key or the Google Play key
     installs Python packages only with pip, --require-hashes and
     --only-binary=:all:, from a requirements file with a hash for each package;
@@ -114,11 +115,10 @@ def top_level(text, key):
 
 
 def jobs_of(text):
-    """{job id: block text} for the jobs: map (job ids sit at two spaces)."""
-    body = top_level(text, "jobs")
+    """{job id: block text} for the jobs: map, without the comment lines. Whatever starts at two spaces is a job."""
     out = {}
-    for m in re.finditer(r"^  ([A-Za-z0-9_-]+):\s*$(.*?)(?=^  [A-Za-z0-9_#-]|\Z)", body, re.M | re.S):
-        out[m.group(1)] = m.group(2)
+    for m in re.finditer(r"^  ([^\s:][^:\n]*):([^\n]*(?:\n.*?)?)(?=^  \S|\Z)", top_level(code(text), "jobs"), re.M | re.S):
+        out[m.group(1).strip("'\"")] = m.group(2)
     return out
 
 
@@ -190,6 +190,18 @@ for name, wanted in TAG_STEPS.items():
         fail(f"{name}: job tag-on-main must have this step, unchanged:\n{wanted}")
     if re.search(r"^    (?:if|continue-on-error):", code(gate), re.M):
         fail(f"{name}: job tag-on-main must always run and must fail the run (no job-level if: or continue-on-error:)")
+    # The stop holds only for jobs that wait for it, directly or through a job they need. GitHub skips
+    # them when it failed, unless their own if: calls a status function (always() and the others).
+    jobs = jobs_of(read(os.path.join(WF, name)))
+    waiting = {"tag-on-main"}
+    while more := {job for job in jobs if job not in waiting and waiting & set(needs_of(jobs[job]))}:
+        waiting |= more
+    for job in sorted(set(jobs) - waiting):
+        fail(f"{name}: job {job} must need tag-on-main, directly or through a job it needs")
+    for job in jobs:
+        condition = re.search(r"""^    ["']?if["']?\s*:[^\n]*(?:\n {5,}[^\n]*|\n[ \t]*(?=\n))*""", jobs[job], re.M)
+        if condition and re.search(r"\b(?:always|cancelled|failure|success)\s*\(", condition.group(0), re.I):
+            fail(f"{name}: job {job} must not run after a failed tag-on-main (a status function in its if:)")
 
 # -- No floating Python packages where a store's key is --------------------------
 # App Store Connect: MR-2102. Google Play: MR-3605.
