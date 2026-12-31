@@ -536,12 +536,12 @@ fun BirdoNavGraph(
                         // the https-only, crash-guarded opener.
                         onForgotPassword = { settingsViewModel.openUrl(PASSWORD_RESET_URL) },
                         onSsoLogin = { provider -> authViewModel.startSso(provider, context) },
-                        onCreateAnonymous = { authViewModel.registerAnonymous() },
                         isCheckingDevice = authState.isCheckingDevice,
-                        // Creating an anonymous account deliberately does NOT flip
-                        // isLoggedIn, so this route stays put and shows the minted
-                        // 24-digit ID until the user confirms saving it. It is the
-                        // account's only credential and the server returns it once.
+                        // An account number created in an earlier version and not
+                        // yet confirmed as saved: isLoggedIn is still false, so this
+                        // route stays put and shows the 24-digit ID until the user
+                        // confirms saving it. It is the account's only credential
+                        // and the server returned it once.
                         pendingAnonymousId = authState.pendingAnonymousId,
                         onAcknowledgeAnonymousId = { authViewModel.acknowledgeAnonymousId() },
                     )
