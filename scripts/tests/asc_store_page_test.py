@@ -85,6 +85,8 @@ class FakeApple:
         self.builds = {"b-ios": ("IOS", "10442", "VALID"), "b-mac": ("MAC_OS", "10442", "VALID"), "b-later": ("MAC_OS", "10443", "VALID")}
         self.images = {"i-old": {"referenceName": HIDDEN + "-old", "fileSize": 7, "state": "APPROVED", "specId": "mac"}}
         self.placements = [["p-old", "i-old", "t-mac"]]
+        # Apple's words for a place, one for each look; the last one stays. New places get after_placing.
+        self.places, self.after_placing = {"p-old": ["ACTIVE"]}, ["ASSET_PROCESSING", "ACTIVE"]
         self.bytes, self.requests, self.fail = {}, [], {}
         self.after_upload = "PREPARE_FOR_SUBMISSION"
         self.forgets_a_part = False
@@ -165,7 +167,10 @@ class FakeApple:
                 image["state"], image["specId"] = self.after_upload, "mac" if image["size"] == (2880, 1800) else "phone"
             return answer
         if last == "placements":
-            rows = [item("appAssetLibraryPlacements", p, {}, image=("appAssetLibraryImages", i)) for p, i, t in self.placements if t == parts[1]]
+            if not params.get("cursor"):  # a new look, not the next entry of the same list
+                self.now = {p: words.pop(0) if len(words) > 1 else words[0] for p, words in self.places.items()}
+            rows = [item("appAssetLibraryPlacements", p, {"state": self.now.get(p, "ACTIVE")} if self.now.get(p, "ACTIVE") else {}, image=("appAssetLibraryImages", i))
+                    for p, i, t in self.placements if t == parts[1]]
             return self.listing(params, rows, [item("appAssetLibraryImages", i, a) for i, a in self.images.items()])
         if last == "appAssetLibraryRefData":
             def size(id, w, h):
@@ -212,6 +217,7 @@ class FakeApple:
             assert self.images[links["image"]["id"]]["state"] == "PREPARE_FOR_SUBMISSION", "only a picture that is ready is shown"
             id = "p-%d" % len(self.requests)
             self.placements.insert(0, [id, links["image"]["id"], links["appStoreVersionLocalization"]["id"]])
+            self.places[id] = list(self.after_placing)
             return {"data": item(parts[0], id, {})}
         if parts == ["appAssetLibraryPlacementOrderingRequests"]:
             order = [p["id"] for p in links["orderedPlacements"]]
@@ -271,7 +277,7 @@ class TheGoodWay(Case):
         self.assertEqual((code, self.apple.writes), (0, []))
         for line in (r"version 1\.4\.42, PREPARE_FOR_SUBMISSION, can be changed", r"DIFFERENT  description\.txt: .*\n    ours: First line\.\n    ours: Second",
                      "2 lines of ours are not there, 1 lines there are not ours", r"DIFFERENT  review-notes\.txt\n", r"SAME       name\.txt",
-                     r"DIFFERENT  build: the page has none, wanted is 10442", "DIFFERENT  pictures: the page has 1, ours are 01-connect.png 2880x1800",
+                     r"DIFFERENT  build: the page has none, wanted is 10442", r"DIFFERENT  pictures: the page has 1 \(library APPROVED, place ACTIVE\), ours are 01-connect\.png 2880x1800",
                      "DIFFERENT  release type", "DIFFERENT  privacy link", "support link: set", "older picture list for the Mac: exists",
                      "App Privacy answers, the age rating and the subscriptions", "Nothing was submitted or released"):
             self.assertRegex(log, line)
@@ -300,6 +306,98 @@ class TheGoodWay(Case):
             code, log = self.run_script("apply")
             self.assertEqual((code, self.apple.placements), (1, [["p-old", "i-old", "t-mac"]]))
             self.assertRegex(log, why)
+
+    def placed(self):
+        return [self.apple.images[i]["fileName"][4:] if "fileName" in self.apple.images[i] else "old" for _, i, _ in self.apple.placements]
+
+    def test_every_word_for_a_finished_place_is_taken(self):
+        for word in ("ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW", "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"):
+            self.apple = FakeApple()
+            self.apple.places["p-old"], self.apple.after_placing = [word], ["PENDING", "ASSET_PROCESSING", word]
+            code, log = self.run_script("apply")
+            self.assertEqual((code, self.placed()), (0, list(SHOTS)), log)
+
+    def test_any_other_word_for_a_new_place_ends_it_and_leaves_one_picture_more(self):
+        for word in ("FAILED", "INVALID", "INACTIVE", "PARENT_SOMETHING_NEW", "SOMETHING_NEW", None):
+            self.apple = FakeApple()
+            self.apple.after_placing = ["ASSET_PROCESSING", word]
+            code, log = self.run_script("apply")
+            self.assertEqual((code, sorted(self.placed())), (1, ["01-connect.png", "old"]), log)
+            self.assertIn('Apple says neither "finished" nor "wait" of the new picture 01-connect.png, and no old one was removed. It may stand '
+                          'beside the old ones now: library PREPARE_FOR_SUBMISSION, place %s\n' % (word or "NO STATE"), log)
+            # The next run goes on with the one that stands there.
+            for words in self.apple.places.values():
+                words[:] = ["ACTIVE"]
+            self.apple.after_placing = ["ACTIVE"]
+            self.apple.requests.clear()
+            code, log = self.run_script("apply")
+            self.assertEqual((code, self.placed(), self.apple.writes.count(("POST", "appAssetLibraryPlacements"))), (0, list(SHOTS), 2), log)
+            self.assertNotIn(("POST", "appAssetLibraryImages"), self.apple.writes)
+
+    def test_a_word_for_the_old_pictures_that_is_not_clear_ends_it_before_the_first_picture(self):
+        for word, why in (("INACTIVE", "neither \"finished\" nor \"wait\""), (None, "place NO STATE"), ("PENDING", "after 5 minutes, and no picture was touched")):
+            self.apple = FakeApple()
+            self.apple.places["p-old"] = [word]
+            code, log = self.run_script("apply")
+            self.assertEqual((code, self.placed(), self.apple.bytes), (1, ["old"], {}), log)
+            self.assertIn(why, log)
+            self.assertIn("no picture was touched", log)
+
+    def test_the_second_new_picture_waits_for_the_first(self):
+        seen, real = [], self.apple.on_POST
+
+        def on_POST(parts, params, payload):
+            if parts == ["appAssetLibraryPlacements"]:
+                seen.append([self.apple.now.get(p) for p, i, _ in self.apple.placements if i != "i-old"])
+            return real(parts, params, payload)
+        self.apple.on_POST = on_POST
+        self.assertEqual(self.run_script("apply")[0], 0)
+        self.assertEqual(seen, [[], ["ACTIVE"], ["ACTIVE", "ACTIVE"]])
+
+    def test_a_new_picture_that_fails_while_the_next_ones_are_waited_for_keeps_the_old_one(self):
+        real = self.apple.on_POST
+        self.apple.after_placing = ["ACTIVE"]
+
+        def on_POST(parts, params, payload):
+            answer = real(parts, params, payload)
+            if parts == ["appAssetLibraryPlacements"] and len(self.apple.placements) == 2:
+                self.apple.places[answer["data"]["id"]] = ["ACTIVE", "FAILED"]
+            return answer
+        self.apple.on_POST = on_POST
+        code, log = self.run_script("apply")
+        self.assertEqual((code, sorted(self.placed())), (1, sorted(SHOTS) + ["old"]), log)
+        self.assertIn("not all new pictures stand on the page and are finished, so no old one was removed", log)
+
+    def test_the_library_has_to_be_finished_too(self):
+        self.apple.images["i-old"]["state"] = "FAILED"
+        code, log = self.run_script("apply")
+        self.assertEqual((code, self.placed(), self.apple.bytes), (1, ["old"], {}), log)
+        self.assertIn("library FAILED, place ACTIVE", log)
+
+    def test_no_second_one_is_laid_beside_a_new_picture_that_stands_there(self):
+        self.apple.after_placing = ["FAILED"]
+        self.run_script("apply")
+        self.apple.images["i-1"]["state"] = "REJECTED"
+        self.apple.requests.clear()
+        code, log = self.run_script("apply")
+        self.assertEqual((code, sorted(self.placed())), (1, ["01-connect.png", "old"]), log)
+        self.assertIn("01-connect.png: is in Apple's library already", log)
+        self.assertIn("Apple could not use 01-connect.png: REJECTED", log)
+
+    def test_the_next_run_goes_on_beside_one_of_ours_that_is_not_finished(self):
+        self.apple.after_placing = ["FAILED"]
+        self.run_script("apply")
+        code, log = self.run_script("apply")
+        self.assertEqual((code, sorted(self.placed())), (1, ["01-connect.png", "old"]), log)
+        self.assertIn("of the new picture 01-connect.png, and no old one was removed", log)
+
+    def test_read_back_is_red_while_a_picture_is_not_finished(self):
+        self.run_script("apply")
+        place = self.apple.placements[1][0]
+        for word in ("PENDING", "FAILED"):
+            self.apple.places[place] = [word]
+            log = self.run_script("read-back")[1]
+            self.assertRegex(log, r"DIFFERENT  pictures: the page has 3 \(.*place %s" % word)
 
     def test_a_picture_that_apple_could_not_use_is_sent_again(self):
         self.apple.after_upload = "FAILED"
