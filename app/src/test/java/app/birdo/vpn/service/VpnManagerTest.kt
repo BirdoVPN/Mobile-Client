@@ -5487,6 +5487,94 @@ class VpnManagerTest {
         quiesce()
     }
 
+    /** Connected, and a settings change's request, which gets [answer], is out. */
+    private suspend fun TestScope.settingsChangeIsOut(
+        killSwitch: Boolean = true,
+        answer: CompletableDeferred<ApiResult<ConnectResponse>> = CompletableDeferred(),
+    ) {
+        mockkStatic(android.widget.Toast::class)
+        every { android.widget.Toast.makeText(any(), any<CharSequence>(), any()) } returns mockk(relaxed = true)
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        every { prefs.killSwitchEnabled } returns killSwitch
+        every { BirdoVpnService.killSwitchActive } answers { BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions }
+        connectAndEstablish()
+        coEvery {
+            repository.connectVpn(
+                serverNodeId = any(), deviceName = any(), stealthMode = any(), fallbackReason = any(),
+                quantumProtection = any(), pqClientPublicKey = any(), integrityToken = any(),
+                dnsFiltering = any(), rebuildOf = "key-123",
+            )
+        } coAnswers { answer.await() }
+        advanceTimeBy(50_000)
+        vpnManager.requestSettingsReapply()
+        advanceTimeBy(1_500)
+        assertTrue("the change's request is out", vpnManager.dialInFlight())
+    }
+
+    /** The next check-in says it. That is no Disconnect: the re-dial goes on, with the kill switch behind its block. */
+    private suspend fun TestScope.droppedDuringASettingsChange(killSwitch: Boolean) {
+        settingsChangeIsOut(killSwitch)
+        beatsAnswer(valid = false, reason = "reaped")
+        advanceTimeBy(30_000)
+
+        assertEquals("$dispatchedActions", killSwitch, BirdoVpnService.ACTION_KILL_SWITCH_BLOCK in dispatchedActions)
+        assertFalse("$dispatchedActions", BirdoVpnService.ACTION_STOP in dispatchedActions)
+        assertFalse("$dispatchedActions", BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+        verify(exactly = 0) { prefs.sessionShouldBeUp = false }
+        coVerify(exactly = 2) { repository.connectVpn("srv-1", any()) }
+    }
+
+    @Test
+    fun `a session the server drops during a settings change is re-dialled behind the block`() = sessionTest {
+        droppedDuringASettingsChange(killSwitch = true)
+    }
+
+    @Test
+    fun `a session the server drops during a settings change is re-dialled without the kill switch too`() = sessionTest {
+        droppedDuringASettingsChange(killSwitch = false)
+    }
+
+    /** Nothing may re-dial that route, so nobody wants the session up any more. That is no Disconnect either. */
+    @Test
+    fun `a Multi-Hop route that goes offline during a settings change keeps the block held`() = sessionTest {
+        mockkStatic(android.widget.Toast::class)
+        every { android.widget.Toast.makeText(any(), any<CharSequence>(), any()) } returns mockk(relaxed = true)
+        vpnManager.ioDispatcher = StandardTestDispatcher(testScheduler)
+        multiHopDialled()
+        serviceEmits(VpnState.Connected)
+        runCurrent()
+        coEvery {
+            repository.connectMultiHop(
+                entryNodeId = any(), exitNodeId = any(), deviceName = any(), stealthMode = any(),
+                fallbackReason = any(), quantumProtection = any(), pqClientPublicKey = any(),
+                integrityToken = any(), dnsFiltering = any(), rebuildOf = "mh-key",
+            )
+        } coAnswers { awaitCancellation() }
+        advanceTimeBy(50_000)
+        vpnManager.requestSettingsReapply()
+        advanceTimeBy(1_500)
+        assertTrue("the change's request is out", vpnManager.dialInFlight())
+
+        upThenServerGoesOffline(killSwitch = true)
+
+        assertFalse("$dispatchedActions", BirdoVpnService.ACTION_STOP in dispatchedActions)
+        assertFalse("$dispatchedActions", BirdoVpnService.ACTION_RELEASE_BLOCK in dispatchedActions)
+        assertEquals(SessionCopy.MULTI_HOP_ROUTE_OFFLINE, (vpnManager.state.value as? VpnState.Error)?.message)
+    }
+
+    @Test
+    fun `a Disconnect during a settings change undoes what its request still brings`() = runTest {
+        val answer = CompletableDeferred<ApiResult<ConnectResponse>>()
+        settingsChangeIsOut(answer = answer)
+
+        vpnManager.disconnect()
+        val sent = dispatchedActions.size
+        answer.complete(ApiResult.Success(rebuiltConfig()))
+        advanceTimeBy(60_000)
+
+        assertEquals(listOf(BirdoVpnService.ACTION_STOP), dispatchedActions.drop(sent))
+    }
+
     @Test
     fun `overlapping rebuilds keep the hold with the newer one`() = runTest {
         connectAndEstablish()
