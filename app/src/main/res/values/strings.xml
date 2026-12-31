@@ -523,6 +523,8 @@
     <!-- P1-011: the iOS name. The feature covers the screen and guards
          nothing else; never describe it as protection. -->
     <string name="settings_hide_app_contents">Hide App Contents</string>
+    <!-- A state, shown under that row only while the phone has no PIN, pattern or password. -->
+    <string name="settings_hide_app_contents_no_lock">No screen lock on this device, so the app opens without asking.</string>
     <string name="settings_dns_invalid">Enter a valid IP address</string>
     <!-- Shown once after a reset, wherever the app opens. It names every setting SettingsHmac.resetToSafeDefaults changes that a user can see (MR-1007). -->
     <string name="settings_reset_title">Your VPN settings were reset</string>

@@ -10,7 +10,6 @@ import android.util.Log
 import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.edit
 import androidx.fragment.app.FragmentActivity
@@ -46,6 +45,7 @@ import app.birdo.vpn.service.VpnState
 import app.birdo.vpn.service.isConnectingPhase
 import app.birdo.vpn.ui.AppCoverPolicy
 import app.birdo.vpn.ui.LaunchLinks
+import app.birdo.vpn.ui.ScreenLockQuestion
 import app.birdo.vpn.ui.components.AppCoverHost
 import app.birdo.vpn.ui.components.BirdoAlertDialog
 import app.birdo.vpn.ui.components.SettingsResetDialog
@@ -114,6 +114,9 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* we don't need to handle denial — notifications just won't show */ }
 
+    /** Android 10 asks here before the cover comes off, later versions in [promptBiometric]. */
+    private val screenLock = ScreenLockQuestion(this) { isLocked.value = false }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -144,6 +147,7 @@ class MainActivity : FragmentActivity() {
             savedCovered = savedInstanceState?.takeIf { it.containsKey(STATE_COVERED) }
                 ?.getBoolean(STATE_COVERED),
         )
+        screenLock.onCreate(savedInstanceState)
 
         setContent {
             val themeMode by appPreferences.themeModeFlow.collectAsState(initial = appPreferences.themeMode)
@@ -213,6 +217,7 @@ class MainActivity : FragmentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(STATE_COVERED, isLocked.value)
+        screenLock.save(outState)
         links.save(outState)
     }
 
@@ -333,7 +338,12 @@ class MainActivity : FragmentActivity() {
         // stats fast (1s) while the user is watching; it drops to a slow (8s)
         // cadence in the background to cut wg-go getConfig JNI reads / CPU wakeups.
         BirdoVpnService.uiForeground = true
-        if (appPreferences.biometricLockEnabled && isLocked.value) {
+        screenLock.onResume()
+        if (AppCoverPolicy.asksOnResume(
+                covered = appPreferences.biometricLockEnabled && isLocked.value,
+                askedSinceCovered = screenLock.askedSinceCovered,
+            )
+        ) {
             promptBiometric()
         }
         // Reconcile Play purchases made or approved elsewhere while the process
@@ -357,11 +367,12 @@ class MainActivity : FragmentActivity() {
         // it asks again. See AppCoverPolicy for the two exceptions.
         if (AppCoverPolicy.coverOnStop(
                 enabled = appPreferences.biometricLockEnabled,
-                authenticating = isAuthenticating,
+                authenticating = isAuthenticating || screenLock.isUp,
                 changingConfigurations = isChangingConfigurations,
             )
         ) {
             isLocked.value = true
+            screenLock.onCovered()
         }
     }
 
@@ -378,37 +389,29 @@ class MainActivity : FragmentActivity() {
      *   hooked callback, which needs root/instrumentation on the device — where
      *   the encrypted store is readable anyway, so the extra binding buys
      *   nothing against that attacker.
-     * - It would also cost the fail-open behaviour below (no enrolled
-     *   credential → unlock, so nobody is locked out of their own VPN), and on
-     *   API 29 (minSdk) BiometricPrompt refuses CryptoObject together with
-     *   DEVICE_CREDENTIAL, so it would need an API branch and a device test.
+     * - It would also need a key that a phone with no screen lock cannot make
+     *   (there the cover opens unasked, so nobody is locked out of their own
+     *   VPN), and Android 10 (minSdk) does not ask with this prompt.
      *
      * If the lock ever has to guard a secret rather than the screen, the change
      * is: auth-required Keystore key, decrypt a stored nonce in
      * [onAuthenticationSucceeded] via `result.cryptoObject`, DEVICE_CREDENTIAL
      * only on API 30+.
+     *
+     * What takes the cover off is in [AppCoverPolicy]: the prompt, on Android
+     * 10 the phone's own screen ([ScreenLockQuestion]), or a phone with no
+     * screen lock. Every other answer leaves it up with its Unlock button.
      */
     private fun promptBiometric() {
-        val biometricManager = BiometricManager.from(this)
-        val canAuth = biometricManager.canAuthenticate(
-            BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        )
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            // Device has no biometric/credential — unlock anyway
+        if (AppCoverPolicy.opensUnasked(AppCoverPolicy.hasScreenLock(this))) {
             isAuthenticating = false
             isLocked.value = false
             return
         }
-
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(getString(R.string.app_cover_prompt_title))
-            .setSubtitle(getString(R.string.app_cover_prompt_subtitle))
-            .setAllowedAuthenticators(
-                BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL
-            )
-            .build()
+        if (!AppCoverPolicy.usesPrompt(Build.VERSION.SDK_INT)) {
+            screenLock.ask()
+            return
+        }
 
         val executor = ContextCompat.getMainExecutor(this)
         val callback = object : BiometricPrompt.AuthenticationCallback() {
@@ -419,36 +422,15 @@ class MainActivity : FragmentActivity() {
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
                 isAuthenticating = false
-                when (errorCode) {
-                    // User cancelled or pressed the negative button — stay locked.
-                    // The BiometricLockScreen stays up with an "Unlock" button, and
-                    // the app content remains hidden until they authenticate.
-                    BiometricPrompt.ERROR_USER_CANCELED,
-                    BiometricPrompt.ERROR_NEGATIVE_BUTTON,
-                    BiometricPrompt.ERROR_CANCELED -> {
-                        // Stay locked (isLocked remains true → lock screen shown).
-                    }
-                    // Hardware can't satisfy the request (no enrolled credential,
-                    // sensor unavailable/not present). Mirror the canAuthenticate()
-                    // fallback above and unlock so the user isn't locked out forever.
-                    BiometricPrompt.ERROR_HW_UNAVAILABLE,
-                    BiometricPrompt.ERROR_HW_NOT_PRESENT,
-                    BiometricPrompt.ERROR_NO_BIOMETRICS,
-                    BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL -> {
-                        Log.w("BirdoSecurity", "Biometric unavailable ($errorCode: $errString) — unlocking")
-                        isLocked.value = false
-                    }
-                    // Lockout, timeout, and other transient errors: keep locked but
-                    // surface the reason so the user knows to retry.
-                    else -> {
-                        Log.w("BirdoSecurity", "Biometric auth error ($errorCode: $errString)")
-                    }
+                Log.w("BirdoSecurity", "Biometric auth error ($errorCode: $errString)")
+                if (AppCoverPolicy.opensAfterError(errorCode, AppCoverPolicy.hasScreenLock(this@MainActivity))) {
+                    isLocked.value = false
                 }
             }
         }
 
         isAuthenticating = true
-        BiometricPrompt(this, executor, callback).authenticate(promptInfo)
+        BiometricPrompt(this, executor, callback).authenticate(AppCoverPolicy.promptInfo(this))
     }
 
     /**
