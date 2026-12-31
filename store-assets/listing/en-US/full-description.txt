@@ -17,14 +17,14 @@ PROTECTION
 EVERYDAY USE
 • Split tunnelling: choose which apps use the VPN and which go direct.
 • Quick Settings tile and home-screen widget for one-tap connect.
-• Biometric lock: require your fingerprint or face to open the app.
+• Hide App Contents: asks for your fingerprint, face or screen lock when you open the app (Android 11 or later).
 • Local network sharing, and a custom WireGuard MTU.
-• Custom DNS servers on every plan, and port forwarding (Sovereign).
+• Custom DNS servers on every plan.
 
 PLANS
-• Recon (free): 1 device, 50 GB of data a month, core server locations.
-• Operative: 3 devices, unlimited data, all server locations, stealth mode.
-• Sovereign: 5 devices, plus multi-hop and port forwarding.
+• Recon (free): 1 device at a time, 50 GB of data a month, core server locations.
+• Operative: up to 3 devices at the same time, unlimited data (fair use applies; some ports are blocked, see our Terms), all server locations, stealth mode.
+• Sovereign: up to 5 devices at the same time, plus multi-hop.
 Subscriptions bought in the app are billed by Google Play in your local currency. Manage or cancel them in the Play Store: deleting your BirdoVPN account does not cancel a Google Play subscription.
 
 OPEN ABOUT WHAT WE ARE
