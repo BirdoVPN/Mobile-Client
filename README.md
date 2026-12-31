@@ -113,7 +113,9 @@ Compiled to:
   or the lookup fails. The lookups made to connect and to reconnect happen
   before Stealth is active, and on a network that blocks DNS-over-HTTPS they
   still use the network's resolver.
-- **Biometric Lock** -- Fingerprint / Face ID app lock
+- **App lock** -- asks for your fingerprint, face or screen lock when you open
+  the app. Off until you turn it on: "Hide App Contents" on Android 11 or
+  later, "App Lock" on iPhone, iPad and Mac
 - **Quick Settings Tile** -- Toggle VPN from the notification shade (Android)
 - **Home Screen Widget** -- Glanceable status with one-tap connect (Android,
   Glance)

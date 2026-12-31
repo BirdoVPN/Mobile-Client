@@ -66,7 +66,6 @@ Description: |-
     from another, so sites see the exit server's address. It is not onion
     routing: the entry server can see your IP address and the destinations
     you connect to
-  * Accounts can be created without an email address
 
   Crash reporting: the app sends no crash or error reports.
 

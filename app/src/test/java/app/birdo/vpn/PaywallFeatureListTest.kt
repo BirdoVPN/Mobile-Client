@@ -112,7 +112,7 @@ class PaywallFeatureListTest {
     @Test
     fun `the store texts state the 50 GB free cap`() {
         val listing = source("store-assets/listing/en-US/full-description.txt")
-        assertTrue(listing.contains("• Recon (free): 1 device, 50 GB of data a month"))
+        assertTrue(listing.contains("• Recon (free): 1 device at a time, 50 GB of data a month"))
         val asc = source(".github/scripts/asc_metadata.py")
         assertTrue(asc.contains("to enforce the free plan's 50 GB"))
         val tenGb = Regex("""\b10\s?GB\b""")
@@ -150,8 +150,14 @@ class PaywallFeatureListTest {
     @Test
     fun `the store texts state the connection limit a new buyer gets`() {
         val listing = source("store-assets/listing/en-US/full-description.txt")
-        assertTrue(listing.contains("• Operative: 3 devices,"))
-        assertTrue(listing.contains("• Sovereign: 5 devices,"))
+        // MR-2169 (owner, 2026-11-13): "unlimited" never stands without its limits.
+        assertTrue(
+            listing.contains(
+                "• Operative: up to 3 devices at the same time, unlimited data " +
+                    "(fair use applies; some ports are blocked, see our Terms),",
+            ),
+        )
+        assertTrue(listing.contains("• Sovereign: up to 5 devices at the same time,"))
         val storekit = source("iosApp/BirdoVPN.storekit").lines().filter { "device connections" in it }
         assertEquals("the StoreKit paid products that state a limit", 4, storekit.size)
         storekit.forEach { line ->
