@@ -1,5 +1,6 @@
 package app.birdo.vpn.ui
 
+import androidx.biometric.BiometricPrompt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,6 +30,51 @@ class LaunchPolicyTest {
         assertFalse(AppCoverPolicy.coverOnStop(enabled = true, authenticating = true, changingConfigurations = false))
         assertFalse(AppCoverPolicy.coverOnStop(enabled = true, authenticating = false, changingConfigurations = true))
         assertFalse(AppCoverPolicy.coverOnStop(enabled = false, authenticating = false, changingConfigurations = false))
+    }
+
+    @Test
+    fun `Android 10 asks on the phone's own screen, later versions with the prompt`() {
+        assertFalse(AppCoverPolicy.usesPrompt(sdkInt = 29))
+        (30..37).forEach { assertTrue("API $it", AppCoverPolicy.usesPrompt(sdkInt = it)) }
+    }
+
+    @Test
+    fun `the cover comes off unasked only on a phone with no screen lock`() {
+        assertTrue(AppCoverPolicy.opensUnasked(hasScreenLock = false))
+        assertFalse(AppCoverPolicy.opensUnasked(hasScreenLock = true))
+    }
+
+    /** Every error the library defines, read from the library, so a new one is here too. */
+    @Test
+    fun `no error of the prompt takes the cover off a phone with a screen lock`() {
+        val codes = BiometricPrompt::class.java.fields
+            .filter { it.name.startsWith("ERROR_") && it.type == Int::class.javaPrimitiveType }
+            .associate { it.name to it.getInt(null) }
+        assertTrue("the library's error codes were not found: $codes", codes.values.containsAll((1..5) + (7..15)))
+
+        codes.forEach { (name, code) ->
+            assertFalse("$name took the cover off", AppCoverPolicy.opensAfterError(code, hasScreenLock = true))
+            // Without one there is nothing to ask for, and the phone says so with this code.
+            assertEquals(
+                name,
+                code == BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL,
+                AppCoverPolicy.opensAfterError(code, hasScreenLock = false),
+            )
+        }
+        // A phone maker's own codes, and none at all.
+        listOf(-1, 0, 6, 16, 1000, 1001).forEach {
+            assertFalse("code $it", AppCoverPolicy.opensAfterError(it, hasScreenLock = true))
+            assertFalse("code $it", AppCoverPolicy.opensAfterError(it, hasScreenLock = false))
+        }
+    }
+
+    @Test
+    fun `coming back asks once each time the cover goes up, and never without a cover`() {
+        assertTrue(AppCoverPolicy.asksOnResume(covered = true, askedSinceCovered = false))
+        // The phone's own screen closed, which resumes the activity: the Unlock button is next.
+        assertFalse(AppCoverPolicy.asksOnResume(covered = true, askedSinceCovered = true))
+        assertFalse(AppCoverPolicy.asksOnResume(covered = false, askedSinceCovered = false))
+        assertFalse(AppCoverPolicy.asksOnResume(covered = false, askedSinceCovered = true))
     }
 
     /** MR-937: the cover is in the app's own window, which still gets the keyboard. */
