@@ -3606,8 +3606,13 @@ class VpnManager @Inject constructor(
             }
 
             // A user Disconnect landed during the rebuild → honour it: undo the
-            // reconnect the API may have already kicked off.
-            if (reapplyAbortGeneration != startGen) return abortReapply()
+            // reconnect the API may have already kicked off. It leaves a session
+            // without an owner. One that the server dropped keeps its owner, also
+            // when nothing may re-dial it: it is the supervisor's, with its block.
+            if (reapplyAbortGeneration != startGen) {
+                if (session.owner == ReconnectPolicy.Owner.NONE) abortReapply()
+                return
+            }
 
             // Fail-open user must not be left blocked: if the rebuild didn't come
             // up, release the forced block (clean disconnect). Fail-closed users
@@ -3925,7 +3930,8 @@ class VpnManager @Inject constructor(
      * the Error, and the re-dial's own teardown replaces the dead tunnel.
      */
     private suspend fun sessionDeadTeardown(reason: String, kind: FailureKind) {
-        // Win over any in-flight settings-reapply blip, exactly as [disconnect].
+        // Win over any in-flight settings-reapply blip, as [disconnect] does,
+        // but the session keeps its owner: its recovery is the supervisor's.
         reapplyAbortGeneration++
         reapplyInProgress = false
         cancelRecovery()
