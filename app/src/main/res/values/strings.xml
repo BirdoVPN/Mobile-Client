@@ -675,7 +675,6 @@
     <string name="subscription_feature_split_tunneling">Split Tunneling</string>
     <string name="subscription_feature_stealth">Stealth Mode</string>
     <string name="subscription_feature_multi_hop">Multi-Hop routing</string>
-    <string name="subscription_feature_port_forwarding">Port Forwarding</string>
     <string name="subscription_feature_custom_dns">Custom DNS Servers</string>
     <string name="subscription_feature_two_factor">2FA / TOTP</string>
     <string name="subscription_feature_hide_app_contents">Hide App Contents</string>
