@@ -94,8 +94,7 @@ fun LoginScreen(
     onForgotPassword: () -> Unit = {},
     onLoginAnonymous: (anonymousId: String, password: String?) -> Unit = { _, _ -> },
     onSsoLogin: (provider: String) -> Unit = {},
-    onCreateAnonymous: () -> Unit = {},
-    /** The sign-up proof-of-work is running (MR-2152): one status line under the create link. */
+    /** The proof-of-work is running (MR-2152): the sign-in button says so. */
     isCheckingDevice: Boolean = false,
     /** Non-null right after an in-app anonymous account was created: the minted
      *  24-digit ID, shown once and blocking until acknowledged. */
@@ -735,36 +734,6 @@ fun LoginScreen(
                         Text(stringResource(R.string.login_anonymous_submit), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                     }
                 }
-
-                Spacer(Modifier.height(14.dp))
-
-                // Create a brand-new anonymous account in-app (no email, no SSO).
-                Text(
-                    text = stringResource(R.string.login_anonymous_create),
-                    fontSize = 13.sp,
-                    color = Color.White,
-                    fontWeight = FontWeight.Medium,
-                    textDecoration = TextDecoration.Underline,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .minimumInteractiveComponentSize()
-                        .clickable(enabled = !isLoading, role = Role.Button) {
-                            focusManager.clearFocus()
-                            onClearError()
-                            onCreateAnonymous()
-                        }
-                        .testTag(TestTags.LOGIN_ANONYMOUS_CREATE),
-                )
-                if (isCheckingDevice) {
-                    Text(
-                        text = stringResource(R.string.login_checking_device),
-                        fontSize = 12.sp,
-                        color = BirdoWhite40,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                    )
-                }
             }
             AuthTab.Sso -> {
             // ── Continue with Google / GitHub (native SSO, no password) ──
@@ -874,14 +843,14 @@ fun LoginScreen(
             Spacer(Modifier.height(20.dp))
 
             // ── Sign up link ──
-            // "Sign up" switches to the Anonymous tab, whose first offer is
-            // "Create a new anonymous account", as iOS does (A2-043). It used to
-            // open https://birdo.app/login: a SIGN-IN page behind a "Sign up"
+            // "Sign up" switches to the SSO tab: the first sign-in with Google,
+            // GitHub or Apple makes the account (A2-043). It used to open
+            // https://birdo.app/login: a SIGN-IN page behind a "Sign up"
             // label, through an unguarded startActivity that crashed on a device
-            // with no browser. Hidden on the Anonymous tab, where it would point
-            // at itself.
+            // with no browser. Hidden on the SSO tab, where it would point at
+            // itself.
             AnimatedVisibility(
-                visible = visible && activeTab != AuthTab.Anonymous,
+                visible = visible && activeTab != AuthTab.Sso,
                 enter = fadeIn(animationSpec = tween(BirdoMotion.Slow, delayMillis = 350, easing = BirdoMotion.Decel)),
             ) {
                 Row(
@@ -904,7 +873,7 @@ fun LoginScreen(
                         textDecoration = TextDecoration.Underline,
                         modifier = Modifier
                             .clickable(role = Role.Button) {
-                                activeTab = AuthTab.Anonymous
+                                activeTab = AuthTab.Sso
                                 onClearError()
                             }
                             .padding(vertical = 12.dp, horizontal = 4.dp)

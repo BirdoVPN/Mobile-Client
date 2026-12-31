@@ -28,9 +28,8 @@
     <string name="login_tab_email">Email</string>
     <string name="login_tab_anonymous">Anonymous</string>
     <string name="login_tab_sso">SSO</string>
-    <string name="login_sso_tab_caption">Sign in with your Google, GitHub or Apple account</string>
+    <string name="login_sso_tab_caption">Sign in or sign up with your Google, GitHub or Apple account</string>
     <string name="login_anonymous_caption_inline">Enter the 24-digit number of your anonymous account</string>
-    <string name="login_anonymous_create">Create a new anonymous account</string>
 
     <string name="login_anonymous_id_label">Account number</string>
     <string name="login_anonymous_id_placeholder">XXXX XXXX XXXX XXXX XXXX XXXX</string>

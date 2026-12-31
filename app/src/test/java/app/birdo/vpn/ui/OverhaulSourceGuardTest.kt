@@ -3,6 +3,7 @@ package app.birdo.vpn.ui
 import app.birdo.vpn.data.auth.SsoLaunch
 import app.birdo.vpn.data.auth.ssoLaunchFor
 import app.birdo.vpn.testing.KotlinSource
+import app.birdo.vpn.testing.StringsXml
 import app.birdo.vpn.utils.anonymousAccountNumber
 import app.birdo.vpn.utils.isAnonymousAccountEmail
 import org.junit.Assert.assertEquals
@@ -149,9 +150,52 @@ class OverhaulSourceGuardTest {
     // ── A2-043 ───────────────────────────────────────────────────────────
 
     @Test
-    fun `sign up no longer opens the web sign-in page`() {
+    fun `sign up opens the tab with Google, GitHub and Apple`() {
+        // Not the web's sign-in page, which it once opened.
         assertFalse(source("$main/ui/navigation/BirdoNavGraph.kt").contains("https://birdo.app/login"))
-        assertTrue(source("$main/ui/screen/LoginScreen.kt").contains("activeTab = AuthTab.Anonymous"))
+        val row = source("$main/ui/screen/LoginScreen.kt")
+            .substringAfter("// ── Sign up link ──", "")
+            .substringBefore(".testTag(TestTags.LOGIN_SIGN_UP)", "")
+        assertTrue("the Sign up row is gone", row.contains("stringResource(R.string.login_sign_up)"))
+        assertTrue("Sign up no longer opens the SSO tab", Regex("""activeTab = AuthTab\.Sso\s""").containsMatchIn(row))
+        assertTrue(
+            "Sign up is missing on a tab other than the one it opens",
+            row.contains("visible = visible && activeTab != AuthTab.Sso,"),
+        )
+        assertTrue(
+            "the SSO tab does not say that it signs up too",
+            StringsXml.text("login_sso_tab_caption").contains("sign up"),
+        )
+    }
+
+    @Test
+    fun `no screen creates a number account, and the number tab still signs in`() {
+        val screens = File(repoRoot, "$main/ui").walkTopDown()
+            .filter { it.extension == "kt" && it.parentFile.name != "viewmodel" }
+            .toList()
+        assertTrue("the scan misses the sign-in screen", screens.any { it.name == "LoginScreen.kt" })
+        assertEquals(
+            "a screen creates a number account again",
+            emptyList<String>(),
+            screens.filter { "registerAnonymous" in it.readText() }.map { it.name },
+        )
+        val login = source("$main/ui/screen/LoginScreen.kt")
+        assertTrue(login.contains(".testTag(TestTags.LOGIN_TAB_ANONYMOUS)"))
+        assertTrue(login.contains(".testTag(TestTags.LOGIN_ANONYMOUS_SUBMIT)"))
+        assertTrue(login.contains("onLoginAnonymous(anonId, anonPassword.takeIf { it.isNotBlank() })"))
+    }
+
+    @Test
+    fun `a number that was not confirmed as saved before the update is still shown`() {
+        // AuthViewModelTest covers the other half: the number comes back from
+        // the store when the app starts.
+        val login = source("$main/ui/screen/LoginScreen.kt")
+        assertTrue(
+            Regex("""if \(pendingAnonymousId != null\) \{\s+AnonymousIdSavedDialog\(""").containsMatchIn(login),
+        )
+        val graph = source("$main/ui/navigation/BirdoNavGraph.kt")
+        assertTrue(graph.contains("pendingAnonymousId = authState.pendingAnonymousId,"))
+        assertTrue(graph.contains("onAcknowledgeAnonymousId = { authViewModel.acknowledgeAnonymousId() },"))
     }
 
     // ── A2-045 ───────────────────────────────────────────────────────────
