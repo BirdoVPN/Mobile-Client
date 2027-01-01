@@ -146,10 +146,11 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
     /// never on QuickSelect's guess, in its own beat as for a hand-off.
     func testAColdHostNeverDialsAGuessedRoute() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        XCTAssertTrue(vm.contains("keptRoute = UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)"),
+        XCTAssertTrue(vm.contains("keptRoute = activeKeyId.flatMap { storedRoute(for: $0) }"),
                       "a cold start does not load the kept route")
-        XCTAssertTrue(vm.contains("let restoredKeyId = activeKeyId")
-                      && vm.contains(".flatMap { $0.keyId == restoredKeyId ? $0 : nil }"),
+        let stored = slice(vm, from: "private func storedRoute(for keyId: String) -> HeartbeatRoute? {", to: "\n    }\n")
+        XCTAssertTrue(stored.contains("UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)")
+                      && stored.contains("route.keyId == keyId else { return nil }"),
                       "another session's route is used")
         let setKey = slice(vm, from: "private func setActiveKeyId(_ keyId: String?) {", to: "\n    }\n")
         XCTAssertTrue(setKey.contains("routeKeyId = keyId"))

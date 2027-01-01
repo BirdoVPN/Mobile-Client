@@ -454,7 +454,7 @@ final class HeldTunnelTests: XCTestCase {
     func testTheExtensionWatchesTheTunnelItHolds() throws {
         let provider = try code("PacketTunnel/PacketTunnelProvider.swift")
         let failure = slice(provider, from: "private func handleDataPlaneFailure(", to: "\n    }\n")
-        assertInOrder(["let credentials = heartbeatCredentials()", "stopHeartbeat()", "if store.onDemandArmed {",
+        assertInOrder(["let credentials = heartbeatCredentials()", "stopHeartbeat()", "if store.onDemandMark.holdsTheTunnel {",
                        "watchHeldTunnel(after: store.record ?? record, handshake: handshake,",
                        "with: kind == .revoked ? nil : credentials)", "} else {", "endTunnel("], in: failure)
         // The handshake is the one the tunnel was judged dead with.

@@ -52,29 +52,23 @@ struct KillSwitchSystemState: Equatable, Sendable {
     }
 }
 
-/// The mark that tells the tunnel extension "iOS dials again after a cancel"
-/// (`TunnelBreakerStore.onDemandArmed`). The extension holds a dead tunnel, or
-/// ends the VPN without a second try and without a word, on this mark alone.
-///
-/// The app writes it when it arms or disarms its rule. That is its own edit,
-/// not what the system holds: a save can fail, and "Connect On Demand" can be
-/// switched off in iOS Settings. So every fresh reading of the system's copy
-/// (`VPNManager.refreshKillSwitchState`) corrects it.
-enum OnDemandMark {
+/// The app's own edits are not what the system holds: a save can fail, and
+/// "Connect On Demand" can be switched off in iOS Settings. So every fresh
+/// reading of the system's copy (`VPNManager.refreshKillSwitchState`) corrects
+/// the mark, and nothing else says `armed`.
+extension OnDemandMark {
     /// What to write after a reading, nil to leave the mark alone.
     ///
     /// - Parameters:
     ///   - mark: the mark as it stands.
     ///   - system: the system's copy. nil when it could not be read: that says
     ///     nothing about the rule.
-    static func correction(of mark: Bool, by system: KillSwitchSystemState?) -> Bool? {
+    static func correction(of mark: OnDemandMark, by system: KillSwitchSystemState?) -> OnDemandMark? {
         guard let system else { return nil }
         // `configurationEnabled` does not count: a profile that is not the
         // chosen one at the moment keeps its rule.
-        let dialsAgain = system.onDemandEnabled && system.hasConnectRule
-        // The same mark is not written again: the store deletes it first, and
-        // the extension could read it in between.
-        return dialsAgain == mark ? nil : dialsAgain
+        let read: OnDemandMark = system.onDemandEnabled && system.hasConnectRule ? .armed : .disarmed
+        return read == mark ? nil : read
     }
 }
 
@@ -87,24 +81,58 @@ enum KillSwitchChip: Equatable, Sendable {
     /// Armed and the tunnel is up: a drop will be held and dialled again.
     case active
     /// Not armed, tunnel down, toggle on: nothing is blocked now; the next
-    /// session arms it. The only case the toggle decides — connect() builds
-    /// the next session's flags from it.
+    /// session arms it. The toggle decides it — connect() builds the next
+    /// session's flags from it.
     case armsOnConnect
+    /// The tunnel is up and the toggle on, but this session has lost the rule
+    /// it had (`KillSwitchLoss`): a drop is not held. The next session arms it.
+    case lost
 
     /// - Parameters:
     ///   - system: the configuration as the system holds it; nil when this app
     ///     has no VPN configuration yet (nothing can be armed).
     ///   - tunnelUp: the tunnel is connected.
     ///   - preferenceOn: the Settings toggle.
-    static func resolve(system: KillSwitchSystemState?, tunnelUp: Bool, preferenceOn: Bool) -> KillSwitchChip {
+    ///   - isLost: `KillSwitchLoss.isLost`.
+    static func resolve(system: KillSwitchSystemState?, tunnelUp: Bool, preferenceOn: Bool,
+                        isLost: Bool = false) -> KillSwitchChip {
         if system?.isArmed == true {
             return tunnelUp ? .active : .blocking
         }
-        // Connected but not armed (the handshake has not landed yet, or the
-        // arm failed): claim nothing. Showing `.active` here is the lie this
-        // mapping exists to prevent.
-        if tunnelUp { return .hidden }
+        // Connected but not armed (the handshake has not landed yet): claim
+        // nothing. Showing `.active` here is the lie this mapping exists to
+        // prevent. Unless it was armed before in this session: then say that.
+        if tunnelUp { return isLost && preferenceOn ? .lost : .hidden }
         return preferenceOn ? .armsOnConnect : .hidden
+    }
+}
+
+/// Whether the running session has lost its kill switch: the app had armed the
+/// rule in this session, and the system's copy has it no more. "Connect On
+/// Demand" can be switched off in iOS Settings under a running VPN, and iOS can
+/// refuse the save that arms the rule.
+///
+/// Before the rule was on once nothing is lost: each session begins without it,
+/// until its handshake arms it. KillSwitchChipTests runs this.
+struct KillSwitchLoss: Equatable, Sendable {
+    private var wasArmed = false
+    private(set) var isLost = false
+
+    init() {}
+
+    /// - Parameters:
+    ///   - system: the state as the app has just armed it, or read it. nil when
+    ///     it could not be read: that says nothing.
+    ///   - sessionUp: a session is up, and the app is not stopping it. Its own
+    ///     stop takes the rule off first.
+    mutating func reads(_ system: KillSwitchSystemState?, sessionUp: Bool) {
+        guard sessionUp else {
+            self = KillSwitchLoss()
+            return
+        }
+        guard let system else { return }
+        if system.isArmed { wasArmed = true }
+        isLost = wasArmed && !system.isArmed
     }
 }
 

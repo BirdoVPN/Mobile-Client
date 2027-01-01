@@ -14,7 +14,8 @@ import Foundation
 //      bytes (`DeletionAppleNonce.appleRequestNonce`).
 //   3. `DELETE /api/v1/gdpr/delete` sends it back RAW as `appleNonce`, with
 //      `appleIdentityToken`, within 300 s, with the access token stored at
-//      that moment (never a copy from when the nonce was fetched).
+//      that moment (never a copy from when the nonce was fetched), and only
+//      in the session the deletion was begun in (`DeletionSession`).
 //
 // Only for the IDENTITY-TOKEN path (review of #688, M2): an account whose
 // step-up factor is `apple_reauth` (the preflight says so, or the server
@@ -406,6 +407,10 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     /// Or (review of #695, L1) the renewal returned and the guard refused the
     /// resend again. The session has ended; no password was checked.
     case sessionEnded
+    /// The guard's 401 again, and the renewal it asks for got no answer. That
+    /// is the renewal's answer lost, not the deletion's: nothing is checked and
+    /// no tunnel is taken down for it (`AccountDeletion.route`).
+    case renewalUnanswered
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
         switch answer.status {
@@ -432,6 +437,8 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
                 : "We could not confirm that it is you. Nothing was deleted."
         case .sessionEnded:
             return "Nothing was deleted: your session has ended. Sign out, sign in again, then delete your account."
+        case .renewalUnanswered:
+            return DeletionCopy.unreachable
         }
     }
 }
@@ -496,19 +503,22 @@ struct DeletionHTTPAnswer: Equatable, Sendable {
 /// What the deletion's DELETE rides: APIClient's pinned session, keychain and
 /// refresh coordinator, or a stub in DeletionAppleNonceTests.
 protocol DeletionTransport: Sendable {
-    /// The access token stored at this moment. Read for every request, never kept.
+    /// The access token stored at this moment. Read for every request, never
+    /// kept, and only through `DeletionSession.accessToken`.
     func accessTokenStoredNow() -> String?
     func sendDeletionRequest(_ request: URLRequest) async throws -> DeletionHTTPAnswer
     /// Renew the session's access token, as every other call does on a 401.
     /// Throws `DeletionStepUpFailure.sessionEnded` when the server refused
-    /// the renewal (review of #688, D4).
+    /// the renewal (review of #688, D4), and the transport's error when it got
+    /// no answer.
     func renewSessionForDeletion() async throws
 }
 
 enum DeletionSend {
     static let path = "/api/v1/gdpr/delete"
 
-    /// The DELETE, built when it is sent, with the access token stored THEN.
+    /// The DELETE, built when it is sent, with the access token stored THEN
+    /// (`send` reads it, in the deletion's own session only).
     static func request(url: URL, body: Data, accessToken: String?) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = "DELETE"
@@ -548,31 +558,49 @@ enum DeletionSend {
     /// is the handler's answer and is never sent again: a resend would get the
     /// same refusal, charged again.
     ///
+    /// Both requests carry the sign-in of `session`, the one the deletion was
+    /// begun in. When that session is over there is no request, and no renewal
+    /// of another session's sign-in either.
+    ///
     /// - Parameter otherError: the error for a non-2xx answer that is none of
     ///   the deletion's own refusals (APIClient's generic mapping).
     /// - Returns: the 2xx answer.
+    /// - Throws: `DeletionSessionOver` in place of a request.
     static func send(_ body: DeleteAccountBody,
                      encoded: Data,
                      url: URL,
+                     in session: DeletionSession,
                      over transport: any DeletionTransport,
                      otherError: (_ answer: DeletionHTTPAnswer, _ afterRenewal: Bool) -> Error)
         async throws -> DeletionHTTPAnswer {
+        let token = try await session.accessToken { transport.accessTokenStoredNow() }
         let first = try await transport.sendDeletionRequest(
-            request(url: url, body: encoded, accessToken: transport.accessTokenStoredNow()))
-        guard DeletionWire.isGuardRefusal(first) else {
+            request(url: url, body: encoded, accessToken: token))
+        let turnedAway = DeletionWire.isGuardRefusal(first)
+        try await session.answered(first.status, turnedAway: turnedAway)
+        guard turnedAway else {
             return try settle(first, sent: body, afterRenewal: false, otherError: otherError)
         }
         guard mayResendAfterRenewal(body) else {
             throw DeletionStepUpFailure.sessionExpired
         }
-        try await transport.renewSessionForDeletion()
+        do {
+            try await transport.renewSessionForDeletion()
+        } catch is URLError {
+            throw DeletionStepUpFailure.renewalUnanswered
+        }
+        // The renewal also returns normally when another session was stored
+        // meanwhile: asked again here, with the reading of the token.
+        let renewed = try await session.accessToken { transport.accessTokenStoredNow() }
         let second = try await transport.sendDeletionRequest(
-            request(url: url, body: encoded, accessToken: transport.accessTokenStoredNow()))
+            request(url: url, body: encoded, accessToken: renewed))
         // Review of #695, L1: the guard again after a renewal that returned
-        // normally (a sign-out landed meanwhile, or the renewed session was
-        // ended on the server). No password was checked: the session has
-        // ended, never the generic 401 ("Incorrect password").
-        if DeletionWire.isGuardRefusal(second) { throw DeletionStepUpFailure.sessionEnded }
+        // normally (the renewed session was ended on the server). No password
+        // was checked: the session has ended, never the generic 401
+        // ("Incorrect password").
+        let turnedAwayAgain = DeletionWire.isGuardRefusal(second)
+        try await session.answered(second.status, turnedAway: turnedAwayAgain)
+        if turnedAwayAgain { throw DeletionStepUpFailure.sessionEnded }
         return try settle(second, sent: body, afterRenewal: true, otherError: otherError)
     }
 

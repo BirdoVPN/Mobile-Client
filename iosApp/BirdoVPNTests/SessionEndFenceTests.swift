@@ -53,6 +53,34 @@ final class SessionEndFenceTests: XCTestCase {
         XCTAssertTrue(dead.mayEndSession(stored: newRefresh))
     }
 
+    /// A renewal whose answer was lost may have used the token up. The 401 that
+    /// follows then says nothing about the account.
+    func testA401AfterAnUnansweredRenewalLeavesTheEndInDoubt() {
+        let dead = DeadRefreshToken()
+        XCTAssertFalse(dead.endedInDoubt(stored: oldRefresh), "no 401 yet")
+        dead.record(oldRefresh)
+        XCTAssertFalse(dead.endedInDoubt(stored: oldRefresh), "a 401 with nothing open before it is the server's word")
+        XCTAssertFalse(dead.endedInDoubt(stored: nil))
+
+        dead.record(oldRefresh, afterAnOpenRenewal: true)
+        XCTAssertTrue(dead.endedInDoubt(stored: oldRefresh))
+        XCTAssertTrue(dead.endedInDoubt(stored: nil), "the sign-out for that 401 has wiped it")
+        XCTAssertFalse(dead.endedInDoubt(stored: newRefresh), "said of a session that came later")
+        // Refused again: by now no renewal is open, and the token is the same.
+        dead.record(oldRefresh)
+        XCTAssertTrue(dead.endedInDoubt(stored: oldRefresh), "the second 401 of the same token made it certain")
+        // The next session's own 401.
+        dead.record(newRefresh)
+        XCTAssertFalse(dead.endedInDoubt(stored: newRefresh))
+        // A renewal that worked: the token was not used up.
+        dead.record(newRefresh, afterAnOpenRenewal: true)
+        dead.forget()
+        XCTAssertFalse(dead.endedInDoubt(stored: newRefresh))
+        XCTAssertFalse(dead.endedInDoubt(stored: nil))
+        dead.record(newRefresh)
+        XCTAssertFalse(dead.endedInDoubt(stored: newRefresh), "the doubt outlived a renewal that worked")
+    }
+
     // MARK: - A rotation answered after a sign-out stores nothing
 
     private final class RotationStore: RotationCommitStore {
@@ -146,11 +174,17 @@ final class SessionEndFenceTests: XCTestCase {
                       "the 401 branch does not check that no sign-out landed meanwhile")
         XCTAssertTrue(branch.contains("keychain.refreshToken == refresh"),
                       "the 401 branch does not check that the token that died is still the stored one")
-        guard let record = branch.range(of: "deadRefreshToken.record(refresh)"),
+        guard let record = branch.range(of: "deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal)"),
               let thrown = branch.range(of: "throw APIError.unauthorized") else {
             return XCTFail("the 401 branch does not record which token died")
         }
         XCTAssertLessThan(record.lowerBound, thrown.lowerBound)
+        // Asked before the 401 starts the backoff over: after that nothing is owed.
+        guard let open = branch.range(of: "let afterAnOpenRenewal = await refreshActor.holdOff.retryOwed"),
+              let over = branch.range(of: "await refreshActor.reset()") else {
+            return XCTFail("the 401 branch does not ask whether a renewal is still open")
+        }
+        XCTAssertLessThan(open.lowerBound, over.lowerBound)
         // A rotation the server accepted (stored, or kept in memory while the
         // keychain refuses it, #671) means the session on file is alive.
         guard let save = refresh.range(of: "keychain.saveRotation("),

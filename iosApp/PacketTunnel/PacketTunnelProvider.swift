@@ -96,6 +96,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// The tunnel the breaker holds, nil while it holds none.
     private var _heldTunnel: HeldTunnel?
 
+    /// This extension cancelled its tunnel (`endTunnel`): the stop that follows
+    /// is not the user's. Same lock as `heartbeatTask`.
+    private var _endedItself = false
+    private var endedItself: Bool {
+        get { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; return _endedItself }
+        set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _endedItself = newValue }
+    }
+
+    /// The adapter has given up resuming while nobody knew the on-demand rule
+    /// (`handleResumeExhausted`). Same lock as `heartbeatTask`.
+    private var _resumeGaveUp = false
+    private var resumeGaveUp: Bool {
+        get { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; return _resumeGaveUp }
+        set { heartbeatLock.lock(); defer { heartbeatLock.unlock() }; _resumeGaveUp = newValue }
+    }
+
     /// Identity the circuit breaker attributes failures to: the endpoint host
     /// this tunnel dials (`NEVPNProtocol.serverAddress` — the ENTRY node for a
     /// Multi-Hop session, the only peer this device handshakes with). Keying by
@@ -315,6 +331,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // MR-2342: a new session; its first data-plane failure is charged.
         // Reset before the adapter starts: nothing can charge it before that.
         chargeLatch.reset()
+        endedItself = false
+        resumeGaveUp = false
         adapter.start(tunnelConfiguration: tunnelConfiguration) { [weak self] adapterError in
             // `self` is deliberately NOT guard-let'd first: NetworkExtension
             // waits on `completionHandler` indefinitely, so any path that
@@ -378,6 +396,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // %ld, not %d: `reason.rawValue` is a 64-bit Int and os_log's Swift
         // overlay encodes it as 8 bytes — %d would print a garbage value.
         os_log("Stopping tunnel, reason: %{public}ld", log: log, type: .info, reason.rawValue)
+        // Stopped from outside the app, the on-demand rule may have changed
+        // too, and the app may not run to read it. Read once, before the change.
+        let mark = TunnelBreakerStore.shared.onDemandMark
+        if let after = mark.afterStop(reason: reason.rawValue, endedItself: endedItself) {
+            TunnelBreakerStore.shared.setOnDemandMark(after)
+        }
         // finding #2: tear the heartbeat down first so no request outlives the
         // tunnel (and so a cancelTunnelWithError re-entry can't double-start).
         stopHeartbeat()
@@ -894,6 +918,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     ///     `VpnViewModel.checkCircuitBreaker()` then disarms on-demand, clears
     ///     `includeAllNetworks` and stops the tunnel: THAT is the fail-open, and
     ///     it fires on app foreground, on the 30 s host heartbeat and on launch.
+    ///     The same while nobody knows whether one is (`OnDemandMark.unsure`).
     ///
     /// The escape hatch never depends on this code being right: the host clears
     /// the breaker on every user-initiated connect, and the trip lapses after
@@ -910,10 +935,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let store = TunnelBreakerStore.shared
         let tripped = TunnelCircuitBreaker.isTripped(record, now: Date())
 
-        os_log("Data-plane failure (%{public}@) #%{public}ld — tripped=%{public}@ onDemandArmed=%{public}@",
+        os_log("Data-plane failure (%{public}@) #%{public}ld — tripped=%{public}@ onDemand=%{public}@",
                log: log, type: .error,
                kind.rawValue, record.consecutiveFailures,
-               tripped ? "yes" : "no", store.onDemandArmed ? "yes" : "no")
+               tripped ? "yes" : "no", String(describing: store.onDemandMark))
 
         guard tripped else {
             endTunnel(error)
@@ -925,7 +950,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let credentials = heartbeatCredentials()
         stopHeartbeat()
 
-        if store.onDemandArmed {
+        if store.onDemandMark.holdsTheTunnel {
             os_log("Circuit breaker tripped with on-demand armed — holding the tunnel instead of re-dialling. Open Birdo to restore traffic.",
                    log: log, type: .error)
             // Deliberately NO cancelTunnelWithError here. See the doc comment.
@@ -1098,6 +1123,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// VPN and the phone goes on without it, so the user gets a notification
     /// first; the cancel waits at most `TunnelEndNotice.postTimeout` for it.
     private func endTunnel(_ error: Error) {
+        endedItself = true
         guard TunnelEndNotice.isDue(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed) else {
             cancelTunnelWithError(error)
             return
@@ -1121,9 +1147,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     /// breaker's own fail-open. `.diedAfterHandshake` is its class: the tunnel
     /// worked until the network changed under it.
     ///
+    /// While nobody knows whether iOS would dial again (`OnDemandMark.unsure`)
+    /// the tunnel is not cancelled: it stays, paused and with its block. The
+    /// adapter tries again when the network changes, and `checkDataPlaneLiveness`
+    /// comes back here once the app has read the rule.
+    ///
     /// Called on the adapter's work queue. The teardown is moved off it,
     /// because stopping the tunnel needs that queue.
     private func handleResumeExhausted() {
+        resumeGaveUp = TunnelBreakerStore.shared.onDemandMark == .unsure
+        guard !resumeGaveUp else {
+            os_log("Tunnel could not resume after a network change; it stays, the on-demand rule is not known",
+                   log: log, type: .error)
+            return
+        }
         os_log("Tunnel could not resume after a network change; treating the data plane as dead",
                log: log, type: .error)
         Task { [weak self] in
@@ -1158,6 +1195,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             })
         os_log("Asked the server again: %{public}@", log: log, type: .info, String(describing: outcome))
         return outcome
+    }
+
+    /// One attempt that is not waited for: the looks that follow find its
+    /// answer (`TunnelPatience`). False when no adapter is running.
+    private func askServerOnce() async -> Bool {
+        os_log("Dead tunnel, and the on-demand rule is not known: it stays, asking the server in place", log: log, type: .info)
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            adapter.redialPeers { continuation.resume(returning: $0) }
+        }
     }
 
     /// wg-go's own report (UAPI), nil while no backend runs.
@@ -1200,7 +1246,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         guard let connectedAt = tunnelStartedAt,
               Date().timeIntervalSince(connectedAt) > Self.livenessGrace else { return }
 
-        guard let uapi = await runtimeConfiguration() else { return }
+        guard let uapi = await runtimeConfiguration() else {
+            // Paused, on a network that is there, since the adapter gave up:
+            // a dead tunnel now that the app has read the rule.
+            if resumeGaveUp, pathStableFor() > 0, TunnelBreakerStore.shared.onDemandMark != .unsure {
+                handleResumeExhausted()
+            }
+            return
+        }
+        resumeGaveUp = false
 
         // MR-1622: the same two rules as Android's TunnelMonitor (see
         // DeadTunnelDetector) on a 10 s tick, instead of the single 180 s
@@ -1229,12 +1283,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         case .skippedAfterSuspend:
             return
         case .neverHandshook:
+            // Asked in place below, and not answered yet.
+            if retries.patience.isAsking, TunnelBreakerStore.shared.onDemandMark == .unsure { break }
             guard DeadTunnelDetector.neverHandshookIsDead(
                 startedFor: Date().timeIntervalSince(connectedAt),
                 onlineWithoutHandshake: onlineWithoutHandshake()) else { return }
         case .unanswered, .stalled:
             break
         }
+
+        // While nobody knows whether iOS would dial again, this tunnel is not
+        // cancelled, and asked in place at growing intervals.
+        let mark = TunnelBreakerStore.shared.onDemandMark
+        if mark == .unsure, !retries.patience.isDue(now: Date().timeIntervalSince1970,
+                                                    pathStableFor: pathStableFor()) { return }
 
         // MR-1623: before re-dialling, ask the server about the key. Its reply
         // goes through the beat's own path (review MEDIUM-2): an ending stops
@@ -1255,6 +1317,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         os_log("Data plane dead: %{public}@, answer %{public}@, then %{public}@",
                log: log, type: .error,
                String(describing: verdict), String(describing: answer), String(describing: decision))
+        if TunnelRetry.neverCancels(mark: mark, decision: decision) {
+            if await askServerOnce() {
+                retries.asked(now: Date().timeIntervalSince1970)
+                // The handshake and the byte counters begin again with it.
+                liveness = DeadTunnelDetector.Liveness()
+            }
+            return
+        }
         // Without an on-demand rule a cancel is the END of the VPN, not a
         // re-dial: ask the server again in place first, the tunnel still up.
         if TunnelRetry.applies(onDemandArmed: TunnelBreakerStore.shared.onDemandArmed,

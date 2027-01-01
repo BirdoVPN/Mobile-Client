@@ -120,7 +120,7 @@ final class HeldDeletionOriginTests: XCTestCase {
         XCTAssertFalse(request.contains(".filed("), "only holdRequestAnswer decides what this request filed")
 
         let auth = try source("iosApp/ViewModels/AuthViewModel.swift")
-        XCTAssertTrue(auth.contains("let answer = try await api.requestDeletionHold("))
+        XCTAssertTrue(auth.contains("try await self.api.requestDeletionHold("))
         XCTAssertTrue(auth.contains("showDeletionHold(answer.pending, filedHere: answer.filedHere)"))
     }
 

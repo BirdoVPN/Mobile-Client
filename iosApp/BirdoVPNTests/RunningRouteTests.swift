@@ -92,6 +92,73 @@ final class RunningRouteTests: XCTestCase {
         XCTAssertEqual(RunningRoute.cardWord(.disconnected), "Select Server")
     }
 
+    /// What the app holds of its servers, around the rule and the kept route's `match`: the
+    /// steps of `selectServer`, `putRouteBack` and `shownServer`.
+    private struct Held {
+        var selected: String
+        let list: [Node]
+        private var routeKeyId: String? = "key-a"
+        private var kept: HeartbeatRoute?
+
+        init(selected: String, list: [Node]) {
+            self.selected = selected
+            self.list = list
+        }
+
+        mutating func pick(_ server: String, keptAtTheConnect route: HeartbeatRoute?) {
+            if routeKeyId == "key-a" {
+                routeKeyId = nil
+                kept = route
+            }
+            selected = server
+        }
+
+        mutating func vpnComesBack() {
+            guard routeKeyId == nil, let kept, case .single(let server) = kept.match(in: list) else { return }
+            selected = server.id
+            routeKeyId = "key-a"
+            self.kept = nil
+        }
+
+        func shown(vpnUpOrComing: Bool) -> String? {
+            let route = RunningRoute.of(activeKeyId: "key-a", routeKeyId: routeKeyId, kept: kept, listLoaded: true)
+            if route.namesTheSelection(vpnUpOrComing: vpnUpOrComing, pair: false) { return selected }
+            guard let kept, case .single(let server) = kept.match(in: list) else { return nil }
+            return server.id
+        }
+    }
+
+    /// A server picked while the VPN is down is the next connect's. iOS can start the last VPN
+    /// again by itself, and the screens then name the server that one was dialled to.
+    func testAPickForTheNextConnectIsNotTheRunningServer() {
+        var app = Held(selected: "de-1", list: list)
+        app.pick("nl-1", keptAtTheConnect: single)
+        XCTAssertEqual(app.shown(vpnUpOrComing: false), "nl-1", "with the VPN off the pick counts")
+        XCTAssertEqual(app.shown(vpnUpOrComing: true), "de-1", "the pick is named for the running VPN")
+        app.pick("de-2", keptAtTheConnect: nil)
+        XCTAssertEqual(app.shown(vpnUpOrComing: true), "de-1", "a second pick forgets the running VPN's server")
+        app.vpnComesBack()
+        XCTAssertEqual(app.selected, "de-1")
+        XCTAssertEqual(app.shown(vpnUpOrComing: true), "de-1")
+        // Nothing was kept: no name, never the pick's.
+        var other = Held(selected: "de-1", list: list)
+        other.pick("nl-1", keptAtTheConnect: nil)
+        XCTAssertNil(other.shown(vpnUpOrComing: true))
+    }
+
+    /// The same for a tap without a network while the system brings the VPN back.
+    func testATapWithoutANetworkIsNotNamedForTheRunningVPN() {
+        XCTAssertEqual(ServerPick.of(isConnected: false, isConnecting: false, answered: false,
+                                     rule: .armed, hasNetwork: false), .nextConnect)
+        var app = Held(selected: "de-1", list: list)
+        app.pick("nl-1", keptAtTheConnect: single)
+        XCTAssertEqual(app.selected, "nl-1")
+        XCTAssertEqual(app.shown(vpnUpOrComing: true), "de-1")
+        // The network is back, and the system dials.
+        app.vpnComesBack()
+        XCTAssertEqual(app.shown(vpnUpOrComing: true), "de-1")
+    }
+
     func testTheNodeOfAKeptRoute() {
         XCTAssertEqual(single.nodeId, "de-1")
         XCTAssertEqual(pair.nodeId, "de-2", "a phone talks to the entry")
@@ -160,13 +227,32 @@ final class RunningRouteTests: XCTestCase {
                        "case .disconnected, .invalid:"], in: status)
     }
 
+    /// A pick, and the answer of a dial for a server that is not selected any more, leave the
+    /// route of the key beside the selection, before that changes and before the tunnel starts.
+    func testAPickLeavesTheRouteOfTheLastVPNKept() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let pick = try member("func selectServer(_ server: ServerInfo) {", in: vm)
+        assertInOrder(["guard server.accessible else { return }",
+                       "if server.id != selectedServer?.id, activeMultiHop == nil, let keyId = activeKeyId, routeKeyId == keyId { setRouteAside(storedRoute(for: keyId)) }",
+                       "selectedServer = server"], in: pick)
+        let connect = try member("func connect(userInitiated: Bool = true) {", in: vm)
+        assertInOrder(["let automatic = selectionOrigin == .automatic", "guard standing(of: dial) == .wanted else {",
+                       "setActiveKeyId(config.keyId) if selectedServer?.id != server.id, let keyId = config.keyId { setRouteAside(HeartbeatRoute(keyId: keyId, serverId: server.id, automatic: automatic,",
+                       "try await startTunnel(config, for: dial)"], in: connect)
+        let aside = try member("private func setRouteAside(_ route: HeartbeatRoute?) {", in: vm)
+        XCTAssertTrue(aside.contains("routeKeyId = nil keptRoute = route"))
+        let kept = try member("private var keptServer: ServerInfo? {", in: vm)
+        XCTAssertTrue(kept.contains(
+            "guard let route = keptRoute, route.keyId == activeKeyId, case .single(let server) = route.match(in: servers) else { return nil } return server"))
+    }
+
     /// Only for a VPN that is up or coming up, and only while the app has no dial of its own
     /// out. It dials nothing, and a server that is gone changes nothing about the pick.
     func testPuttingTheRouteBackDialsNothing() throws {
         let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
         let back = try member("private func putRouteBack() {", in: vm)
         XCTAssertTrue(back.contains(
-            "guard let keyId = activeKeyId, routeKeyId != keyId, !appDialWaits, !servers.isEmpty, !isSwitching, !isRebuildingLive, isConnected || isConnecting || isReconnecting else { return }"),
+            "guard let keyId = activeKeyId, routeKeyId != keyId, !appDialWaits, !servers.isEmpty, !isSwitching, !isRebuildingLive, !isTearingDownForRedial, isConnected || isConnecting || isReconnecting else { return }"),
             "a list that comes in while a switch is out would take the tapped server away")
         XCTAssertTrue(back.contains(
             "let pick = selectionOrigin if heartbeatRouteKnowledge(for: keyId) != .known { selectionOrigin = pick }"))
@@ -264,7 +350,7 @@ final class RunningRouteTests: XCTestCase {
         let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
         let shown = try member("var shownServer: ServerInfo? {", in: vm)
         assertInOrder(["(isConnected || isConnecting || isReconnecting) && !isSwitching && !appDialWaits",
-                       "runningRoute.namesTheSelection(vpnUpOrComing: vpnUpOrComing, pair: activeMultiHop != nil) ? selectedServer : nil"],
+                       "runningRoute.namesTheSelection(vpnUpOrComing: vpnUpOrComing, pair: activeMultiHop != nil) ? selectedServer : keptServer"],
                       in: shown)
         let profile = try code("iosApp/Views/ProfileView.swift")
         let detail = try member("private var connectionDetail: String {", in: profile)

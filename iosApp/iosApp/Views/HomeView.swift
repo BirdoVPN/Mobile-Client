@@ -477,6 +477,7 @@ struct HomeView: View {
     }
 
     private var statusIcon: String? {
+        if vpnVM.relayRecovery?.isUnderWay == false { return "exclamationmark.circle" }
         if vpnVM.isSwitching || vpnVM.relayRecovery != nil || vpnVM.connectionPhase == .reconnecting {
             return "arrow.triangle.2.circlepath"
         }
@@ -533,6 +534,11 @@ struct HomeView: View {
                                         tone: .neutral,
                                         icon: "shield")
                             .accessibilityLabel("Kill switch will arm once connected")
+                    case .lost:
+                        StatusBadgePill("Kill switch off until you reconnect",
+                                        tone: .warning,
+                                        icon: "shield.slash")
+                            .accessibilityLabel("Kill switch off until you reconnect")
                     case .hidden:
                         EmptyView()
                     }
@@ -553,7 +559,8 @@ struct HomeView: View {
     private var killSwitchChip: KillSwitchChip {
         KillSwitchChip.resolve(system: vpnVM.killSwitchSystem,
                                tunnelUp: vpnVM.isConnected,
-                               preferenceOn: settingsVM.killSwitchEnabled)
+                               preferenceOn: settingsVM.killSwitchEnabled,
+                               isLost: vpnVM.killSwitchLoss.isLost)
     }
 
     // MARK: - Bottom Action Panel (Android §3.4)

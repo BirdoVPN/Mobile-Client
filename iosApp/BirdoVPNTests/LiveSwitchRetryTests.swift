@@ -219,7 +219,7 @@ final class LiveSwitchRetryTests: XCTestCase {
             }
         }
         XCTAssertFalse(LiveSwitchRetry.applies(after: .swapFailed, cause: .serverSwitch, multiHop: false))
-        XCTAssertEqual(LiveRebuildCause.allCases, [.serverSwitch, .settingsReapply, .switchRetry],
+        XCTAssertEqual(LiveRebuildCause.allCases, [.serverSwitch, .settingsReapply, .switchRetry, .multiHopPick],
                        "a new cause must be placed on one side of the retry on purpose")
     }
 
@@ -247,7 +247,7 @@ final class LiveSwitchRetryTests: XCTestCase {
     func testTheRetryNeverStopsTheTunnel() {
         for event in LiveRebuildEvent.allCases {
             XCTAssertFalse(LiveSwitchRetry.directive(for: event, cause: .switchRetry).stopsTheTunnel, "\(event)")
-            for cause in [LiveRebuildCause.serverSwitch, .settingsReapply] {
+            for cause in [LiveRebuildCause.serverSwitch, .settingsReapply, .multiHopPick] {
                 XCTAssertEqual(LiveSwitchRetry.directive(for: event, cause: cause),
                                LiveRebuildPolicy.directive(for: event), "\(event) \(cause)")
             }

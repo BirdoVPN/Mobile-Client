@@ -22,7 +22,8 @@ enum AccountDeletion {
     /// in to nothing, behind a dead tunnel.
     ///
     /// So these errors mean UNKNOWN, and the caller checks: tunnel down, then
-    /// `GET /auth/me` — a 401 there is a confirmed deletion.
+    /// `GET /auth/me` — a 401 there is a confirmed deletion, unless it can come
+    /// from a lost answer of the app's own renewal (`DeletionCheck`).
     ///
     /// Transport errors that prove the request never left (no route, DNS, TLS
     /// or pin failure) are definitive failures instead: nothing was sent.
@@ -307,6 +308,17 @@ enum DeletionCopy {
     static let tooManyAttempts = "Too many attempts. Nothing was deleted. Please wait a moment."
     static let unreachable = "Unable to reach server. Check your connection. Nothing was deleted."
     static let nothingSent = "Account deletion failed. Nothing was deleted. Please try again."
+    /// An earlier try may have deleted the account, and this one got no word on it.
+    static let stillOpen = "The app could not check whether your account was deleted. Check your connection and try again; if the account is already gone, the app will sign you out."
+    /// An earlier try may have deleted the account, and now the sign-in is
+    /// refused: said after the sign-out, which leaves the account number.
+    static let signedOutInDoubt = "Your session has ended, and the app could not check whether your account was deleted. Sign in again to see whether it is still there. Apple, Google and GitHub make a new account if the old one is gone."
+
+    /// `sentence`, unless it claims that nothing was deleted while that is not
+    /// known (`DeletionSession.mayBeErased`).
+    static func said(_ sentence: String, mayBeErased: Bool) -> String {
+        mayBeErased && sentence.contains("Nothing was deleted") ? stillOpen : sentence
+    }
 
     /// Whether an answer with this status proves nothing was deleted.
     static func nothingWasDeleted(status: Int?) -> Bool {
@@ -558,10 +570,11 @@ extension DeletionHold {
     /// code.
     ///
     /// Review of #695, L2 (MR-2679): last, the handler's own 401 (the
-    /// password check, `DeletionHoldPasswordRefusal`). APIClient renews the
-    /// session on any first 401 and checks this hook on the resend, so the
-    /// guard's 401 there, or a refused renewal, is left as
-    /// `APIError.unauthorized`: an ended session, never "Incorrect password".
+    /// password check, `DeletionHoldPasswordRefusal`), on the first answer or
+    /// on the resend. APIClient renews the session on the guard's 401 only, so
+    /// a wrong password is checked, and counted, once. The guard's 401 after
+    /// that, or a refused renewal, is left as `APIError.unauthorized`: an ended
+    /// session, never "Incorrect password".
     static func holdRequestRefusal(status: Int, body: Data) -> Error? {
         if let refusal = DeletionRefusal.classify(status: status, body: body) { return refusal }
         if let named = holdRequestAnswer(status: status, body: body) { return DeletionHoldNamed(answer: named) }

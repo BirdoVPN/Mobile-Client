@@ -333,7 +333,8 @@ struct HeartbeatRebuildBudget: Equatable, Sendable {
 // this replaced, so the result is never worse than before. The attempt is
 // bounded: `mintCap` for the request, `LiveRebuildProbe` for the handshake.
 
-/// Where one in-place attempt ended. Each case is terminal for the attempt.
+/// Where one in-place attempt ended. Each case is terminal for the attempt;
+/// after `.mintPutOff` another attempt follows.
 enum HeartbeatRedialStep: Equatable, CaseIterable, Sendable {
     /// The session was not up and settled when the outcome arrived (a
     /// reassert, a re-dial): nothing to swap onto. Nothing minted.
@@ -342,10 +343,14 @@ enum HeartbeatRedialStep: Equatable, CaseIterable, Sendable {
     /// failure, or nothing within `HeartbeatRedial.mintCap`): the old path is
     /// gone too. Nothing minted.
     case mintFailed
-    /// The server ANSWERED the request with a refusal or an error. That answer
-    /// is the outcome, as it would be for the disconnect-first path's own
-    /// dial; the caller has recorded and shown it. Nothing minted.
+    /// The server ANSWERED the request with a refusal or an error that stands,
+    /// or with any while the kill switch is not in force. That answer is the
+    /// outcome, as it would be for the disconnect-first path's own dial; the
+    /// caller has recorded and shown it. Nothing minted.
     case mintRefused
+    /// The server answered with something that passes (it is busy, it has an
+    /// error of its own), and the kill switch is in force. Nothing minted.
+    case mintPutOff
     /// The user disconnected, signed out or dialled while the attempt was out.
     /// A key may have been minted.
     case userActed
@@ -374,6 +379,9 @@ enum HeartbeatRedialDirective: Equatable, Sendable {
     /// The server refused the new key: the session, whose own key is gone,
     /// ends with the server's words. Nothing is asked again.
     case stopAfterRefusal
+    /// Nothing is over: the session and the kill switch's block stay, and the
+    /// request is made again after a pause (`RedialPause`).
+    case askAgain
     /// The pre-MR-2525 path: stop, wait for the teardown, dial again.
     case disconnectFirst(releaseNewKey: Bool)
 }
@@ -403,6 +411,8 @@ enum HeartbeatRedial {
             return .standDown(releaseNewKey: true)
         case .mintRefused:
             return .stopAfterRefusal
+        case .mintPutOff:
+            return .askAgain
         case .sessionNotUp, .mintFailed:
             return .disconnectFirst(releaseNewKey: false)
         case .routeNotConfirmed, .sessionGoneBeforeSwap, .swapFailed, .newPeerSilent:

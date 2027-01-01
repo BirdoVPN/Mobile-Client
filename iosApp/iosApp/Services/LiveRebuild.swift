@@ -678,9 +678,9 @@ enum HandshakeArmOutcome: Equatable {
     case liveRebuildInFlight
 }
 
-/// #351 / #336 — the ONE "may a dial start right now?" decision, so the five
-/// entry points that can start or change a tunnel cannot answer it five
-/// different ways.
+/// #351 / #336 — the ONE "may a dial start right now?" decision, so the
+/// entry points that can start or change a tunnel (`TunnelDialEntryPoint`)
+/// cannot answer it in different ways.
 ///
 /// `isConnecting` alone CANNOT answer it, and that is the whole of #351 item 2:
 /// `VpnViewModel.handleStatusChange` clears `isConnecting` on `.disconnecting`
@@ -710,15 +710,18 @@ enum TunnelDialGate {
     }
 
     /// The first reason this dial is refused, or `nil` when it may start.
-    /// Order is severity-free — a caller that treats one reason differently
-    /// (`selectServerLive` and `.dialInFlight`) switches on it explicitly, so
-    /// the exception is written down rather than achieved by omission.
+    /// What the app itself is doing comes first: the system's statuses during a
+    /// swap and during a stop raise `isConnecting` too, and only a dial that is
+    /// nothing but a dial is `.dialInFlight`. A caller that treats one reason
+    /// differently (`selectServerLive` and `.dialInFlight`) switches on it
+    /// explicitly, so the exception is written down rather than achieved by
+    /// omission.
     static func block(isConnecting: Bool,
                       isRebuildingLive: Bool,
                       isTearingDownForRedial: Bool) -> Block? {
-        if isConnecting { return .dialInFlight }
         if isRebuildingLive { return .liveRebuildInFlight }
         if isTearingDownForRedial { return .tearingDownForRedial }
+        if isConnecting { return .dialInFlight }
         return nil
     }
 
@@ -737,8 +740,9 @@ enum TunnelDialGate {
 enum DialStanding: Equatable {
     /// Nothing ended it: go on.
     case wanted
-    /// A disconnect, a sign-out or an account deletion ended it, and no dial has
-    /// begun since: what it left behind is its own to clear away.
+    /// A disconnect, a sign-out, an account deletion or another server picked
+    /// meanwhile ended it, and no dial has begun since: what it left behind is its
+    /// own to clear away.
     case ended
     /// Another dial has begun since. The profile, the keys and what the screen
     /// says are that one's.
@@ -773,6 +777,100 @@ enum DialStanding: Equatable {
         let now = standing()
         if now == .ended { stop() }
         return now == .wanted
+    }
+}
+
+/// What "Connect Multi-Hop" does with the VPN that is there.
+enum PairStart: Equatable, Sendable, CaseIterable {
+    /// None is up or can come back: the pair is dialled.
+    case dial
+    /// It ends first, and the pair is dialled once its tunnel is down.
+    case stopThenDial
+    /// Nothing changes. The phone has no network, so the pair cannot be dialled,
+    /// and the armed on-demand rule holds the traffic back until the VPN is up
+    /// again.
+    case notNow
+
+    /// - Parameters:
+    ///   - isReconnecting: the VPN dropped, and the system brings it back. Its
+    ///     tunnel can be up again before the server has answered the pair's
+    ///     request.
+    ///   - rule: a rule that was read as armed is enough, also without a drop
+    ///     that the app has seen: iOS can dial the old VPN at any moment.
+    ///   - hasNetwork: as in `ServerPick`.
+    static func of(isConnected: Bool, isReconnecting: Bool,
+                   rule: OnDemandRuleReading, hasNetwork: Bool) -> PairStart {
+        if isConnected { return .stopThenDial }
+        guard isReconnecting || rule.readAsArmed else { return .dial }
+        return rule.countsAsArmed && !hasNetwork ? .notNow : .stopThenDial
+    }
+}
+
+/// What a tap on another server does to a VPN that is up, on its way, or being
+/// brought back by the system (`VpnViewModel.selectServerLive`).
+enum ServerPick: Equatable, Sendable, CaseIterable {
+    /// The new server takes over the running session, which never stops.
+    case inPlace
+    /// The dial or the tunnel ends, and the new server is dialled. The stop
+    /// takes the on-demand rule away until the new tunnel is up.
+    case stopThenDial
+    /// The server of the next connect. Nothing else changes.
+    case nextConnect
+
+    /// - Parameters:
+    ///   - isConnected, isConnecting: the tunnel as the system reports it. Both
+    ///     are false while it is down and the system is about to dial it again.
+    ///   - answered: the server has answered on this session. `inPlace` begins
+    ///     with a request through the tunnel, and before that it goes nowhere.
+    ///   - rule: the on-demand rule in the VPN profile.
+    ///   - hasNetwork: the phone has a network to dial over.
+    static func of(isConnected: Bool, isConnecting: Bool, answered: Bool,
+                   rule: OnDemandRuleReading, hasNetwork: Bool) -> ServerPick {
+        if isConnected && !isConnecting && (answered || rule.countsAsArmed) { return .inPlace }
+        // Without a network the new dial cannot succeed, so an armed rule stays.
+        // It holds the traffic back until the VPN is up again.
+        return rule.countsAsArmed && !hasNetwork ? .nextConnect : .stopThenDial
+    }
+
+    /// The server of the next dial, and who chose it.
+    struct Selection: Equatable, Sendable {
+        let serverId: String?
+        let origin: SelectionOrigin
+    }
+
+    /// The app has stopped the VPN to dial again. Whether the user has picked a
+    /// server since then: theirs is the one that is dialled. The same server
+    /// counts too when it was the app's own choice before.
+    static func wasMade(since before: Selection, now: Selection) -> Bool {
+        now.origin == .user && now != before
+    }
+}
+
+/// The wait between the stop and the redial of a disconnect-first rebuild
+/// (`VpnViewModel.awaitTunnelDown`): the numbers of `awaitTeardown()`.
+enum RedialWait {
+    static let polls = 50                                   // about 5 s
+    static let pollMs = 100
+    /// The stop's save settles, and the app hears the tunnel's last status a
+    /// moment after the system has it.
+    static let settleMs = 150
+
+    /// - Parameter isOver: the tunnel is down, or nobody waits for the redial.
+    ///   Asked again after the settling: until the stop's save has landed, iOS
+    ///   can still dial by the on-demand rule, and the stop then ends that dial.
+    ///   When the time runs out first, the redial is tried all the same.
+    @MainActor
+    static func run(isOver: @MainActor () -> Bool,
+                    pause: @MainActor (Int) async -> Void) async {
+        for _ in 0..<polls {
+            guard isOver() else {
+                await pause(pollMs)
+                continue
+            }
+            await pause(settleMs)
+            if isOver() { return }
+        }
+        await pause(settleMs)
     }
 }
 
@@ -824,13 +922,16 @@ enum SettingsReapplyGate {
 /// An inventory, pinned by a test, because #336's finding is that a guard
 /// landing on some of N parallel paths is this estate's most common defect and
 /// that a COMMENT naming the other paths is demonstrably not protection. A
-/// sixth path cannot be added without this list — and therefore its test —
+/// new path cannot be added without this list — and therefore its test —
 /// being edited, which is the moment to ask whether it calls `TunnelDialGate`.
 enum TunnelDialEntryPoint: String, CaseIterable {
     /// `VpnViewModel.connect(userInitiated:)` — the Home CTA and every redial.
     case connect
-    /// `VpnViewModel.connectMultiHop(entry:exit:)` — the Multi-Hop screen.
+    /// `VpnViewModel.connectMultiHop(entry:exit:)` — the dial of a pair.
     case connectMultiHop
+    /// `VpnViewModel.switchToMultiHop(entry:exit:)` — the Multi-Hop screen. Over
+    /// a running VPN it swaps the pair in place where the server can.
+    case switchToMultiHop
     /// `VpnViewModel.reapplySettings()` — the settings apply-on-change blip.
     case reapplySettings
     /// `VpnViewModel.selectServerLive(_:)` — a tap on a different node. Treats
@@ -844,12 +945,14 @@ enum TunnelDialEntryPoint: String, CaseIterable {
 /// #351 guard has to cover. Guarding one and not the other is the #336 shape
 /// exactly — and the shape #350's own review noted was left open.
 enum RedialTeardownSite: String, CaseIterable {
-    /// `VpnViewModel.connectMultiHop` over a live session — the one live
-    /// rebuild deliberately NOT done in place (the node-agent's
-    /// one-exit-per-entry guard would 409 the install).
+    /// `VpnViewModel.connectMultiHop` over a live session — a pair of the
+    /// Multi-Hop screen that cannot be swapped in place (`MultiHopPick.step`):
+    /// above all another exit behind the same entry, whose install the
+    /// node-agent's one-exit-per-entry guard would 409.
     case connectMultiHopOverALiveSession
     /// `VpnViewModel.legacyRebuild` — the pre-#159 disconnect-first rebuild,
-    /// reached only when the SERVER cannot defer this device's key.
+    /// reached only when the SERVER cannot defer this device's key, or for
+    /// `ServerPick.stopThenDial`.
     case legacyRebuild
     /// `VpnViewModel.retryOnAnotherRelay` — the one automatic retry after a
     /// fresh dial never handshaked (A-H15 #549, widened by MR-2212). It held
@@ -873,6 +976,20 @@ enum LiveRebuildCause: String, Equatable, Sendable, CaseIterable {
     case settingsReapply
     /// The one retry of a switch whose new server never answered.
     case switchRetry
+    /// A pair picked on the Multi-Hop screen over a running VPN
+    /// (`VpnViewModel.switchToMultiHop`), which itself stops the VPN and dials
+    /// where the server cannot make the change in place (`MultiHopPick`).
+    case multiHopPick
+}
+
+/// Whether the user has ended the VPN that a live rebuild works on. Every
+/// disconnect, sign-out and account deletion moves the count that the rebuild
+/// took down as it began (`VpnViewModel.relayRetryGeneration`), and no dial, which
+/// moves it too, begins while a rebuild runs (`TunnelDialGate`). An answer that
+/// comes after that belongs to no VPN: the rebuild then says nothing, puts
+/// nothing back and dials nothing, and only the key it was given is released.
+enum RebuildStanding {
+    static func isOver(began: Int, now: Int) -> Bool { began != now }
 }
 
 /// MR-2624 (owner, 2026-12-02, "Retry once, same country"): a live IN-PLACE
