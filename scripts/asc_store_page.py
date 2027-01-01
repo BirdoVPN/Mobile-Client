@@ -91,6 +91,11 @@ NOTES_SINCE = (1, 4, 42)
 EDITABLE = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
 # A picture in Apple's library that can be shown on the page.
 PICTURE_READY = {"COMPLETE", "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "ACCEPTED", "APPROVED"}
+# The same for its place on the page. Apple's documentation has the five PARENT_ words, ASSET_PROCESSING and FAILED. Its
+# server gives others, too, and Apple does not say what they mean: https://developer.apple.com/forums/thread/856375. That
+# ACTIVE is a finished one, and PENDING one to wait for, is how we read them. Any other word, or none, is neither.
+PLACE_READY = {"ACTIVE", "PARENT_PREPARE_FOR_SUBMISSION", "PARENT_READY_FOR_REVIEW", "PARENT_WAITING_FOR_REVIEW", "PARENT_IN_REVIEW", "PARENT_APPROVED"}
+PLACE_WAITS = {"ASSET_PROCESSING", "PENDING"}
 
 ANY = object()
 # Every write there is. Method and path (ID is an id that this run has read or
@@ -389,15 +394,21 @@ class Page:
                 if row["attributes"].get("locale") == LOCALE:
                     self.info_id, self.info = apple.mine(row)["id"], row["attributes"]
 
-        rows, included = apple.listed("appStoreVersionLocalizations/%s/placements" % self.texts_id, {
+        self.pictures = self.placed()
+
+    def placed(self):
+        """The pictures of the page, in its order, with Apple's words for them in its library (state) and here (place)."""
+        rows, included = self.apple.listed("appStoreVersionLocalizations/%s/placements" % self.texts_id, {
             "filter[placementType]": PICTURE_TYPE, "filter[placementGroup]": PICTURE_GROUP, "sort": "placementGroupPosition",
             "include": "image", "fields[appAssetLibraryPlacements]": "state,image",
             "fields[appAssetLibraryImages]": "referenceName,fileSize,state"})
         images = {i["id"]: i["attributes"] for i in included if i["type"] == "appAssetLibraryImages"}
-        self.pictures = []  # in the order of the page
+        pictures = []
         for row in rows:
             image = ((row.get("relationships") or {}).get("image") or {}).get("data") or {}
-            self.pictures.append({"placement": apple.mine(row)["id"], "image": image.get("id"), **images.get(image.get("id"), {})})
+            pictures.append({**images.get(image.get("id"), {}), "placement": self.apple.mine(row)["id"], "image": image.get("id"),
+                             "place": row["attributes"].get("state")})
+        return pictures
 
     def old_picture_list(self):
         """Whether Apple's deprecated picture list for the Mac is still there. A note, no more."""
@@ -407,6 +418,18 @@ class Page:
         except AppleError as e:
             return "could not be read (%s)" % e
         return "exists" if any(s["attributes"].get("screenshotDisplayType") == OLD_PICTURE_LIST for s in sets) else "does not exist"
+
+
+def finished(picture):
+    """Processed at Apple, in the library and at its place on the page."""
+    return picture.get("state") in PICTURE_READY and picture["place"] in PLACE_READY
+
+
+def states_of(pictures):
+    """Apple's words for these pictures, each pair once, for the log."""
+    def word(text):
+        return text if re.fullmatch(r"[A-Z_]{3,60}", text or "") else "UNKNOWN" if text else "NO STATE"
+    return ", ".join(sorted({"library %s, place %s" % (word(p.get("state")), word(p["place"])) for p in pictures}))
 
 
 def flat(text):
@@ -441,8 +464,9 @@ def compare(page, ours):
     found["pictures"] = (None, "")
     if ours.pictures:
         there = [(p.get("referenceName"), p.get("fileSize")) for p in page.pictures]
-        found["pictures"] = (there == [(p["reference"], len(p["data"])) for p in ours.pictures], "the page has %d, ours are %s" % (
-            len(there), ", ".join("%s %dx%d" % ((p["file"],) + p["size"]) for p in ours.pictures)))
+        found["pictures"] = (there == [(p["reference"], len(p["data"])) for p in ours.pictures] and all(map(finished, page.pictures)),
+                             "the page has %d (%s), ours are %s" % (len(there), states_of(page.pictures) or "none", ", ".join(
+                                 "%s %dx%d" % ((p["file"],) + p["size"]) for p in ours.pictures)))
     found["privacy link"] = (page.info.get("privacyPolicyUrl") == PRIVACY_LINK, "")
     return found
 
@@ -527,13 +551,35 @@ def wait_until_ready(apple, image, file, kinds):
     raise Stop("Apple has not finished %s after 5 minutes. Run apply again later: nothing is uploaded twice" % file)
 
 
+def wait_for_places(rows, what, left):
+    """Until all of them are finished at their places. A word that says neither that nor "wait" ends it at once."""
+    for _ in range(60):
+        there = rows()
+        open_ones = [p for p in there if not finished(p)]
+        if there and not open_ones:
+            return
+        if any(p.get("state") not in PICTURE_READY | {"UPLOAD_COMPLETE"} or p["place"] not in PLACE_READY | PLACE_WAITS for p in open_ones):
+            raise Stop('Apple says neither "finished" nor "wait" of %s, and %s: %s' % (what, left, states_of(open_ones)))
+        time.sleep(5)
+    raise Stop("Apple has not finished %s after 5 minutes, and %s: %s" % (what, left, states_of(open_ones) or "there is none"))
+
+
 def put_pictures(page, ours, kinds, library):
-    """New pictures first, all of them ready, before an old one leaves the page."""
-    apple = page.apple
+    """New pictures first, all of them finished on the page, before an old one leaves it."""
+    apple, wanted = page.apple, {(p["reference"], len(p["data"])) for p in ours.pictures}
+
+    def taken_over():  # after a run that stopped some of ours can stand there, too. They count here only if no others are left
+        there = page.placed()
+        return [p for p in there if (p.get("referenceName"), p.get("fileSize")) not in wanted] or there
+    # They are finished pictures in a draft. If what Apple says of them is not clear to us, it would not be of a new one.
+    if page.pictures:
+        wait_for_places(taken_over, "the pictures that stand on the page", "no picture was touched")
     stored, _ = apple.listed("appAssetLibraries/%s/images" % library, {
         "filter[category]": PICTURE_CATEGORY, "fields[appAssetLibraryImages]": "referenceName,fileSize,state"})
     known = {(i["attributes"].get("referenceName"), i["attributes"].get("fileSize")): i for i in stored
              if state_of(i) in PICTURE_READY | {"UPLOAD_COMPLETE"}}
+    # One of ours that stands on the page is the one to go on with. No second one is laid beside it.
+    known.update({(p.get("referenceName"), p.get("fileSize")): {"type": "appAssetLibraryImages", "id": p["image"]} for p in page.pictures})
     images = []
     for picture in ours.pictures:
         there = known.get((picture["reference"], len(picture["data"])))
@@ -544,12 +590,17 @@ def put_pictures(page, ours, kinds, library):
 
     here = ("appStoreVersionLocalizations", page.texts_id)
     placed = {p["image"]: p["placement"] for p in page.pictures}
-    for image in images:
+    for image, picture in zip(images, ours.pictures):
         if image not in placed:
             placed[image] = apple.mine(apple.write(
                 "POST", "appAssetLibraryPlacements", {"placementType": PICTURE_TYPE, "placementGroup": PICTURE_GROUP},
                 {"image": ("appAssetLibraryImages", image), "appStoreVersionLocalization": here}))["id"]
+        # Before the next one is laid. So if Apple's word for a new picture is not clear to us, the first one shows it.
+        wait_for_places(lambda id=placed[image]: [p for p in page.placed() if p["placement"] == id],
+                        "the new picture " + picture["file"], "no old one was removed. It may stand beside the old ones now")
     order = [placed[image] for image in images]
+    if not set(order) <= {p["placement"] for p in page.placed() if finished(p)}:
+        raise Stop("not all new pictures stand on the page and are finished, so no old one was removed")
     for old in page.pictures:
         if old["placement"] not in order:
             apple.call("DELETE", "appAssetLibraryPlacements/" + old["placement"])  # it stays in Apple's library
