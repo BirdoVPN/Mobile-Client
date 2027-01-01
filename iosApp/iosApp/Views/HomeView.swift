@@ -576,7 +576,15 @@ struct HomeView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
 
-            if let trip = vpnVM.breakerTrip {
+            if let words = vpnVM.leftVPNWords {
+                // The sign-in is over, and the VPN ran on. Before anything
+                // else: signing in again is what helps.
+                ErrorBanner(words, icon: "exclamationmark.circle")
+                PrimaryButton("Sign in", variant: .secondary, height: 44) {
+                    authVM.requestSignIn(.generic, saying: SignedOutNotice.expired)
+                }
+                .accessibilityIdentifier("home_expired_sign_in")
+            } else if let trip = vpnVM.breakerTrip {
                 // P1-ios-redial-loop-blackhole. Takes priority over `error`: the
                 // fail-open provokes an OS `.disconnected` whose generic
                 // "Tunnel failed: …" would otherwise land in `error` a moment
@@ -687,7 +695,7 @@ struct HomeView: View {
 
             connectButton
 
-            if isGuest { guestNote }
+            if isGuest, vpnVM.leftVPNWords == nil { guestNote }
         }
         .frame(maxWidth: 480) // AdaptiveContainer parity (Android §8)
         .padding(.horizontal, BirdoTheme.Spacing.screenH)
@@ -699,6 +707,7 @@ struct HomeView: View {
                    value: vpnVM.isConnected)
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.error)
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.breakerTrip)
+        .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.leftVPNWords)
         .animation(anim(BirdoTheme.Motion.easeStandard()),
                    value: vpnVM.isReapplyingSettings)
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.settingsNote)

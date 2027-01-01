@@ -173,9 +173,10 @@ enum LocalSignOut {
 }
 
 /// #485 review — the anonymous account number stored on this device belongs
-/// to the session signed in on it, and to nothing else: never a previous
-/// account's number kept across a sign-out, an expired session or a sign-in
-/// that did not say what the new number is.
+/// to the session signed in on it: never a previous account's number kept
+/// across a sign-out or a sign-in that did not say what the new number is. It
+/// stays when that session ran out by itself (`StoredSignIn.ranOut`), and a
+/// start of the app leaves a stored number where it is.
 enum AnonymousNumberRecord {
     /// After a sign-in's tokens are stored. An anonymous sign-in records the
     /// number the server or the user gave for THIS account; given none, it
@@ -202,49 +203,6 @@ enum AnonymousNumberRecord {
         // MR-1707: a masked answer (`ANON_NUMBER_MASKING`) leaves the stored
         // number as it was; asterisks never overwrite it.
         if let number = AnonNumberMask.storable(number) { store.saveAnonymousId(number) }
-    }
-
-    /// The UserDefaults flag of `purgeStaleOnLaunch`.
-    static let stalePurgeDoneKey = "stale_anonymous_id_purged_v1"
-
-    enum PurgeOutcome: Equatable, Sendable {
-        /// Done on an earlier launch.
-        case alreadyDone
-        /// Signed in: the stored number is this session's, and its sign-out
-        /// wipes it (`LocalSignOut`). The purge waits for a signed-out launch.
-        case signedIn
-        /// Signed out with no number stored: nothing to purge; done.
-        case nothingStored
-        /// Signed out with a number stored: removed; done.
-        case purged
-        /// Nothing could be read, or the removal did not stick: next launch.
-        case retryNextLaunch
-    }
-
-    /// One-time, at launch. Builds before the sign-out wipe kept
-    /// `anonymous_id` after a sign-out, and an expired session's clean-up
-    /// kept it as well, so a device signed out on one of those builds still
-    /// holds a previous account's number. Only ever removed while SIGNED OUT,
-    /// when no screen reads it.
-    ///
-    /// - Parameter protectedDataAvailable: false before the first unlock after
-    ///   a boot, when an absent number proves nothing (see `InstallIdentity`).
-    @discardableResult
-    static func purgeStaleOnLaunch(defaults: UserDefaults,
-                                   store: any InstallIdentityStore,
-                                   signedIn: Bool,
-                                   protectedDataAvailable: Bool) -> PurgeOutcome {
-        guard protectedDataAvailable else { return .retryNextLaunch }
-        if defaults.bool(forKey: stalePurgeDoneKey) { return .alreadyDone }
-        guard !signedIn else { return .signedIn }
-        var outcome = PurgeOutcome.nothingStored
-        if store.anonymousId != nil {
-            store.clearAnonymousId()
-            guard store.anonymousId == nil else { return .retryNextLaunch }
-            outcome = .purged
-        }
-        defaults.set(true, forKey: stalePurgeDoneKey)
-        return outcome
     }
 }
 

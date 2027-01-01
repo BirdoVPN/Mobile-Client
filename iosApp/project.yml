@@ -304,6 +304,10 @@ targets:
       # changed setting and the screens may do with it. Foundation-only, pinned
       # by RunningRouteTests.
       - path: iosApp/Services/RunningRoute.swift
+      # What becomes of the VPN and of the account number when a sign-in is
+      # over, and of a VPN whose key is gone. Foundation and CryptoKit only,
+      # pinned by SessionExpiryTests.
+      - path: iosApp/Services/SessionExpiry.swift
       # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.

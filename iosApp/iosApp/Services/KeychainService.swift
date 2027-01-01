@@ -90,7 +90,8 @@ final class KeychainService: @unchecked Sendable {
     /// Wiped by `clearAnonymousId()` on sign-out (`LocalSignOut.wipe`, as
     /// Android drops its pending id), account deletion and switching to an
     /// email account, and on the first launch of a fresh install
-    /// (`InstallIdentity`, MR-1726).
+    /// (`InstallIdentity`, MR-1726). It stays when the sign-in ran out by
+    /// itself (`StoredSignIn.ranOut`).
     var anonymousId: String? { read(.anonymousId) }
     /// Owner item 97: this device's CURRENT session was signed in with Sign in
     /// with Apple. `/auth/me` does not say whether an account is Apple-linked,
@@ -200,6 +201,15 @@ final class KeychainService: @unchecked Sendable {
         clearAllSharedSecrets()
     }
 
+    /// The sign-in is over, and a VPN may run on: `clear` without what the
+    /// tunnel needs. That goes when the VPN is off (`LeftVPN`).
+    func clearSignIn() {
+        session.clear(in: self)
+        delete(.userEmail)
+        delete(.signInMethod)
+        delete(.heldDeletionFiledHere)
+    }
+
     // MARK: - Shared Secrets (host app ↔ PacketTunnel extension)
 
     /// Store a secret readable by both the host app and the PacketTunnel
@@ -253,7 +263,7 @@ final class KeychainService: @unchecked Sendable {
         SecItemDelete(query as CFDictionary)
     }
 
-    private func clearAllSharedSecrets() {
+    func clearAllSharedSecrets() {
         // `hb_access_token`: the tunnel extension's heartbeat bearer token
         // (VPNManager.heartbeatTokenAccount, audit D-13) — a session
         // credential, so it dies with the session.

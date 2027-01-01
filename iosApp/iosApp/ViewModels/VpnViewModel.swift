@@ -880,6 +880,9 @@ final class VpnViewModel: ObservableObject {
     }
 
     func disconnect() {
+        // Ended on purpose: nothing is said about a VPN that outlived its
+        // sign-in.
+        forgetLeftVPN()
         // A user-initiated teardown wins over any pending settings blip.
         isReapplyingSettings = false
         relayRetryGeneration &+= 1
@@ -949,7 +952,8 @@ final class VpnViewModel: ObservableObject {
     /// Local only. The erasure already revoked every peer of the account on
     /// the nodes, and the session that would authorise a slot release no
     /// longer exists — a release here would only earn a 401 (and a second
-    /// sign-out through `onUnauthorized`).
+    /// sign-out through `onUnauthorized`). For the same reason a sign-in to
+    /// another account ends an older sign-in's VPN with it (`signedIn`).
     /// - Returns: whether a tunnel was up or coming up.
     @discardableResult
     func tearDownForAccountDeletion() -> Bool {
@@ -1123,6 +1127,7 @@ final class VpnViewModel: ObservableObject {
         case .queue:
             debugLog("[VpnViewModel] reapply: the tunnel is busy — the change waits until it is up again")
             reapplyQueued = true
+            isQueuedForSignIn = false
             return
         case .apply:
             reapplyQueued = false
@@ -1175,7 +1180,13 @@ final class VpnViewModel: ObservableObject {
     /// `applyQueuedReapply()` once the session is up, proven and idle; dropped
     /// by a dial or disconnect of the app's own, since a new dial reads the
     /// settings itself.
-    private var reapplyQueued = false
+    private var reapplyQueued = false {
+        didSet { if !reapplyQueued { isQueuedForSignIn = false } }
+    }
+
+    /// What waits is a rebuild for a new sign-in (`signedIn`). No setting was
+    /// changed, so the app says nothing about one.
+    private var isQueuedForSignIn = false
 
     /// Apply a kept settings change if the tunnel can take it now. Called when
     /// a handshake is proven and when a live rebuild ends.
@@ -1188,8 +1199,12 @@ final class VpnViewModel: ObservableObject {
                                                  isReconnecting: isReconnecting,
                                                  dialGateOpen: dialGateOpen,
                                                  isReapplying: isReapplyingSettings) else { return }
+        let saysNothing = isQueuedForSignIn && settingsNote == nil
         reapplyQueued = false
         reapplySettings()
+        guard saysNothing else { return }
+        settingsNote = nil
+        isQueuedForSignIn = reapplyQueued
     }
 
     /// Wait for the teardown we just requested to ACTUALLY land.
@@ -1517,6 +1532,8 @@ final class VpnViewModel: ObservableObject {
     /// | A tunnel the extension holds carries traffic again | YES — by the extension, `HeldTunnel` |
     func checkCircuitBreaker() {
         actOnTunnelHeartbeat()
+        checkLostKey()
+        askLeftVPN()
         let store = TunnelBreakerStore.shared
         guard let record = store.record else {
             breakerTrip = nil
@@ -1647,6 +1664,101 @@ final class VpnViewModel: ObservableObject {
     /// retries, while a pass that did act does not re-tear-down every 30 s.
     private var failOpenAppliedFor: TunnelBreakerRecord?
 
+    // MARK: - A VPN whose key is gone
+
+    /// iOS would dial the VPN again and cannot: the rule goes off, so that the
+    /// device is online, and the app says so. Whoever is signed in, or nobody.
+    private func checkLostKey() {
+        guard !isCheckingKey, keyLook.isLost else { return }
+        isCheckingKey = true
+        Task { [weak self] in
+            let isLost = await LostVPNKey.isLost(
+                look: { [weak self] in self?.keyLook ?? LostVPNKey.Look(isBusy: false, redials: false, hasKeys: nil) },
+                pause: { try? await Task.sleep(for: LostVPNKey.pause) })
+            guard let self else { return }
+            self.isCheckingKey = false
+            guard isLost, self.vpnManager.failOpenAndStop() else { return }   // retried at the next check
+            self.releaseServerSlot()
+            self.resetSessionState()
+            self.clearCircuitBreaker()
+            // What the extension wrote down about its start is said here.
+            _ = self.vpnManager.takeExtensionFailure()
+            self.error = LostVPNKey.ended
+        }
+    }
+
+    private var isCheckingKey = false
+
+    /// The rule counts only when both this app and the system hold it: the app
+    /// may just have ended the VPN, or somebody switched it off in the Settings
+    /// of iOS.
+    private var keyLook: LostVPNKey.Look {
+        let isBusy = isConnected || vpnManager.tunnelIsUp == true || isRebuildingLive || isTearingDownForRedial
+            || isSwitching || isReapplyingSettings || appDialWaits
+        let redials = vpnManager.killSwitchState?.redialsOnDrop == true && killSwitchSystem?.redialsOnDrop == true
+        return LostVPNKey.Look(isBusy: isBusy, redials: redials,
+                               hasKeys: redials && !isBusy ? vpnManager.hasTunnelKeys : nil)
+    }
+
+    // MARK: - A VPN that outlived its sign-in
+
+    /// What is known of it (`LeftVPN`). nil: there is none, or nobody has asked.
+    @Published private var leftVPN: LeftVPN.State?
+    private var isAskingLeftVPN = false
+
+    /// What Home says about it. The words change with the VPN.
+    var leftVPNWords: String? {
+        LeftVPN.words(leftVPN, isProtected: isProtected && !isReconnecting)
+    }
+
+    /// Ask the tunnel at every check whether it answers.
+    private func askLeftVPN() {
+        guard LeftVPN.isKept(in: .standard), vpnManager.tunnelIsUp == true, !isAskingLeftVPN else { return }
+        isAskingLeftVPN = true
+        Task { [weak self] in
+            let answers = await self?.vpnManager.tunnelAnswers() ?? false
+            guard let self else { return }
+            self.isAskingLeftVPN = false
+            guard LeftVPN.isKept(in: .standard), self.vpnManager.tunnelIsUp == true else { return }
+            self.leftVPN = answers ? .answers : .silent
+        }
+    }
+
+    /// The VPN is off, so what it needed goes too.
+    /// - Parameter wasOn: it was on until now. Then the app says that it is off.
+    private func leftVPNIsOff(wasOn: Bool) {
+        guard LeftVPN.isKept(in: .standard) else { return }
+        LeftVPN.forget(in: .standard)
+        keychain.clearAllSharedSecrets()
+        leftVPN = wasOn ? .off : nil
+    }
+
+    private func forgetLeftVPN() {
+        LeftVPN.forget(in: .standard)
+        leftVPN = nil
+    }
+
+    /// Somebody has signed in (`AuthViewModel.onSignedIn`).
+    /// - Parameter keepsVPN: a VPN that still runs belongs to the same account.
+    func signedIn(keepsVPN: Bool) {
+        forgetLeftVPN()
+        guard isConnected || isConnecting || isReconnecting
+                || vpnManager.killSwitchState?.redialsOnDrop == true else { return }
+        guard !keepsVPN else {
+            // The tunnel still checks in with the old sign-in. It is rebuilt
+            // on its route once the server list is there, as for a changed
+            // setting, and then checks in with the new one.
+            isQueuedForSignIn = !reapplyQueued
+            reapplyQueued = true
+            return
+        }
+        // Here only: the sign-in that could release its slot is over.
+        tearDownForAccountDeletion()
+        clearCircuitBreaker()
+        TunnelBreakerStore.shared.clearHeartbeatRecords()
+        error = LeftVPN.wasAnotherAccounts
+    }
+
     // MARK: - The extension's heartbeat (MR-2524)
 
     /// Carry out what the tunnel extension's own heartbeat decided with
@@ -1685,6 +1797,10 @@ final class VpnViewModel: ObservableObject {
     private func actOnTunnelHeartbeat() {
         let store = TunnelBreakerStore.shared
         guard let handOff = store.heartbeatHandOff else { return }
+        // Nobody is signed in: there is no new key to ask for, and a tunnel
+        // that is dead ends through the breaker. The keychain says it, because
+        // the first pass runs before `isSignedIn` is wired.
+        guard keychain.accessToken != nil || keychain.refreshToken != nil else { return }
         // The gate (`HeartbeatHandOffGate`, run by HeartbeatRouteTests).
         switch HeartbeatHandOffGate.admit(handOffKeyId: handOff.keyId, activeKeyId: activeKeyId,
                                           isConnected: isConnected,
@@ -1896,7 +2012,7 @@ final class VpnViewModel: ObservableObject {
             // Prefer the extension's own account of what went wrong: it names
             // the exact failure (a keychain read, a config parse) where iOS's
             // lastDisconnectError is often nil or generic.
-            if isConnected || isConnecting {
+            if isConnected || isConnecting, error != LostVPNKey.ended {
                 // MR-2212: the retry's own dial went down before it could
                 // answer (not the teardown that precedes it): its "Trying
                 // another server…" is over, and the reason below is the answer.
@@ -1928,6 +2044,7 @@ final class VpnViewModel: ObservableObject {
             bytesSent = 0
             stopStatsTimer()
             stopHeartbeat()
+            if !redialsOnDrop { leftVPNIsOff(wasOn: wasConnected) }
             // #351: the session a revert restored is over, so its marker is
             // spent. Bounding it here is what stops a revert whose restore
             // never raised `.connected` at all from describing the NEXT
@@ -1996,6 +2113,7 @@ final class VpnViewModel: ObservableObject {
         lastHeartbeatOkAt = nil
         stopStatsTimer()
         stopHeartbeat()
+        leftVPNIsOff(wasOn: true)
     }
 
     /// Live server switch (Review #3). Tapping a different node while connected
@@ -3184,7 +3302,7 @@ final class VpnViewModel: ObservableObject {
     }
 
     private func sendHeartbeat() async {
-        guard isConnected, let keyId = activeKeyId else { return }
+        guard hasSession, isConnected, let keyId = activeKeyId else { return }
         let result: HeartbeatResult
         do {
             result = try await api.heartbeat(keyId: keyId)

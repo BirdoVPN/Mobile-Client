@@ -571,6 +571,11 @@ final class AuthViewModel: ObservableObject {
     /// signal that drives it). Idempotent; may be nil before the shell wires it.
     var onLogout: (() -> Void)?
 
+    /// Somebody has signed in, and a VPN of an earlier sign-in may still run.
+    /// ContentView hands it to VpnViewModel, before the new session is used.
+    /// - Parameter keepsVPN: that VPN belongs to the same account.
+    var onSignedIn: ((_ keepsVPN: Bool) -> Void)?
+
     // MARK: - Derived State
 
     /// No account on this device. The app is fully usable in this state —
@@ -724,23 +729,34 @@ final class AuthViewModel: ObservableObject {
                 // /auth/me and /vpn/stats wait until they leave it.
                 hydrationAwaitsConsentScreen = true
             }
+        } else if install.storedSessionUnusable {
+            // A previous install's session that a failed clean-up left behind.
+            // A local sign-out's wipe, the account number included.
+            LocalSignOut.wipe(keychain)
         } else {
-            // Both tokens dead (or a previous install's session a failed
-            // clean-up left behind): purge the leftovers so no half-expired
-            // session lingers in the keychain. A local sign-out's wipe, the
-            // account number included (#485 review): `clear()` alone kept
-            // `anonymous_id`, a signed-out device's copy of a previous
-            // account's number.
-            if keychain.accessToken != nil || keychain.refreshToken != nil || keychain.storedRefreshTokenIsSpent {
-                LocalSignOut.wipe(keychain)
-            }
+            endStoredSignIn()
         }
-        // #485 review: a device signed out on an older build still holds that
-        // account's number. Removed once, on a signed-out launch only.
-        AnonymousNumberRecord.purgeStaleOnLaunch(defaults: defaults,
-                                                 store: keychain,
-                                                 signedIn: sessionLive,
-                                                 protectedDataAvailable: Self.protectedDataAvailable)
+    }
+
+    /// The sign-in this start has found is over. Its tokens go, with what was
+    /// stored beside them. Two things stay:
+    /// - what a VPN needs that runs on. iOS reads its keys whenever it dials
+    ///   it again. `VpnViewModel` removes them once the VPN is off.
+    /// - the account number, when the sign-in ran out by itself. It is the only
+    ///   way back into an account without an e-mail address.
+    private func endStoredSignIn() {
+        let access = keychain.hostLookup(.accessToken)
+        let refresh = keychain.hostLookup(.refreshToken)
+        switch StoredSignIn.of(access: access, refresh: refresh,
+                               refreshIsSpent: keychain.storedRefreshTokenIsSpent, now: Date()) {
+        case .nothing, .live, .unreadable: return
+        case .ranOut: break
+        case .ended: keychain.clearAnonymousId()
+        }
+        // Whose VPN it is, before the tokens that say it are gone.
+        LeftVPN.keep(ownerOf: [refresh, access].map { $0.data.flatMap { String(data: $0, encoding: .utf8) } },
+                     in: .standard)
+        keychain.clearSignIn()
     }
 
     /// False before the first unlock after a boot (iOS only). The host app has
@@ -1276,6 +1292,7 @@ final class AuthViewModel: ObservableObject {
                 return
             }
             sessionEpoch &+= 1
+            onSignedIn?(LeftVPN.staysOn(for: tokens.accessToken, in: .standard))
             AnonymousNumberRecord.recordSignIn(anonymous: true, number: minted, in: keychain)
             keychain.setSignedInWithApple(false)
             isLoggedIn = true
@@ -1924,6 +1941,8 @@ final class AuthViewModel: ObservableObject {
         }
         // MR-2581: a new session, synchronously, before the await below.
         sessionEpoch &+= 1
+        // A VPN that is not this account's ends before the session is used.
+        onSignedIn?(LeftVPN.staysOn(for: tokens.accessToken, in: .standard))
         // L1 (review of #653): a refresh wait, backoff or retry the previous
         // session earned is not this one's, with or without a sign-out first.
         await api.beginSession()
@@ -2063,23 +2082,8 @@ final class AuthViewModel: ObservableObject {
     /// True iff the token parses as a JWT whose `exp` claim is in the future.
     /// Unparseable = expired — fail-safe: never route to Home on garbage.
     private static func isTokenLive(_ token: String?) -> Bool {
-        guard let token, let expiry = jwtExpiry(token) else { return false }
+        guard let token, let expiry = TokenClaims.expiry(of: token) else { return false }
         return expiry > Date()
-    }
-
-    private static func jwtExpiry(_ token: String) -> Date? {
-        let segments = token.split(separator: ".")
-        guard segments.count >= 2 else { return nil }
-        var payload = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while payload.count % 4 != 0 { payload += "=" }
-        guard let data = Data(base64Encoded: payload),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = object["exp"] as? TimeInterval else {
-            return nil
-        }
-        return Date(timeIntervalSince1970: exp)
     }
 
     // MARK: - Error Mapping (spec §8)

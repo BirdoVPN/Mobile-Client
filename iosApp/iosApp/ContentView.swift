@@ -187,6 +187,10 @@ struct ContentView: View {
             authVM.onLogout = { [weak vpnVM] in
                 vpnVM?.resetForLogout()
             }
+            // A sign-in while the VPN of an earlier one still runs.
+            authVM.onSignedIn = { [weak vpnVM] keepsVPN in
+                vpnVM?.signedIn(keepsVPN: keepsVPN)
+            }
 
             // App Store purchase rail (Guideline 3.1.1). Wired here for the
             // same reason as the hooks above: this is the one place that can

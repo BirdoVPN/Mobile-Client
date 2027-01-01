@@ -238,7 +238,8 @@ final class RunningRouteTests: XCTestCase {
         let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
         let reset = try member("private func resetSessionState() {", in: vm)
         XCTAssertTrue(reset.contains("settingsNote = nil"))
-        XCTAssertEqual(count("settingsNote = nil", in: vm), 4, "connect, Multi-Hop connect, the end, a new connection")
+        XCTAssertEqual(count("settingsNote = nil", in: vm), 5,
+                       "connect, Multi-Hop connect, the end, a new connection, a rebuild for a sign-in")
         let status = try member("private func handleStatusChange(_ status: NEVPNStatus) {", in: vm)
         assertInOrder(["case .disconnected, .invalid:", "watch(.disconnected)",
                        "if !isReconnecting, settingsNote != nil { settingsNote = RunningRoute.SettingsStep.nextConnect.note }",
