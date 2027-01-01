@@ -1,3 +1,4 @@
+import NetworkExtension
 import XCTest
 
 /// The second try to save a change of the VPN profile, run against a stand-in
@@ -8,6 +9,7 @@ final class ProfileSaveTests: XCTestCase {
         /// Counts the changes of the system's copy.
         var number = 1
         var dialsAgain = false
+        var server = "old"
         /// Something else that somebody changed outside the app.
         var outside = ""
     }
@@ -167,6 +169,122 @@ final class ProfileSaveTests: XCTestCase {
         XCTAssertTrue(edits.isLatest(second + 100))
     }
 
+    // MARK: - A dial, and a new server
+
+    private struct Refused: Error, Equatable {
+        let save: Int
+    }
+
+    /// iOS for a caller that waits for each answer.
+    private final class Dialling {
+        var system = Copy()
+        var app = Copy()
+        /// iOS refuses every save, in these words.
+        var refusal: ((Int) -> Error)?
+        /// There is no profile to load.
+        var isGone = false
+        /// The user ends the dial while iOS works on this answer.
+        var endsAt = Int.max
+        var saves = 0, loads = 0
+
+        /// Saves as `VPNManager.connect` does: a new server, and no rule.
+        func dial() async throws {
+            try await ProfileSave.run(change: { try self.save() }, reload: { try self.load() },
+                                      helps: ProfileSave.canHelp,
+                                      isWanted: { self.saves + self.loads < self.endsAt })
+        }
+
+        private func save() throws {
+            saves += 1
+            app.dialsAgain = false
+            app.server = "new"
+            if let refusal { throw refusal(saves) }
+            guard app.number == system.number else { throw Refused(save: saves) }
+            app.number += 1
+            system = app
+        }
+
+        private func load() throws {
+            loads += 1
+            if isGone { throw CancellationError() }
+            app = system
+        }
+
+        /// The dial's refusal, nil when it went through.
+        func refused() async -> Error? {
+            do {
+                try await dial()
+                return nil
+            } catch {
+                return error
+            }
+        }
+    }
+
+    func testADialWhoseSaveIsTakenSavesOnce() async throws {
+        let phone = Dialling()
+        try await phone.dial()
+        XCTAssertEqual(phone.system.server, "new")
+        XCTAssertEqual([phone.saves, phone.loads], [1, 0])
+    }
+
+    /// The profile was changed outside the app since the app loaded it. The dial
+    /// goes through at the first tap, and what it sets counts, not that copy.
+    func testADialGoesThroughWithAnOutdatedCopy() async throws {
+        let phone = Dialling()
+        phone.system = Copy(number: 2, dialsAgain: true, server: "old", outside: "another change")
+        try await phone.dial()
+        XCTAssertEqual(phone.system, Copy(number: 3, dialsAgain: false, server: "new", outside: "another change"))
+        XCTAssertEqual([phone.saves, phone.loads], [2, 1])
+    }
+
+    func testADialHasNoThirdTry() async {
+        let phone = Dialling()
+        phone.refusal = { Refused(save: $0) }
+        let refused = await phone.refused()
+        XCTAssertEqual(refused as? Refused, Refused(save: 2))
+        XCTAssertEqual([phone.saves, phone.loads], [2, 1])
+        XCTAssertEqual(phone.system, Copy(), "the profile from before is still there")
+    }
+
+    func testADialWithoutAProfileToLoadEndsWithItsRefusal() async {
+        let phone = Dialling()
+        phone.system.number = 2
+        phone.isGone = true
+        let refused = await phone.refused()
+        XCTAssertEqual(refused as? Refused, Refused(save: 1))
+        XCTAssertEqual([phone.saves, phone.loads], [1, 1])
+    }
+
+    /// Ended while iOS refused the save, and while it loaded its copy.
+    func testADialThatHasEndedIsNotSavedAgain() async {
+        for answer in 1...2 {
+            let phone = Dialling()
+            phone.system.number = 2
+            phone.endsAt = answer
+            let refused = await phone.refused()
+            XCTAssertEqual(refused as? Refused, Refused(save: 1), "ended at answer \(answer)")
+            XCTAssertEqual([phone.saves, phone.loads], [1, answer - 1], "ended at answer \(answer)")
+            XCTAssertEqual(phone.system.server, "old", "ended at answer \(answer)")
+        }
+    }
+
+    /// The user does not allow the VPN: iOS is not made to ask again.
+    func testANoOfTheUserIsNotAskedAgain() async {
+        let phone = Dialling()
+        phone.refusal = { _ in NEVPNError(.configurationReadWriteFailed) }
+        let refused = await phone.refused()
+        XCTAssertEqual((refused as? NEVPNError)?.code, .configurationReadWriteFailed)
+        XCTAssertEqual([phone.saves, phone.loads], [1, 0])
+
+        let others: [NEVPNError.Code] = [.configurationInvalid, .configurationDisabled, .connectionFailed,
+                                         .configurationStale, .configurationUnknown]
+        for code in others {
+            XCTAssertTrue(ProfileSave.canHelp(NEVPNError(code)), "code \(code.rawValue)")
+        }
+        XCTAssertTrue(ProfileSave.canHelp(NSError(domain: "another", code: 5)))
+    }
+
     // MARK: - Where it is wired
 
     /// VPNManager without its comments (SwiftSourceScan), LF only.
@@ -211,13 +329,51 @@ final class ProfileSaveTests: XCTestCase {
     /// later one, from before it is made.
     func testEveryOtherChangeEndsTheSecondTry() throws {
         let manager = try managerCode()
-        for (change, begin, edit) in [
-            ("func connect(config:", "profileEdits.begin(rule: false)", "mgr.protocolConfiguration = proto"),
-            ("private func applyLiveProfile(", "profileEdits.begin()", "proto.providerConfiguration = persisted"),
-            ("func disconnect() {", "profileEdits.begin(rule: false)", "mgr.isOnDemandEnabled = false"),
-            ("func failOpenAndStop() -> Bool {", "profileEdits.begin(rule: false)", "Self.applyKillSwitchFlags("),
+        for (change, steps) in [
+            ("func connect(config:",
+             ["profileEdits.begin(rule: false)", "mgr.protocolConfiguration = proto", "try await Self.save(mgr)"]),
+            ("private func applyLiveProfile(",
+             ["profileEdits.begin()", "proto.providerConfiguration = persisted", "try await Self.save(mgr)"]),
+            ("func disconnect() {",
+             ["profileEdits.begin(rule: false)", "mgr.isOnDemandEnabled = false", "mgr.saveToPreferences {"]),
+            ("func failOpenAndStop() -> Bool {",
+             ["profileEdits.begin(rule: false)", "Self.applyKillSwitchFlags(", "mgr.saveToPreferences {"]),
         ] {
-            assertInOrder([begin, edit, "saveToPreferences {"], in: try body(change, in: manager))
+            assertInOrder(steps, in: try body(change, in: manager))
         }
+    }
+
+    /// All that a dial sets on the profile is set before each of its saves. The
+    /// keys go, and the start is given up, only when both have been refused.
+    func testADialIsSavedThisWay() throws {
+        let connect = try body("func connect(config:", in: try managerCode())
+        let sets = ["mgr.protocolConfiguration = proto", "mgr.isEnabled = true", "mgr.localizedDescription = \"BirdoVPN\"",
+                    "mgr.onDemandRules = nil", "mgr.isOnDemandEnabled = false"]
+        assertInOrder(["TunnelBreakerStore.shared.setOnDemandArmed(false)", "do {", "try await ProfileSave.run(", "change: {"]
+                      + sets + ["try await Self.save(mgr)", "reload: { try await self.reload(mgr) },",
+                                "helps: ProfileSave.canHelp,", "isWanted: { await standing() == .wanted })",
+                                "mgr.loadFromPreferences {", "try mgr.connection.startVPNTunnel()", "} catch {",
+                                "deleteSharedSecret(account: \"wg_private_key\")"], in: connect)
+        let before = try XCTUnwrap(connect.components(separatedBy: "try await ProfileSave.run(").first)
+        for set in sets {
+            XCTAssertFalse(before.contains(set), "\(set) is not set again on the system's copy")
+        }
+    }
+
+    /// A new server for the session keeps the kill switch's rule as the app has
+    /// it, and tells the tunnel only after the save. Then the rule is read.
+    func testANewServerIsSavedThisWay() throws {
+        let manager = try managerCode()
+        assertInOrder(["throw VPNManagerError.noLiveSession", "writeSharedSecret(account: \"wg_private_key\", value: privateKey)",
+                       "defer { refreshKillSwitchState() }", "let edit = profileEdits.begin()",
+                       "try await ProfileSave.run(", "change: {", "mgr.protocolConfiguration = proto",
+                       "store.setOnDemandMark(before)", "try await Self.save(mgr)",
+                       "reload: { try await self.reload(mgr, keepingRuleFor: edit) },",
+                       "isWanted: { self.profileEdits.isLatest(edit) })", "session.sendProviderMessage(data)"],
+                      in: try body("private func applyLiveProfile(", in: manager))
+        assertInOrder(["let dialsAgain = mgr.isOnDemandEnabled", "mgr.loadFromPreferences {", "await MainActor.run {",
+                       "guard dialsAgain, let edit, self.profileEdits.isLatest(edit) else {", "self.keepRuleOff()", "return",
+                       "self.manager?.onDemandRules = [connectRule]", "self.manager?.isOnDemandEnabled = true"],
+                      in: try body("private func reload(", in: manager))
     }
 }

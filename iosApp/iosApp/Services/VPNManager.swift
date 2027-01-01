@@ -313,10 +313,6 @@ final class VPNManager: @unchecked Sendable {
         proto.disconnectOnSleep = false
 
         profileEdits.begin(rule: false)
-        mgr.protocolConfiguration = proto
-        mgr.isEnabled = true
-        mgr.localizedDescription = "BirdoVPN"
-
         // On-demand: NEVER arm it before the tunnel is actually up (finding #5).
         // Arming persists a NEOnDemandRuleConnect that survives even if the
         // failure path below deletes the server-side peer — iOS would then
@@ -325,17 +321,24 @@ final class VPNManager: @unchecked Sendable {
         // "Protected" UI. So we always save with on-demand DISABLED here; the
         // rule is armed only once the connection reaches .connected, via
         // applyKillSwitchFlag() called from VpnViewModel's .connected handler.
-        mgr.onDemandRules = nil
-        mgr.isOnDemandEnabled = false
         TunnelBreakerStore.shared.setOnDemandArmed(false)
 
         do {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                mgr.saveToPreferences { error in
-                    if let error { cont.resume(throwing: error) }
-                    else { cont.resume() }
-                }
-            }
+            // A save that iOS refuses gets a second try on the system's own copy.
+            // Everything this dial sets stands in `change`: it is set again
+            // there, whatever that copy says.
+            try await ProfileSave.run(
+                change: {
+                    mgr.protocolConfiguration = proto
+                    mgr.isEnabled = true
+                    mgr.localizedDescription = "BirdoVPN"
+                    mgr.onDemandRules = nil
+                    mgr.isOnDemandEnabled = false
+                    try await Self.save(mgr)
+                },
+                reload: { try await self.reload(mgr) },
+                helps: ProfileSave.canHelp,
+                isWanted: { await standing() == .wanted })
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 mgr.loadFromPreferences { error in
                     if let error { cont.resume(throwing: error) }
@@ -498,24 +501,31 @@ final class VPNManager: @unchecked Sendable {
         } else {
             deleteSharedSecret(account: "wg_preshared_key")
         }
+        // The rule goes along with the save below, also one that somebody has
+        // switched off outside the app: what comes of it is read at the end.
+        defer { refreshKillSwitchState() }
         // 2. Persist. onDemandRules / isOnDemandEnabled / includeAllNetworks are
         //    deliberately NOT touched: the kill switch stays armed for the whole
         //    swap. That is the entire point of this method. Saving while
         //    connected does not restart the session; the running tunnel is
         //    reconfigured in step 3, and the persisted profile is what an OS
         //    re-dial would start.
-        profileEdits.begin()
+        let edit = profileEdits.begin()
         var persisted: [String: Any] = [:]
         for (key, value) in providerConfiguration { persisted[key] = value }
         proto.providerConfiguration = persisted
         proto.serverAddress = serverAddress
-        mgr.protocolConfiguration = proto
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            mgr.saveToPreferences { error in
-                if let error { cont.resume(throwing: error) }
-                else { cont.resume() }
-            }
-        }
+        try await ProfileSave.run(
+            change: {
+                mgr.protocolConfiguration = proto
+                let store = TunnelBreakerStore.shared
+                if let before = store.onDemandMark.beforeSave(withRule: mgr.isOnDemandEnabled) {
+                    store.setOnDemandMark(before)
+                }
+                try await Self.save(mgr)
+            },
+            reload: { try await self.reload(mgr, keepingRuleFor: edit) },
+            isWanted: { self.profileEdits.isLatest(edit) })
         // 3. Reconfigure the running tunnel. Keychain REFS ride the message,
         //    never the material — exactly as providerConfiguration does; the
         //    access token already rides providerConfiguration (reviewed at
@@ -540,6 +550,43 @@ final class VPNManager: @unchecked Sendable {
         }
         guard ok else {
             throw VPNManagerError.reconfigureRefused(refusal ?? "tunnel refused the reconfigure")
+        }
+    }
+
+    /// `saveToPreferences`, waited for.
+    private static func save(_ mgr: NETunnelProviderManager) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            mgr.saveToPreferences { error in
+                if let error { cont.resume(throwing: error) }
+                else { cont.resume() }
+            }
+        }
+    }
+
+    /// The system's copy of the profile in the place of the app's, for a second
+    /// try to save (`ProfileSave`). The rule that dials the VPN again is then
+    /// the one the app has set, not the one iOS had.
+    ///
+    /// - Parameter edit: a change that leaves the rule as the app has it. nil
+    ///   for one that sets the rule itself.
+    private func reload(_ mgr: NETunnelProviderManager, keepingRuleFor edit: Int? = nil) async throws {
+        let dialsAgain = mgr.isOnDemandEnabled
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            mgr.loadFromPreferences { error in
+                if let error { cont.resume(throwing: error) }
+                else { cont.resume() }
+            }
+        }
+        // On the main queue, as a Disconnect: it comes before or after.
+        await MainActor.run {
+            guard dialsAgain, let edit, self.profileEdits.isLatest(edit) else {
+                self.keepRuleOff()
+                return
+            }
+            let connectRule = NEOnDemandRuleConnect()
+            connectRule.interfaceTypeMatch = .any
+            self.manager?.onDemandRules = [connectRule]
+            self.manager?.isOnDemandEnabled = true
         }
     }
 

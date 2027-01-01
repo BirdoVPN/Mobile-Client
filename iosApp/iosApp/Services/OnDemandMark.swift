@@ -13,7 +13,7 @@ import Foundation
 /// | Who | Writes |
 /// |---|---|
 /// | the app, after a fresh reading of the system's copy | `armed` or `disarmed` (`correction`) |
-/// | the app, before it saves the rule | `unsure`; its reading after the save settles it |
+/// | the app, before it saves the rule, also along with a new server | `unsure`; its reading after the save settles it |
 /// | the app, before it takes the rule off | `disarmed` |
 /// | the extension, stopped from outside | `unsure` in place of `armed` (`afterStop`) |
 ///
@@ -45,6 +45,14 @@ enum OnDemandMark: String, CaseIterable, Sendable {
     func afterStop(reason: Int, endedItself: Bool) -> OnDemandMark? {
         guard self == .armed, !endedItself, !Self.reasonsApartFromTheRule.contains(reason) else { return nil }
         return .unsure
+    }
+
+    /// What to write before a save of the profile, nil to leave the mark alone.
+    /// The rule in the app's copy goes along with every save, also one that
+    /// somebody has switched off outside the app: "no rule" can be wrong from
+    /// then on.
+    func beforeSave(withRule: Bool) -> OnDemandMark? {
+        withRule && self == .disarmed ? .unsure : nil
     }
 
     /// The reasons that say something about the network, the extension or the

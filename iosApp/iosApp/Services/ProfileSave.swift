@@ -30,6 +30,39 @@ enum ProfileSave {
             }
         }
     }
+
+    /// The same for a caller that waits for the end: a dial, or a new server for
+    /// the running session. It throws when nothing was saved: what the last save
+    /// threw.
+    ///
+    /// - Parameters:
+    ///   - change: sets everything the caller wants in the profile, and saves
+    ///     it. The second time it does so on the system's copy.
+    ///   - helps: a second try can help against this refusal.
+    static func run(change: () async throws -> Void,
+                    reload: () async throws -> Void,
+                    helps: (Error) -> Bool = { _ in true },
+                    isWanted: () async -> Bool) async throws {
+        let refusal: Error
+        do {
+            try await change()
+            return
+        } catch {
+            refusal = error
+        }
+        guard helps(refusal), await isWanted() else { throw refusal }
+        do { try await reload() } catch { throw refusal }
+        guard await isWanted() else { throw refusal }
+        try await change()
+    }
+
+    /// Whether a second try can help a dial. The first dial of all has iOS ask
+    /// the user whether the app may add a VPN, and a no comes back as
+    /// `NEVPNError.configurationReadWriteFailed`: a second save would ask again.
+    static func canHelp(_ refusal: Error) -> Bool {
+        let error = refusal as NSError
+        return !(error.domain == "NEVPNErrorDomain" && error.code == 5)
+    }
 }
 
 /// Which of the app's changes of the VPN profile is the latest, and whether iOS

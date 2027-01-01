@@ -141,6 +141,19 @@ final class OnDemandMarkTests: XCTestCase {
         XCTAssertFalse(OnDemandMark.disarmed.holdsTheTunnel)
     }
 
+    // MARK: - A save that takes the rule along
+
+    /// A new server for the session: the app's copy goes to iOS with the rule
+    /// in it, also when somebody has switched the rule off there.
+    func testASaveWithTheRuleEndsTheWordThatThereIsNone() {
+        XCTAssertEqual(OnDemandMark.disarmed.beforeSave(withRule: true), .unsure)
+        XCTAssertNil(OnDemandMark.unsure.beforeSave(withRule: true))
+        XCTAssertNil(OnDemandMark.armed.beforeSave(withRule: true), "the save changes nothing about the rule")
+        for before in OnDemandMark.allCases {
+            XCTAssertNil(before.beforeSave(withRule: false), "\(before), without the kill switch")
+        }
+    }
+
     // MARK: - Where it is wired
 
     private func slice(_ text: String, from start: String, to end: String,
@@ -207,7 +220,8 @@ final class OnDemandMarkTests: XCTestCase {
 
     /// Each place in the app and the extension that writes the mark, with what
     /// it writes. "Armed" can come from the reading alone (`correction`), and
-    /// "unsure" from the app's own arming or from a stop (`afterStop`).
+    /// "unsure" from the app's own arming, from a save that takes the rule along
+    /// (`beforeSave`) or from a stop (`afterStop`).
     func testNothingButTheReadingSaysArmed() throws {
         var writes: [String: [String]] = [:]
         for folder in ["iosApp", "PacketTunnel"] {
@@ -231,13 +245,16 @@ final class OnDemandMarkTests: XCTestCase {
                        ["setOnDemandArmed(_ armed: Bool)", "setOnDemandMark(_ mark: OnDemandMark)",
                         "setOnDemandMark(armed ? .unsure : .disarmed)"])
         let manager = writes["VPNManager.swift"] ?? []
-        XCTAssertEqual(manager.filter { $0 != "setOnDemandArmed(false)" }, ["setOnDemandMark(mark)", "setOnDemandMark(.unsure)"])
+        XCTAssertEqual(manager.filter { $0 != "setOnDemandArmed(false)" },
+                       ["setOnDemandMark(mark)", "setOnDemandMark(before)", "setOnDemandMark(.unsure)"])
         XCTAssertGreaterThan(manager.count, 2)
 
-        // `mark` is the reading's, and `after` is the stop's.
+        // `mark` is the reading's, `before` the save's, and `after` the stop's.
         let vpn = try code("iosApp/Services/VPNManager.swift")
         XCTAssertEqual(vpn.components(separatedBy: "if let mark = ").count - 1, 1)
         XCTAssertTrue(vpn.contains("if let mark = OnDemandMark.correction(of: store.onDemandMark, by: state) {"))
+        XCTAssertEqual(vpn.components(separatedBy: "if let before = ").count - 1, 1)
+        XCTAssertTrue(vpn.contains("if let before = store.onDemandMark.beforeSave(withRule: mgr.isOnDemandEnabled) {"))
         let stop = slice(try code("PacketTunnel/PacketTunnelProvider.swift"), from: "override func stopTunnel(", to: "\n    }\n")
         assertInOrder(["let mark = TunnelBreakerStore.shared.onDemandMark",
                        "if let after = mark.afterStop(reason: reason.rawValue, endedItself: endedItself) {",
