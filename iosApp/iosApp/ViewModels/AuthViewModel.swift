@@ -683,6 +683,7 @@ final class AuthViewModel: ObservableObject {
         // may read back yet.
         let install = InstallIdentity.checkOnLaunch(defaults: .standard,
                                                     store: keychain,
+                                                    proof: .ofThisApp(),
                                                     protectedDataAvailable: Self.protectedDataAvailable,
                                                     mintDeviceId: InstallIdentity.mintDeviceId)
         if install == .discardedPreviousInstall {
