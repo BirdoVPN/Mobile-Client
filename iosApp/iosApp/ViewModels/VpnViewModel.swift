@@ -3591,20 +3591,23 @@ final class VpnViewModel: ObservableObject {
         BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)
     }
 
-    /// Fire-and-forget `DELETE /vpn/connections/{keyId}`. Best effort: if the
-    /// request fails, the next connect from this deviceId reclaims the slot
-    /// server-side and eviction covers the rest. NEVER routed through the
-    /// unauthorized hook — this can legitimately run mid-logout.
+    /// Fire-and-forget `DELETE /vpn/connections/{keyId}`: ONE request with the
+    /// access token on file and never a renewal of the session, as at a
+    /// sign-out (`APIClient.releasePeerForSignOut`). The tunnel is taken down
+    /// beside it, and a renewal belongs on a path that stays. It holds nobody
+    /// up (`SignOutRevocation.releaseBeside`). Best effort: with no usable
+    /// access token nothing is sent, and nobody is told when the request fails.
+    /// The next connect from this deviceId reclaims the slot server-side, and
+    /// the server's stale-connection sweep covers the rest.
+    /// NEVER routed through the unauthorized hook — this can legitimately run
+    /// mid-logout.
     private func releaseServerSlot() {
         guard let keyId = activeKeyId else { return }
         setActiveKeyId(nil)
-        Task { [api] in
-            do {
-                try await api.disconnect(keyId: keyId)
-            } catch {
-                debugLog("[VpnViewModel] connection slot release failed: %@",
-                         error.localizedDescription)
-            }
+        // Read now: a sign-out that follows wipes the keychain.
+        let bearer = api.storedAccessToken
+        SignOutRevocation.releaseBeside(bearer: bearer, now: Date()) { [api] in
+            await api.releasePeerForSignOut(keyId: keyId, bearer: $0)
         }
     }
 

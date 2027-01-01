@@ -251,6 +251,124 @@ final class SignOutRevocationTests: XCTestCase {
                        "the release and one server half in logout()")
     }
 
+    // MARK: - An ordinary Disconnect
+
+    private actor Sent {
+        private(set) var bearers: [String] = []
+
+        func add(_ bearer: String) {
+            bearers.append(bearer)
+        }
+    }
+
+    /// A Disconnect goes on in the next line, where the VPN and its block end:
+    /// beside a request that nobody answers, and also when none is sent. This
+    /// test is not `async` on purpose: a release that has to be waited for does
+    /// not compile in it.
+    func testTheReleaseOfADisconnectHoldsNothingUp() {
+        let unanswered = SignOutRevocation.releaseBeside(
+            bearer: jwt(exp: now.timeIntervalSince1970 + 600), now: now,
+            send: { _ in _ = try? await Task.sleep(for: .seconds(600)) })
+        XCTAssertNotNil(unanswered, "the key is not released")
+        unanswered?.cancel()
+        let unusable: [String?] = [nil, "", jwt(exp: now.timeIntervalSince1970 - 10),
+                                   jwt(exp: now.timeIntervalSince1970 + SignOutRevocation.accessTokenSkew - 5)]
+        for bearer in unusable {
+            let request = SignOutRevocation.releaseBeside(
+                bearer: bearer, now: now, send: { _ in XCTFail("sent without a usable access token") })
+            XCTAssertNil(request, "a request is under way: a renewal, or a token the server refuses")
+        }
+    }
+
+    func testTheReleaseOfADisconnectGoesOnceWithTheTokenOnFile() async {
+        let onFile = jwt(exp: now.timeIntervalSince1970 + 600)
+        let sent = Sent()
+        let request = SignOutRevocation.releaseBeside(bearer: onFile, now: now, send: { await sent.add($0) })
+        _ = await request?.value
+        let bearers = await sent.bearers
+        XCTAssertEqual(bearers, [onFile])
+    }
+
+    /// A key that no request released goes with the next connect: that one
+    /// names this device on both routes, also when the app no longer knows the
+    /// key, and the server takes the device's old key out first. When no
+    /// connect follows, the server's stale-connection sweep takes it, and that
+    /// needs nothing from the app.
+    func testTheNextConnectNamesTheDeviceWhoseKeyWasNotReleased() throws {
+        let bodies: [any Encodable] = [
+            ConnectBody(serverNodeId: "node-nl-1", deviceId: "device-1", clientPublicKey: nil,
+                        quantumProtection: nil, pqClientPublicKey: nil, pqClientCanDecapsulate: nil,
+                        rebuild: nil, currentKeyId: nil, dnsFiltering: nil),
+            MultiHopBody(entryNodeId: "node-nl-1", exitNodeId: "node-de-2", deviceId: "device-1",
+                         clientPublicKey: nil, quantumProtection: nil, pqClientPublicKey: nil,
+                         pqClientCanDecapsulate: nil, rebuild: nil, currentKeyId: nil, dnsFiltering: nil),
+        ]
+        for body in bodies {
+            let data = try JSONEncoder().encode(body)
+            let sent = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(sent["deviceId"] as? String, "device-1")
+            XCTAssertNil(sent["currentKeyId"], "the app knows no key any more")
+        }
+        let api = SwiftSourceScan.code(try source("iosApp/Services/APIClient.swift"))
+        let connects = ["ConnectBody(", "MultiHopBody("].map { api.components(separatedBy: $0).count - 1 }
+        XCTAssertFalse(connects.contains(0), "a connect that is not looked at here")
+        XCTAssertEqual(api.components(separatedBy: "deviceId: await deviceContext().id,").count - 1,
+                       connects.reduce(0, +), "a connect that does not name the device leaves its old key")
+    }
+
+    /// The app's half: every place that lets the key go beside a tunnel that is
+    /// taken down releases it once, with the access token on file, and never
+    /// renews the session for it.
+    func testAnOrdinaryDisconnectStartsNoRenewal() throws {
+        let vm = SwiftSourceScan.code(try source("iosApp/ViewModels/VpnViewModel.swift"))
+        let release = slice(vm, from: "    private func releaseServerSlot() {", to: "\n    }\n")
+        let forget = try XCTUnwrap(release.range(of: "setActiveKeyId(nil)"))
+        let read = try XCTUnwrap(release.range(of: "let bearer = api.storedAccessToken"))
+        let beside = try XCTUnwrap(release.range(of: "SignOutRevocation.releaseBeside(bearer: bearer, now: Date())"))
+        let send = try XCTUnwrap(release.range(of: "await api.releasePeerForSignOut(keyId: keyId, bearer: $0)"))
+        XCTAssertLessThan(forget.lowerBound, beside.lowerBound, "a second Disconnect releases the same key again")
+        XCTAssertLessThan(read.lowerBound, beside.lowerBound, "read after the sign-out that follows has wiped it")
+        XCTAssertLessThan(beside.lowerBound, send.lowerBound)
+        XCTAssertEqual(release.components(separatedBy: "api.").count - 1, 2, "one token read, one request")
+        XCTAssertEqual(release.components(separatedBy: "await").count - 1, 1, "the release holds the Disconnect up")
+        // Nobody is told when it fails.
+        for told in ["error", "notice", "onUnauthorized", "logout"] {
+            XCTAssertFalse(release.contains(told), "the release reaches \(told)")
+        }
+        // The one release that may renew is of a key this phone does not ride
+        // (a rebuild in place).
+        XCTAssertEqual(vm.components(separatedBy: "api.disconnect(keyId:").count - 1, 1)
+        let old = slice(vm, from: "    private func release(keyId: String) {", to: "\n    }\n")
+        XCTAssertTrue(old.contains("api.disconnect(keyId:"))
+    }
+
+    /// The app's half: a Disconnect hands the release over and ends the VPN in
+    /// the next line, whatever becomes of the release. The stop takes the block
+    /// with it: the rule that dials again goes first, and the tunnel stops
+    /// whether or not that could be saved.
+    func testADisconnectEndsTheVPNAndItsBlockAtOnce() throws {
+        let vm = SwiftSourceScan.code(try source("iosApp/ViewModels/VpnViewModel.swift"))
+        let disconnect = slice(vm, from: "    func disconnect() {", to: "\n    }\n").split(whereSeparator: \.isWhitespace)
+        XCTAssertEqual(disconnect.suffix(4).joined(separator: " "),
+                       "releaseServerSlot() vpnManager.disconnect() resetSessionState() }",
+                       "something stands between the release and the stop")
+        for word in ["await", "guard", "if", "switch", "while", "for", "return", "throw", "Task", "defer"] {
+            XCTAssertFalse(disconnect.contains { $0 == word }, "a Disconnect may end without the stop: \(word)")
+        }
+
+        let manager = SwiftSourceScan.code(try source("iosApp/Services/VPNManager.swift"))
+        let stop = slice(manager, from: "    func disconnect() {", to: "\n    }\n")
+        let disarm = try XCTUnwrap(stop.range(of: "mgr.isOnDemandEnabled = false"))
+        let rules = try XCTUnwrap(stop.range(of: "mgr.onDemandRules = nil"))
+        let save = try XCTUnwrap(stop.range(of: "mgr.saveToPreferences {"))
+        let end = try XCTUnwrap(stop.range(of: "self?.manager?.connection.stopVPNTunnel()"))
+        XCTAssertLessThan(disarm.lowerBound, save.lowerBound, "iOS dials the tunnel again")
+        XCTAssertLessThan(rules.lowerBound, save.lowerBound, "iOS dials the tunnel again")
+        XCTAssertLessThan(save.lowerBound, end.lowerBound)
+        XCTAssertFalse(stop[save.lowerBound..<end.lowerBound].contains("return"), "a failed save leaves the tunnel up")
+        XCTAssertFalse(stop.contains("await"), "the stop waits for something")
+    }
+
     /// MR-2613 (D-2, review of #475 / #666): the sign-out latch. It is set at
     /// the sign-out's first step, before the teardown, so a dial or a
     /// heartbeat still out refreshes nothing; every refresh goes through the

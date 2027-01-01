@@ -228,6 +228,11 @@ enum SystemBackgroundTime {
         UIApplication.shared.endBackgroundTask(UIBackgroundTaskIdentifier(rawValue: grant))
         #endif
     }
+
+    /// Runs `work` in that time, or on macOS just runs it.
+    static func during(_ work: @escaping @Sendable () async throws -> Void) async throws {
+        try await BackgroundTime.during(begin: begin, end: end, work)
+    }
 }
 
 // MARK: - Clipboard
