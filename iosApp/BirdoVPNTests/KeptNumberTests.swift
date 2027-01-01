@@ -221,7 +221,7 @@ final class KeptNumberTests: XCTestCase {
                        "case .ranOut: break case .ended: keychain.clearAnonymousId() }",
                        "keptNumber = KeptNumber.keep(in: keychain)", "keychain.clearSignIn() }"], in: end)
         XCTAssertEqual(count("keptNumber = KeptNumber.keep(in: keychain)", in: auth), 4)
-        XCTAssertEqual(count("keptNumber = nil", in: auth), 2, "something else than a sign-in forgets it")
+        XCTAssertEqual(count("keptNumber = nil", in: auth), 3, "something else than a sign-in or a confirmed deletion forgets it")
     }
 
     /// Both ways a 401 ends the session. The number is stored before the sign-out takes it, and

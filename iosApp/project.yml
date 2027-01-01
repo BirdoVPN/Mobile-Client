@@ -400,6 +400,10 @@ targets:
       # by DeletionAppleNonceTests; APIClient, AuthViewModel and
       # AppleSignInService cannot be compiled into this bundle.
       - path: iosApp/Services/DeletionAppleNonce.swift
+      # The session a deletion or a hold was begun in: its requests carry that
+      # session's sign-in or none, and only there an answer counts.
+      # Foundation-only, pinned by DeletionSessionTests.
+      - path: iosApp/Services/DeletionSession.swift
       # A-M38: the scaled typography tokens and their modifier. SwiftUI-only
       # (no app types), pinned by DynamicTypeTests at .large and at the
       # accessibility sizes.

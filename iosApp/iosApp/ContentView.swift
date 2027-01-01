@@ -228,7 +228,10 @@ struct ContentView: View {
         // through the binding, leaving a pending continuation armed and an
         // in-flight mint running.
         .sheet(isPresented: $authVM.isPresentingSignIn,
-               onDismiss: { authVM.dismissSignIn() }) {
+               onDismiss: {
+                   authVM.dismissSignIn()
+                   authVM.signInSheetGone()
+               }) {
             Group {
                 if authVM.hasConsented {
                     LoginView(isSheet: true)
@@ -248,6 +251,7 @@ struct ContentView: View {
             // lose it. Every other step is freely dismissable.
             .interactiveDismissDisabled(authVM.createdAnonymousId != nil)
             .modifier(SignInSheetSizing())
+            .onAppear { authVM.signInSheetAppeared() }
         }
         // After an account deletion: store subscriptions the server says are
         // STILL BILLING. Deleting a Birdo account cannot cancel an App Store or
@@ -256,9 +260,10 @@ struct ContentView: View {
         // send the list.
         .alert("Store subscription still active",
                isPresented: Binding(
-                   get: { !authVM.storeSubscriptionsStillBilling.isEmpty },
+                   get: { authVM.showsStoreBillingNotice },
                    set: { presented in
-                       if !presented { authVM.storeSubscriptionsStillBilling = [] }
+                       // Not when it only makes room for the sign-in sheet.
+                       if !presented, authVM.showsStoreBillingNotice { authVM.storeSubscriptionsStillBilling = [] }
                    }),
                actions: {
                    if authVM.storeSubscriptionsStillBilling.contains(where: { $0.isAppStore }) {
