@@ -117,7 +117,11 @@ final class VpnViewModel: ObservableObject {
         change(&reconnectWatch)
         if isReconnecting != reconnectWatch.isReconnecting { isReconnecting = reconnectWatch.isReconnecting }
         if isAwaitingRedial != reconnectWatch.awaitingRedial { isAwaitingRedial = reconnectWatch.awaitingRedial }
-        if !reconnectWatch.isReconnecting { recoveringFromError = nil }
+        if !reconnectWatch.isReconnecting {
+            // What "Connect Multi-Hop" said meanwhile goes with it.
+            if recoveringFromError == Self.pairNeedsNetwork, error == recoveringFromError { error = nil }
+            recoveringFromError = nil
+        }
     }
 
     // MARK: - Servers
@@ -1030,13 +1034,22 @@ final class VpnViewModel: ObservableObject {
         guard TunnelDialGate.mayStartDial(isConnecting: isConnecting,
                                           isRebuildingLive: isRebuildingLive,
                                           isTearingDownForRedial: isTearingDownForRedial) else { return false }
+        let start = PairStart.of(isConnected: isConnected, isReconnecting: isReconnecting,
+                                 rule: onDemandRule, hasNetwork: phoneHasNetwork)
+        if start == .notNow {
+            debugLog("[VpnViewModel] multi-hop dial without a network — the on-demand rule stays")
+            // Said until the VPN is back, like the reason of the drop.
+            error = Self.pairNeedsNetwork
+            recoveringFromError = Self.pairNeedsNetwork
+            return false
+        }
         // Every caller of this is a user action (the Multi-Hop screen's dial, or
         // a settings blip rebuilding the pair the user chose), so it clears the
         // breaker unconditionally — same rule as `connect(userInitiated: true)`.
         clearCircuitBreaker()
         let dial = beginDial()
         let bearer = api.storedAccessToken
-        if isConnected {
+        if start == .stopThenDial {
             // MULTI-HOP CHANGE-EXIT (#159 review item (d)) — the ONE live
             // rebuild that is deliberately NOT done in place. The Multi-Hop
             // screen can dial a new pair over a live session, and the node-agent
@@ -1062,9 +1075,11 @@ final class VpnViewModel: ObservableObject {
             // `isSubmitting` covers one door of four. Twin: `legacyRebuild`,
             // which waits for the same teardown.
             isTearingDownForRedial = true
+            // A session the system was bringing back ends here too.
+            updateReconnect { $0.stop() }
             keepRunningUntilRedialled()
             vpnManager.disconnect()
-            await awaitTeardown()
+            await awaitTunnelDown(dial.generation)
             // Dropped here and NOT in a `defer`: there is no suspension point
             // between this line and `isConnecting = true` below, so the gate
             // hands straight over to the flag the status handler maintains,
@@ -1106,6 +1121,7 @@ final class VpnViewModel: ObservableObject {
                     requestedEntryId: entry.id,
                     requestedExitId: exit.id
                 )
+                guard await otherTunnelIsGone(for: dial) else { throw VPNManagerError.managerUnavailable }
                 guard try await startTunnel(config, for: dial) else { return false }
                 // Record the CONFIRMED pair as session state so reapply /
                 // switch rebuild multi-hop (never a silent single-hop
@@ -1293,6 +1309,22 @@ final class VpnViewModel: ObservableObject {
             isOver: { (!isConnected && !isConnecting && vpnManager.tunnelIsDown) || generation != relayRetryGeneration },
             pause: { try? await Task.sleep(for: .milliseconds($0)) })
     }
+
+    /// A pair's profile is never written while another tunnel is up: that
+    /// tunnel's traffic would count as the pair's answer, and Home would show the
+    /// pair over it. Until a stop's save has landed, iOS can still dial by the
+    /// on-demand rule; the stop then ends that dial, and this waits for it.
+    /// - Returns: true also for a dial that has ended. `startTunnel` ends that
+    ///   one without a word, and the key a newer dial has brought meanwhile stays.
+    private func otherTunnelIsGone(for dial: Dial) async -> Bool {
+        if vpnManager.tunnelIsDown { return true }
+        await RedialWait.run(
+            isOver: { vpnManager.tunnelIsDown || standing(of: dial) != .wanted },
+            pause: { try? await Task.sleep(for: .milliseconds($0)) })
+        return vpnManager.tunnelIsDown || standing(of: dial) != .wanted
+    }
+
+    private static let pairNeedsNetwork = "No internet yet. BirdoVPN is still reconnecting."
 
     /// Arm the kill switch's on-demand rule only once traffic has actually
     /// flowed through the tunnel.

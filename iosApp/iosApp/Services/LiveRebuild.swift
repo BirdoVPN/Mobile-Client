@@ -780,6 +780,32 @@ enum DialStanding: Equatable {
     }
 }
 
+/// What "Connect Multi-Hop" does with the VPN that is there.
+enum PairStart: Equatable, Sendable, CaseIterable {
+    /// None is up or can come back: the pair is dialled.
+    case dial
+    /// It ends first, and the pair is dialled once its tunnel is down.
+    case stopThenDial
+    /// Nothing changes. The phone has no network, so the pair cannot be dialled,
+    /// and the armed on-demand rule holds the traffic back until the VPN is up
+    /// again.
+    case notNow
+
+    /// - Parameters:
+    ///   - isReconnecting: the VPN dropped, and the system brings it back. Its
+    ///     tunnel can be up again before the server has answered the pair's
+    ///     request.
+    ///   - rule: a rule that was read as armed is enough, also without a drop
+    ///     that the app has seen: iOS can dial the old VPN at any moment.
+    ///   - hasNetwork: as in `ServerPick`.
+    static func of(isConnected: Bool, isReconnecting: Bool,
+                   rule: OnDemandRuleReading, hasNetwork: Bool) -> PairStart {
+        if isConnected { return .stopThenDial }
+        guard isReconnecting || rule.readAsArmed else { return .dial }
+        return rule.countsAsArmed && !hasNetwork ? .notNow : .stopThenDial
+    }
+}
+
 /// What a tap on another server does to a VPN that is up, on its way, or being
 /// brought back by the system (`VpnViewModel.selectServerLive`).
 enum ServerPick: Equatable, Sendable, CaseIterable {

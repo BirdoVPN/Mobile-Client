@@ -324,6 +324,26 @@ final class LateDialTests: XCTestCase {
         }
     }
 
+    /// "Connect Multi-Hop". A VPN that is up, or that the system is bringing back, stops first.
+    /// Without a network the pair cannot be dialled, so an armed rule stays and nothing changes.
+    func testWhatAPairDoesWithTheVPNThatIsThere() {
+        for rule in OnDemandRuleReading.allCases {
+            for network in [true, false] {
+                func start(up: Bool, comingBack: Bool) -> PairStart {
+                    .of(isConnected: up, isReconnecting: comingBack, rule: rule, hasNetwork: network)
+                }
+                XCTAssertEqual(start(up: false, comingBack: false),
+                               !rule.readAsArmed ? .dial : network ? .stopThenDial : .notNow,
+                               "iOS can dial the old VPN at any moment")
+                XCTAssertEqual(start(up: true, comingBack: false), .stopThenDial)
+                XCTAssertEqual(start(up: true, comingBack: true), .stopThenDial)
+                XCTAssertEqual(start(up: false, comingBack: true),
+                               rule.countsAsArmed && !network ? .notNow : .stopThenDial,
+                               "the VPN that is coming back runs on under the pair")
+            }
+        }
+    }
+
     /// The app has stopped the VPN to dial again. A server the user picks in that time is
     /// dialled, also the very one the app had chosen. What the app selects itself is not a pick.
     func testAPickSinceTheStopGoesFirst() {
@@ -389,8 +409,8 @@ final class LateDialTests: XCTestCase {
     func testAMultiHopConnectAsksTheSame() throws {
         let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
         let pair = try member("func connectMultiHop(entry: ServerInfo, exit: ServerInfo) async -> Bool {", in: vm)
-        assertInOrder(["let dial = beginDial() let bearer = api.storedAccessToken if isConnected {",
-                       "await awaitTeardown() isTearingDownForRedial = false guard standing(of: dial) == .wanted else { return false } }",
+        assertInOrder(["let dial = beginDial() let bearer = api.storedAccessToken if start == .stopThenDial {",
+                       "await awaitTunnelDown(dial.generation) isTearingDownForRedial = false guard standing(of: dial) == .wanted else { return false } }",
                        "let config = try await api.getMultiHopConfig(",
                        "guard standing(of: dial) == .wanted else { releaseUnused(config.keyId, of: dial, dialledWith: bearer) return false }",
                        "setActiveKeyId(config.keyId)",
@@ -398,6 +418,41 @@ final class LateDialTests: XCTestCase {
                        "} catch { releaseServerSlot()",
                        "} catch { guard standing(of: dial) == .wanted else { return false } holdAutomaticDials("], in: pair)
         XCTAssertEqual(count("setActiveKeyId(", in: pair), 1)
+    }
+
+    /// "Connect Multi-Hop" while the system brings a dropped VPN back: that VPN is stopped
+    /// first, like one that is up. Every dial of a pair asks, because they all go through here.
+    func testAPairStopsAVPNThatIsComingBack() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let pair = try member("func connectMultiHop(entry: ServerInfo, exit: ServerInfo) async -> Bool {", in: vm)
+        assertInOrder(["let start = PairStart.of(isConnected: isConnected, isReconnecting: isReconnecting, rule: onDemandRule, hasNetwork: phoneHasNetwork)",
+                       "if start == .notNow {", "error = Self.pairNeedsNetwork recoveringFromError = Self.pairNeedsNetwork return false }",
+                       "clearCircuitBreaker()", "let dial = beginDial()",
+                       "if start == .stopThenDial {",
+                       "isTearingDownForRedial = true updateReconnect { $0.stop() } keepRunningUntilRedialled() vpnManager.disconnect() await awaitTunnelDown(dial.generation)",
+                       "api.getMultiHopConfig("], in: pair)
+        XCTAssertEqual(count("api.getMultiHopConfig(entryId: entry.id, exitId: exit.id)", in: vm), 1,
+                       "another way starts a pair and does not ask")
+        XCTAssertEqual(count("isConnected {", in: pair), 0)
+        XCTAssertEqual(count("private static let pairNeedsNetwork = \"No internet yet. BirdoVPN is still reconnecting.\"", in: vm), 1)
+        // The words end with "Reconnecting…", also at a Disconnect. The reason of a drop stays.
+        XCTAssertTrue(try member("private func updateReconnect(", in: vm).hasSuffix(
+            "if !reconnectWatch.isReconnecting { if recoveringFromError == Self.pairNeedsNetwork, "
+            + "error == recoveringFromError { error = nil } recoveringFromError = nil } }"))
+    }
+
+    /// The pair's profile waits until no other tunnel is up. That one's traffic would count as
+    /// the pair's answer, and Home would say "Protected" for a pair that is not there.
+    func testAPairIsNotWrittenUnderAnotherTunnel() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let pair = try member("func connectMultiHop(entry: ServerInfo, exit: ServerInfo) async -> Bool {", in: vm)
+        assertInOrder(["setActiveKeyId(config.keyId)",
+                       "guard await otherTunnelIsGone(for: dial) else { throw VPNManagerError.managerUnavailable } guard try await startTunnel(config, for: dial) else { return false } activeMultiHop =",
+                       "} catch { releaseServerSlot() throw error }"], in: pair)
+        let gone = try member("private func otherTunnelIsGone(for dial: Dial) async -> Bool {", in: vm)
+        assertInOrder(["if vpnManager.tunnelIsDown { return true }",
+                       "await RedialWait.run( isOver: { vpnManager.tunnelIsDown || standing(of: dial) != .wanted },",
+                       "return vpnManager.tunnelIsDown || standing(of: dial) != .wanted }"], in: gone)
     }
 
     /// Nothing else starts a tunnel, and everything that ends a dial moves the counter and
