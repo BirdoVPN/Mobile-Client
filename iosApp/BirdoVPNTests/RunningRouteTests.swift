@@ -54,6 +54,60 @@ final class RunningRouteTests: XCTestCase {
         XCTAssertEqual(afterStart(kept: nil, list: []), .notKnown)
     }
 
+    /// A version before 1.4.43 could keep the server that was tapped last for one the VPN never
+    /// went to. What it kept has no mark: it names no server, so a tap on that server switches to
+    /// it, and a changed setting does not dial it.
+    func testARouteWithoutTheMarkNamesNoServer() throws {
+        for kept in [#"{"keyId":"key-a","serverId":"de-1","automatic":false}"#,
+                     #"{"keyId":"key-a","automatic":false,"entryId":"de-2","exitId":"nl-1","pairRoute":"DE -> NL"}"#] {
+            let old = try JSONDecoder().decode(HeartbeatRoute.self, from: Data(kept.utf8))
+            XCTAssertNil(old.namesItsServer)
+            XCTAssertNil(old.nodeId, "a server is named that the VPN may not use")
+            for listLoaded in [false, true] {
+                let route = RunningRoute.of(activeKeyId: "key-a", routeKeyId: nil, kept: old, listLoaded: listLoaded)
+                XCTAssertEqual(route, .notKnown)
+                XCTAssertEqual(route.settingsStep(signedIn: true), .nextConnect)
+            }
+        }
+        // This version writes the mark, and reads it back.
+        for route in [single, pair] {
+            let kept = try JSONDecoder().decode(HeartbeatRoute.self, from: JSONEncoder().encode(route))
+            XCTAssertEqual(kept.namesItsServer, true)
+            XCTAssertEqual(kept.nodeId, route.nodeId)
+        }
+    }
+
+    /// Only the name goes. When our server asks for a new key, or its server has gone, the app
+    /// goes by the same server and pick, or the same pair, as with a route that has the mark. When
+    /// all is well, or it is over, the route stays without the mark, and the VPN goes on or ends.
+    func testTheHeartbeatGoesByARouteWithoutTheMark() {
+        for marked in [single, pair] {
+            var old = marked
+            old.namesItsServer = nil
+            for outcome in [HeartbeatOutcome.rebuild, .moveServer] {
+                var route = old
+                route.trust(for: outcome)
+                XCTAssertEqual(route, marked)
+                XCTAssertEqual(HeartbeatRouting.carry(outcome, knowing: knowledge(of: route, in: list)), outcome)
+                XCTAssertNil(HeartbeatRouting.carry(outcome, knowing: knowledge(of: route, in: [])), "it waits for the list")
+            }
+            for outcome in [HeartbeatOutcome.keep(nodeOffline: false, grace: nil), .end(.revoked), .end(.quotaExceeded)] {
+                var route = old
+                route.trust(for: outcome)
+                XCTAssertEqual(route, old)
+                XCTAssertEqual(HeartbeatRouting.carry(outcome, knowing: knowledge(of: route, in: list)), outcome)
+            }
+        }
+    }
+
+    /// The steps of `heartbeatRouteKnowledge` after a start of the app.
+    private func knowledge(of kept: HeartbeatRoute, in list: [Node]) -> HeartbeatRouteKnowledge {
+        guard kept.namesItsServer == true else { return .unknown }
+        guard !list.isEmpty else { return .pending }
+        if case .unlisted = kept.match(in: list) { return .unlisted(pair: kept.isPair) }
+        return .known
+    }
+
     func testOnlyTheRouteOfThisVeryConnectionCounts() {
         let other = HeartbeatRoute(keyId: "key-b", serverId: "de-1", automatic: false,
                                    entryId: nil, exitId: nil, pairRoute: nil)
@@ -258,6 +312,39 @@ final class RunningRouteTests: XCTestCase {
             "let pick = selectionOrigin if heartbeatRouteKnowledge(for: keyId) != .known { selectionOrigin = pick }"))
         for dial in ["connect(", "ebuildLive(", "Rebuild(", "vpnManager", "api."] {
             XCTAssertFalse(back.contains(dial), "putting the route back dials: \(dial)")
+        }
+    }
+
+    /// A kept route without the mark is put back only for the rebuild or the move the server asks
+    /// for. A heartbeat that says all is well does not make it the running VPN's.
+    func testARouteWithoutTheMarkIsOnlyForARebuildOrAMove() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let knows = try member("private func heartbeatRouteKnowledge(for keyId: String", in: vm)
+        assertInOrder(["route.keyId == keyId else { return .unknown }",
+                       "guard route.namesItsServer == true else { return .unknown }",
+                       "route.match(in:", "selectedServer = server"], in: knows)
+        let kept = try member("private var keptServer: ServerInfo? {", in: vm)
+        XCTAssertTrue(kept.contains("ServerInfo? { guard keptRoute?.namesItsServer == true else { return nil }"))
+        XCTAssertEqual(count("namesItsServer", in: vm), 2, "more than the name depends on the mark")
+        let beat = try member("private func sendHeartbeat() async {", in: vm)
+        assertInOrder(["keptRoute?.trust(for: HeartbeatPolicy.outcome(of: result, sinceLastOk: sinceLastOk, multiHop: activeMultiHop != nil, now: now))",
+                       "let route = heartbeatRouteKnowledge(for: keyId)"], in: beat)
+        let handOff = try member("private func actOnTunnelHeartbeat() {", in: vm)
+        assertInOrder(["keptRoute?.trust(for: handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil))",
+                       "let route = heartbeatRouteKnowledge(for: handOff.keyId"], in: handOff)
+        XCTAssertEqual(count(".trust(for:", in: vm), 2)
+    }
+
+    /// The tunnel and the kill switch know nothing of the mark: they go on as before.
+    func testTheTunnelAndTheKillSwitchNeverAskForTheMark() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let tunnel = try SwiftSourceScan.packetTunnelSources(iosRoot: root)
+        XCTAssertTrue(tunnel.contains("PacketTunnel/PacketTunnelProvider.swift"))
+        for path in tunnel + ["iosApp/Services/VPNManager.swift", "iosApp/ViewModels/SettingsViewModel.swift"] {
+            let source = try code(path)
+            for word in ["namesItsServer", "HeartbeatRoute", "RunningRoute"] {
+                XCTAssertFalse(source.contains(word), "\(path) asks for the route: \(word)")
+            }
         }
     }
 

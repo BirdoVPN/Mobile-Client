@@ -22,6 +22,11 @@ struct HeartbeatRoute: Codable, Equatable, Sendable {
     let serverId: String?
     /// The client chose that server (MR-2212's `.automatic`); false is a user pick.
     let automatic: Bool
+    /// The screens may name that server. Versions before 1.4.43 wrote no such
+    /// mark: a server that was only tapped, while the app was connecting or iOS
+    /// brought the VPN back, could be kept as the VPN's. Their route is for a
+    /// rebuild or a move, and names nothing.
+    var namesItsServer: Bool? = true
     /// Multi-Hop: the confirmed pair and its route label. nil for a single hop.
     let entryId: String?
     let exitId: String?

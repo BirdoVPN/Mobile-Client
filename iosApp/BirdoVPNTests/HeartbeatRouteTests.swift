@@ -101,7 +101,7 @@ final class HeartbeatRouteTests: XCTestCase {
         XCTAssertEqual(carry(.rebuild, .unlisted(pair: true)), .end(.multiHopRouteOffline))
     }
 
-    /// The kept route is server ids, the pick and the route label: nothing
+    /// The kept route is server ids, the pick, the route label and the mark: nothing
     /// else, and it survives the round trip through UserDefaults' data.
     func testTheRouteIsKeptByIdsOnly() throws {
         let routes = [
@@ -109,7 +109,7 @@ final class HeartbeatRouteTests: XCTestCase {
             HeartbeatRoute(keyId: "key-b", serverId: nil, automatic: false, entryId: "de-1", exitId: "nl-1",
                            pairRoute: "DE -> NL"),
         ]
-        let allowed: Set<String> = ["keyId", "serverId", "automatic", "entryId", "exitId", "pairRoute"]
+        let allowed: Set<String> = ["keyId", "serverId", "automatic", "entryId", "exitId", "pairRoute", "namesItsServer"]
         for route in routes {
             let data = try JSONEncoder().encode(route)
             XCTAssertEqual(try JSONDecoder().decode(HeartbeatRoute.self, from: data), route)

@@ -18,8 +18,9 @@ enum RunningRoute: Equatable, Sendable, CaseIterable {
     case known
     /// A route is kept, but the server list that names its servers is missing.
     case waitsForList
-    /// Nothing says where the VPN goes: a version that kept no route dialled
-    /// it, its server is gone from the list, or the app has no handle for it.
+    /// Nothing says where the VPN goes: a version that kept no route, or one
+    /// without the mark (`namesItsServer`), dialled it, its server is gone from
+    /// the list, or the app has no handle for it.
     case notKnown
 
     /// - Parameters:
@@ -32,6 +33,7 @@ enum RunningRoute: Equatable, Sendable, CaseIterable {
                    kept: HeartbeatRoute?, listLoaded: Bool) -> RunningRoute {
         guard let activeKeyId else { return .notKnown }
         if routeKeyId == activeKeyId { return .known }
+        guard kept?.namesItsServer == true else { return .notKnown }
         guard let kept, kept.keyId == activeKeyId, !listLoaded else { return .notKnown }
         return .waitsForList
     }
@@ -86,6 +88,19 @@ enum RunningRoute: Equatable, Sendable, CaseIterable {
 
 extension HeartbeatRoute {
     /// The server this device talks to: the entry of a pair. Known before the
-    /// server list is there.
-    var nodeId: String? { serverId ?? entryId }
+    /// server list is there. nil for a route without the mark.
+    var nodeId: String? { namesItsServer == true ? serverId ?? entryId : nil }
+
+    /// The server asks for a new connection. A route without the mark is still
+    /// the best there is for that: the rebuild or the move goes by it, and the
+    /// screens then name where it goes. All is well, or an ending, changes
+    /// nothing.
+    mutating func trust(for outcome: HeartbeatOutcome) {
+        switch outcome {
+        case .rebuild, .moveServer:
+            namesItsServer = true
+        case .keep, .end:
+            break
+        }
+    }
 }
