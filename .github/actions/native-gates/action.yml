@@ -43,9 +43,9 @@ runs:
       run: |
         set -euo pipefail
         declare -A MIN_TESTS=(
-          [rosenpass-jni]=24
-          [birdo-pq-ios]=24
-          [birdo-pq-server]=10
+          [rosenpass-jni]=34
+          [birdo-pq-ios]=34
+          [birdo-pq-server]=18
         )
         rustup component add rustfmt clippy
         for crate in rosenpass-jni birdo-pq-ios birdo-pq-server; do
@@ -69,8 +69,8 @@ runs:
     # The step above runs the host's default code, and the library that ships
     # does not: .cargo/config.toml picks the portable SHA-256 for the Android
     # targets only, while an x86 host with SHA instructions uses those. With one
-    # wrong constant in the portable code all 24 tests above still pass; with the
-    # shipped flags 6 of them fail. So the same tests run once more with
+    # wrong constant in the portable code all 24 tests the step had then still
+    # passed; with the shipped flags 6 of them failed. So the same tests run once more with
     # the --cfg flags of the shipped library, read from that file and never
     # copied here. The instruction count shows that the flags took effect.
     - name: rosenpass-jni tests with the crypto code that ships
@@ -105,8 +105,8 @@ runs:
         fi
         "$shipped" 2>&1 | tee "$RUNNER_TEMP/shipped-code-tests.log"
         passed=$(sed -nE 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$RUNNER_TEMP/shipped-code-tests.log")
-        if [ "${passed:-0}" -lt 24 ]; then
-          echo "::error::rosenpass-jni ran ${passed:-0} test(s) with the shipped flags, expected at least 24, as in the step above"
+        if [ "${passed:-0}" -lt 34 ]; then
+          echo "::error::rosenpass-jni ran ${passed:-0} test(s) with the shipped flags, expected at least 34, as in the step above"
           exit 1
         fi
 
