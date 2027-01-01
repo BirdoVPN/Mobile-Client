@@ -726,13 +726,14 @@ final class LiveRebuildTests: XCTestCase {
     }
 
     func testTheDialEntryPointsAndTeardownSitesAreEnumerated() {
-        // #336's remedy 2, applied to this policy: a list a sixth path cannot be
+        // #336's remedy 2, applied to this policy: a list a new path cannot be
         // added to without editing a test, which is the moment to ask whether it
         // calls `TunnelDialGate`. A comment naming the other paths is
         // demonstrably not protection — the Quick Settings tile proved that.
         XCTAssertEqual(TunnelDialEntryPoint.allCases.map(\.rawValue), [
             "connect",
             "connectMultiHop",
+            "switchToMultiHop",
             "reapplySettings",
             "selectServerLive",
             "autoConnectIfEnabled",

@@ -436,16 +436,17 @@ final class VpnViewModel: ObservableObject {
     /// user-initiated connect and on the first inbound bytes, so a failed
     /// retry can never loop: at most one extra attempt per connect.
     /// MR-2624: shared with a live switch's retry; also refilled by a live
-    /// switch of the user's own and by a rebuild's new peer that answered.
+    /// switch or a pair of the user's own and by a rebuild's new peer that
+    /// answered.
     private var relayRetryBudget = RelayRetryBudget()
     /// MR-2624: the live-switch retries made and answered, for the log only.
     private var liveSwitchRetryCounts = LiveSwitchRetryCounts()
     /// Bumped by `disconnect()` and by a user-initiated `connect()`, so a
     /// retry or a probe waiting out its teardown (or its answer) stands down
     /// when the user acts in that window. Also by a sign-out, an account
-    /// deletion, (MR-2624) a live switch of the user's own and a
-    /// disconnect-first rebuild. A dial that is out asks it too
-    /// (`standing(of:)`).
+    /// deletion, (MR-2624) a live switch of the user's own, a pair picked on
+    /// the Multi-Hop screen and a disconnect-first rebuild. A dial that is out
+    /// asks it too (`standing(of:)`), and so does a live rebuild (`isOver`).
     private var relayRetryGeneration = 0
     /// How many dials have begun.
     private var dialsBegun = 0
@@ -880,8 +881,9 @@ final class VpnViewModel: ObservableObject {
 
     /// The caller has passed `TunnelDialGate`; `connect()` has also moved
     /// `relayRetryGeneration` for a tap of the user's own. `connectMultiHop`
-    /// does not move it. Every dial asks for the time to finish, a first one
-    /// too: the user may leave the app right after the tap.
+    /// does not move it: for a tap `switchToMultiHop` has. Every dial asks for
+    /// the time to finish, a first one too: the user may leave the app right
+    /// after the tap.
     private func beginDial() -> Dial {
         keepRunningUntilRedialled()
         dialsBegun &+= 1
@@ -1050,21 +1052,19 @@ final class VpnViewModel: ObservableObject {
         let dial = beginDial()
         let bearer = api.storedAccessToken
         if start == .stopThenDial {
-            // MULTI-HOP CHANGE-EXIT (#159 review item (d)) — the ONE live
-            // rebuild that is deliberately NOT done in place. The Multi-Hop
-            // screen can dial a new pair over a live session, and the node-agent
+            // A pair that cannot be swapped in on the running session
+            // (`switchToMultiHop`, which asks the server first). MULTI-HOP
+            // CHANGE-EXIT (#159 review item (d)) is the main case: the node-agent
             // one-exit-per-entry guard (birdo-node-agent
             // src/handlers/multihop.rs, `set_exit_default_peer`) 409s a
             // "same entry, different exit" install while a live client — this
             // device's own deferred previous session — still routes via the
-            // old exit. Today's eviction-first order is what avoids that, so
+            // old exit. The eviction-first order is what avoids that, so
             // this path keeps it: stop, wait for the teardown to land, redial.
-            // It leaks the gap exactly as before; only the same confirmed pair
-            // (a settings blip) is rebuilt in place, via reapplySettings.
-            // Also fixes the pre-existing shape here, where `vpnManager.connect`
-            // overwrote the profile (on-demand OFF) under a still-running
+            // It leaks the gap. Dialled without the stop, `vpnManager.connect`
+            // would overwrite the profile (on-demand OFF) under a still-running
             // session that the server had just evicted mid-request.
-            debugLog("[VpnViewModel] multi-hop dial over a live session — using the disconnect-first path (one-exit-per-entry guard)")
+            debugLog("[VpnViewModel] multi-hop dial over a live session — using the disconnect-first path")
             isSwitching = true
             // #351: hold the gate across the wait. Nothing else can. The
             // teardown below drives the session through `.disconnecting` and
@@ -1159,6 +1159,101 @@ final class VpnViewModel: ObservableObject {
             renewAgain(after: error, of: dial)
             return false
         }
+    }
+
+    /// The Multi-Hop screen's Connect. With the VPN off it is `connectMultiHop`.
+    /// Over a running VPN the server is asked for the pair first, through that
+    /// VPN, and the pair is swapped in on the live session (`rebuildLive`): the VPN
+    /// and its kill switch stay up until the pair answers, and after a refusal
+    /// they are as they were, with the server's words in `error`. The VPN is
+    /// stopped first only where the server cannot make the change in place, or
+    /// cannot be asked through it: the tunnel is down and the system brings it
+    /// back, or it has not answered yet and no on-demand rule is armed. An armed
+    /// rule keeps a tunnel that has not answered, as for a tap on another server
+    /// (`ServerPick`). If the pair is refused after a stop, the route before it is
+    /// dialled again. `MultiHopPick.run` holds the order.
+    /// - Returns: as `connectMultiHop`; for a swapped pair, once it carries data or
+    ///   the system dials it.
+    func switchToMultiHop(entry: ServerInfo, exit: ServerInfo) async -> Bool {
+        guard TunnelDialGate.mayStartDial(isConnecting: isConnecting,
+                                          isRebuildingLive: isRebuildingLive,
+                                          isTearingDownForRedial: isTearingDownForRedial) else { return false }
+        pairStoppedVPN = false
+        let start = PairStart.of(isConnected: isConnected, isReconnecting: isReconnecting,
+                                 rule: onDemandRule, hasNetwork: phoneHasNetwork)
+        // The dial says why, and changes nothing.
+        guard start != .notNow else { return await connectMultiHop(entry: entry, exit: exit) }
+        let pick = ServerPick.of(isConnected: isConnected, isConnecting: isConnecting,
+                                 answered: handshakeProven, rule: onDemandRule,
+                                 hasNetwork: phoneHasNetwork)
+        putRouteBack()
+        let former = runningTarget
+        // As for a tap on another server: the one retry again (the way back may
+        // need it), and anything older that still waits on a retry stands down.
+        relayRetryBudget.refill()
+        relayRetryGeneration &+= 1
+        relayRecovery = nil
+        relayOffer = nil
+        error = nil
+        guard start == .stopThenDial else { return await connectMultiHop(entry: entry, exit: exit) }
+        let generation = relayRetryGeneration
+        return await MultiHopPick.run(
+            inPlace: pick == .inPlace,
+            swap: {
+                isSwitching = true
+                let event = await rebuildLive(.multiHop(entry: entry, exit: exit), cause: .multiHopPick,
+                                              revertSelectionTo: nil)
+                // The stop that follows raises it again.
+                if MultiHopPick.step(after: event, rule: onDemandRule) == .stopThenDial { isSwitching = false }
+                return event
+            },
+            rule: { onDemandRule },
+            isWanted: { generation == relayRetryGeneration },
+            dial: { await connectMultiHop(entry: entry, exit: exit) },
+            goBack: { await dialAgain(former) })
+    }
+
+    /// The VPN was stopped for the last pair of the Multi-Hop screen, and that pair
+    /// did not take.
+    @Published private(set) var pairStoppedVPN = false
+
+    /// What the Multi-Hop screen says under a pair that did not take. The way back
+    /// (`dialAgain`) can fail as well, and later, so this follows the VPN.
+    func wordsAfterPair(_ why: String) -> String {
+        MultiHopPick.words(after: why, wasStopped: pairStoppedVPN,
+                           isThere: isConnected || isConnecting || isReconnecting || isSwitching || relayRecovery != nil)
+    }
+
+    /// Where the running VPN goes, to dial it again; nil when the app does not know.
+    private var runningTarget: RebuildTarget? {
+        guard runningRoute == .known else { return nil }
+        if let pair = activeMultiHop { return .multiHop(entry: pair.entry, exit: pair.exit) }
+        return selectedServer.map { .single($0) }
+    }
+
+    /// The VPN was stopped for a pair that was then refused: dial the route it had.
+    /// What the refusal said stays on screen, unless this dial fails as well.
+    private func dialAgain(_ former: RebuildTarget?) async {
+        let there = PairStart.of(isConnected: isConnected, isReconnecting: isReconnecting,
+                                 rule: onDemandRule, hasNetwork: phoneHasNetwork)
+        guard MultiHopPick.mayGoBack(there: there, isConnecting: isConnecting) else { return }
+        pairStoppedVPN = true
+        let why = error
+        guard let former else {
+            error = MultiHopPick.vpnIsOff(after: why)
+            return
+        }
+        let generation = relayRetryGeneration
+        switch former {
+        case .single(let server):
+            // A server picked during the stop is the next connect's, as in
+            // `legacyRebuild`.
+            if selectedServer == nil { selectedServer = server }
+            connect(userInitiated: false)
+        case .multiHop(let entry, let exit):
+            await connectMultiHop(entry: entry, exit: exit)
+        }
+        if generation == relayRetryGeneration, error == nil { error = why }
     }
 
     /// Settings "blip" (Android apply-on-change, path 2): rebuild the live
@@ -2340,6 +2435,9 @@ final class VpnViewModel: ObservableObject {
         let target: RebuildTarget
         /// MR-2624: what the rebuild is for: only a switch the user made retries.
         let cause: LiveRebuildCause
+        /// `relayRetryGeneration` as the rebuild began. It has moved once the user
+        /// has disconnected or signed out (`isOver`).
+        let generation: Int
         /// Selection to put back if the switch does not take (server switch only).
         let previous: ServerInfo?
         /// The key the live tunnel is riding — the one the server defers.
@@ -2352,6 +2450,11 @@ final class VpnViewModel: ObservableObject {
         /// The minted config, once /connect answered.
         var newConfig: VPNConnectionConfig?
         var confirmedRoute: String?
+        /// The running VPN's pair and node before the attempt, for a pair that
+        /// does not take, and the pair that was swapped in.
+        let oldPair: MultiHopSession?
+        let oldServerId: String?
+        var swappedPair: MultiHopSession?
     }
 
     /// In-place live rebuild. The `/connect` goes THROUGH the live tunnel with
@@ -2377,13 +2480,17 @@ final class VpnViewModel: ObservableObject {
     /// A switch the user made whose new server never answered is swapped
     /// back, and its one retry (`retrySilentSwitch`) starts once this
     /// rebuild has ended. The retry's own rebuild comes through here too
-    /// (`.switchRetry`), and never takes the disconnect-first path.
+    /// (`.switchRetry`), and never takes the disconnect-first path. A pair of
+    /// the Multi-Hop screen (`.multiHopPick`) does not take it from here either:
+    /// `switchToMultiHop` stops and dials by itself.
     /// - Returns: what the rebuild's attempt observed; nil when none ran.
     @discardableResult
     private func rebuildLive(_ target: RebuildTarget, cause: LiveRebuildCause,
                              revertSelectionTo previous: ServerInfo?) async -> LiveRebuildEvent? {
         guard !isRebuildingLive else { return nil }
         guard let oldKeyId = activeKeyId else {
+            // `switchToMultiHop` stops and dials by itself.
+            if cause == .multiHopPick { return nil }
             // MR-2624: a switch's retry never stops the tunnel; it ends here.
             if cause == .switchRetry { return nil }
             // No server handle for the live session (an install upgraded under a
@@ -2397,6 +2504,7 @@ final class VpnViewModel: ObservableObject {
         do {
             snapshot = try vpnManager.snapshotRunningProfile()
         } catch {
+            if cause == .multiHopPick { return nil }
             // MR-2624: a switch's retry never stops the tunnel; it ends here.
             if cause == .switchRetry { return nil }
             debugLog("[VpnViewModel] rebuild: could not snapshot the live profile — using the disconnect-first path")
@@ -2414,9 +2522,11 @@ final class VpnViewModel: ObservableObject {
             // Review of #634: a settings change kept while this rebuild ran.
             applyQueuedReapply()
         }
-        var ctx = RebuildContext(target: target, cause: cause, previous: previous, oldKeyId: oldKeyId,
+        var ctx = RebuildContext(target: target, cause: cause, generation: relayRetryGeneration,
+                                 previous: previous, oldKeyId: oldKeyId,
                                  oldRouteKnown: runningRoute == .known, oldKeptRoute: keptRoute,
-                                 snapshot: snapshot, newConfig: nil, confirmedRoute: nil)
+                                 snapshot: snapshot, newConfig: nil, confirmedRoute: nil,
+                                 oldPair: activeMultiHop, oldServerId: connectedServerId, swappedPair: nil)
         let event = await attemptRebuild(&ctx)
         flagsOwnedElsewhere = await finishRebuild(event, ctx)
         return event
@@ -2426,7 +2536,8 @@ final class VpnViewModel: ObservableObject {
     /// change and a switch's retry alike. Returns what it observed, for
     /// `finishRebuild` to end; `ctx` takes the minted config and the
     /// confirmed route. A step that fails puts its words on screen first,
-    /// as before, and returns.
+    /// as before, and returns. Once the user has disconnected or signed out
+    /// (`isOver`, asked after each wait), it only returns.
     private func attemptRebuild(_ ctx: inout RebuildContext) async -> LiveRebuildEvent {
         let target = ctx.target
         let oldKeyId = ctx.oldKeyId
@@ -2440,6 +2551,10 @@ final class VpnViewModel: ObservableObject {
             case .multiHop(let entry, let exit):
                 config = try await api.getMultiHopConfig(entryId: entry.id, exitId: exit.id, rebuildOf: oldKeyId)
             }
+        } catch where isOver(ctx) {
+            // Disconnected or signed out while the request was out. As in
+            // `connect()`: its failure is not shown, and signs nobody out.
+            return .configRequestFailed
         } catch let apiError as APIError where apiError.isRebuildFieldRejection {
             // The server does not know `rebuild` — read from the validation
             // error's own words, never from a bare 400. It would evict our own
@@ -2485,6 +2600,8 @@ final class VpnViewModel: ObservableObject {
         // route, an unhonoured deferral or a failed swap ends it early, and a
         // swap has already decapsulated it (then this is a no-op).
         defer { BirdoPQManager.shared.discardHandOff(publicKey: config.pqUploadedKey) }
+        // The same for an answer: its key goes back, and no route is named.
+        guard !isOver(ctx) else { return .sessionGoneBeforeSwap }
 
         // 2. Multi-Hop: refuse a route the server did not confirm (same rule as
         //    connectMultiHop — rationale in MultiHopRoute.swift).
@@ -2513,6 +2630,14 @@ final class VpnViewModel: ObservableObject {
 
         // 4. Swap the peer on the RUNNING session. On-demand stays armed.
         setActiveKeyId(newKeyId)
+        // The new key goes to this pair from here on, so its route is kept as the
+        // pair's (`keepHeartbeatRoute`). `putBackRouteKnowledge` takes it back
+        // with the key.
+        if case .multiHop(let entry, let exit) = target {
+            let pair = MultiHopSession(entry: entry, exit: exit, route: ctx.confirmedRoute ?? "")
+            ctx.swappedPair = pair
+            activeMultiHop = pair
+        }
         do {
             try await vpnManager.swapConfig(config: config)
         } catch VPNManagerError.noLiveSession {
@@ -2525,6 +2650,10 @@ final class VpnViewModel: ObservableObject {
             // re-dialled OLD tunnel down once the sweeper retires that key) and
             // telling a user who just disconnected that traffic is blocked.
             debugLog("[VpnViewModel] rebuild: session gone before the swap — releasing the minted key")
+            return .sessionGoneBeforeSwap
+        } catch where isOver(ctx) {
+            // Disconnected or signed out during the swap. That has taken the keys
+            // and the rule away, so nothing is put back.
             return .sessionGoneBeforeSwap
         } catch let swapError {
             debugLog("[VpnViewModel] rebuild: in-place swap refused — reverting to the previous profile: %@",
@@ -2543,6 +2672,8 @@ final class VpnViewModel: ObservableObject {
             self.error = swapError.localizedDescription
             return .swapFailed
         }
+        // The same for a swap that went through: no answer is waited for.
+        guard !isOver(ctx) else { return .sessionGoneBeforeSwap }
         // MR-974: a different peer is under the session now, and it is not
         // "Protected" until IT answers. Reset after the swap, so every sample
         // requested from here on counts the new peer's bytes and one already in
@@ -2561,7 +2692,15 @@ final class VpnViewModel: ObservableObject {
     /// MR-2624: read through `LiveSwitchRetry.directive`, which is
     /// `LiveRebuildPolicy` for a switch and a settings change, and never stops
     /// the tunnel for a switch's retry.
+    ///
+    /// Not for a rebuild that is over (`isOver`): the table is for a live session,
+    /// and that one has ended. Then only the new key is released. Nothing is
+    /// said, put back or dialled.
     private func finishRebuild(_ event: LiveRebuildEvent, _ ctx: RebuildContext) async -> Bool {
+        guard !isOver(ctx) else {
+            if let newId = ctx.newConfig?.keyId { release(keyId: newId) }
+            return false
+        }
         let directive = LiveSwitchRetry.directive(for: event, cause: ctx.cause)
         // No identifiers in this line: no key ids, no hosts (node-agent privacy
         // guard convention, applied to client logs too).
@@ -2569,6 +2708,12 @@ final class VpnViewModel: ObservableObject {
         switch directive {
         case .legacyDisconnectFirst(let releaseNewKeyFirst):
             if releaseNewKeyFirst, let newId = ctx.newConfig?.keyId { release(keyId: newId) }
+            if ctx.cause == .multiHopPick {
+                // `switchToMultiHop` stops and dials next. That dial reads the
+                // settings itself, so nothing kept for a rebuild is still owed.
+                reapplyQueued = false
+                return true
+            }
             legacyRebuild(ctx.target)
             return true
 
@@ -2617,10 +2762,7 @@ final class VpnViewModel: ObservableObject {
                 // The persisted profile is the OLD one on both events that land
                 // here, so the OLD key is what any armed re-dial rides — put the
                 // handle back unconditionally (the re-dial may not have reached
-                // `.connecting` yet). After a user disconnect it is a stale
-                // handle, never a live one this device is not on: the next
-                // connect overwrites it and a repeated DELETE answers
-                // "Connection not found".
+                // `.connecting` yet).
                 setActiveKeyId(ctx.oldKeyId)
                 if let previous = ctx.previous { selectedServer = previous }
                 putBackRouteKnowledge(ctx)
@@ -2637,6 +2779,7 @@ final class VpnViewModel: ObservableObject {
                 case .multiHop(let entry, let exit):
                     activeMultiHop = MultiHopSession(entry: entry, exit: exit, route: ctx.confirmedRoute ?? "")
                     connectedServerId = entry.id
+                    keepHeartbeatRoute()
                 }
                 // `ctx.newConfig`, not `config` — the rebuild path carries the
                 // new tunnel config on its context, and it is optional. A nil
@@ -2690,6 +2833,9 @@ final class VpnViewModel: ObservableObject {
                     try? await Task.sleep(for: .milliseconds(100))
                     settleTicks += 1
                 }
+                // Disconnected or signed out meanwhile: the old secrets are not
+                // written again.
+                guard !isOver(ctx) else { return await finishRebuild(event, ctx) }
                 // #351 — raise the marker BEFORE the restore, never after. The
                 // `.reasserting → .connected` the extension's `adapter.update`
                 // raises can be delivered while `restoreProfile` is still
@@ -2720,6 +2866,8 @@ final class VpnViewModel: ObservableObject {
                 } catch {
                     return await finishRebuild(.revertFailed(persistedProfileIsOld: false), ctx)
                 }
+                // Disconnected or signed out during the restore: nothing is put back.
+                guard !isOver(ctx) else { return await finishRebuild(event, ctx) }
                 // MR-974: the OLD peer is back under the session and has to
                 // answer again before it is "Protected" (same rule as the swap).
                 resetHandshakeProof()
@@ -2797,6 +2945,11 @@ final class VpnViewModel: ObservableObject {
                 return false
             }
         }
+    }
+
+    /// The VPN of this rebuild is gone, and the user ended it (`RebuildStanding`).
+    private func isOver(_ ctx: RebuildContext) -> Bool {
+        RebuildStanding.isOver(began: ctx.generation, now: relayRetryGeneration)
     }
 
     /// MR-2624 (owner 2026-12-02, "Retry once, same country"; Android #675's
@@ -3368,6 +3521,11 @@ final class VpnViewModel: ObservableObject {
     /// with what was known of its route before and no more: `setActiveKeyId`
     /// takes every key for one the app dialled on the route in memory.
     private func putBackRouteKnowledge(_ ctx: RebuildContext) {
+        // Nor is the VPN the pair that was swapped in.
+        if let pair = ctx.swappedPair, activeMultiHop == pair {
+            activeMultiHop = ctx.oldPair
+            connectedServerId = ctx.oldServerId
+        }
         guard !ctx.oldRouteKnown else {
             keepHeartbeatRoute()
             return

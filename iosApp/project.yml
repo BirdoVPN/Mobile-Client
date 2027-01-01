@@ -231,6 +231,10 @@ targets:
     sources:
       - path: BirdoVPNTests
       - path: iosApp/Services/MultiHopRoute.swift
+      # A pair picked over a running VPN: which pairs are offered, and the order
+      # of asking, swapping, stopping and going back. Foundation-only, run by
+      # MultiHopPickTests; VpnViewModel and MultiHopView cannot be compiled here.
+      - path: iosApp/Services/MultiHopPick.swift
       # P1-ios-redial-loop-blackhole. Foundation-only by design (the keychain
       # half lives in TunnelBreakerStore.swift, which is deliberately NOT here)
       # so the re-dial budget, the trip and every reset condition are unit

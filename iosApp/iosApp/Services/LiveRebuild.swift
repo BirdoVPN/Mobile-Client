@@ -678,9 +678,9 @@ enum HandshakeArmOutcome: Equatable {
     case liveRebuildInFlight
 }
 
-/// #351 / #336 — the ONE "may a dial start right now?" decision, so the five
-/// entry points that can start or change a tunnel cannot answer it five
-/// different ways.
+/// #351 / #336 — the ONE "may a dial start right now?" decision, so the
+/// entry points that can start or change a tunnel (`TunnelDialEntryPoint`)
+/// cannot answer it in different ways.
 ///
 /// `isConnecting` alone CANNOT answer it, and that is the whole of #351 item 2:
 /// `VpnViewModel.handleStatusChange` clears `isConnecting` on `.disconnecting`
@@ -922,13 +922,16 @@ enum SettingsReapplyGate {
 /// An inventory, pinned by a test, because #336's finding is that a guard
 /// landing on some of N parallel paths is this estate's most common defect and
 /// that a COMMENT naming the other paths is demonstrably not protection. A
-/// sixth path cannot be added without this list — and therefore its test —
+/// new path cannot be added without this list — and therefore its test —
 /// being edited, which is the moment to ask whether it calls `TunnelDialGate`.
 enum TunnelDialEntryPoint: String, CaseIterable {
     /// `VpnViewModel.connect(userInitiated:)` — the Home CTA and every redial.
     case connect
-    /// `VpnViewModel.connectMultiHop(entry:exit:)` — the Multi-Hop screen.
+    /// `VpnViewModel.connectMultiHop(entry:exit:)` — the dial of a pair.
     case connectMultiHop
+    /// `VpnViewModel.switchToMultiHop(entry:exit:)` — the Multi-Hop screen. Over
+    /// a running VPN it swaps the pair in place where the server can.
+    case switchToMultiHop
     /// `VpnViewModel.reapplySettings()` — the settings apply-on-change blip.
     case reapplySettings
     /// `VpnViewModel.selectServerLive(_:)` — a tap on a different node. Treats
@@ -942,9 +945,10 @@ enum TunnelDialEntryPoint: String, CaseIterable {
 /// #351 guard has to cover. Guarding one and not the other is the #336 shape
 /// exactly — and the shape #350's own review noted was left open.
 enum RedialTeardownSite: String, CaseIterable {
-    /// `VpnViewModel.connectMultiHop` over a live session — the one live
-    /// rebuild deliberately NOT done in place (the node-agent's
-    /// one-exit-per-entry guard would 409 the install).
+    /// `VpnViewModel.connectMultiHop` over a live session — a pair of the
+    /// Multi-Hop screen that cannot be swapped in place (`MultiHopPick.step`):
+    /// above all another exit behind the same entry, whose install the
+    /// node-agent's one-exit-per-entry guard would 409.
     case connectMultiHopOverALiveSession
     /// `VpnViewModel.legacyRebuild` — the pre-#159 disconnect-first rebuild,
     /// reached only when the SERVER cannot defer this device's key, or for
@@ -972,6 +976,20 @@ enum LiveRebuildCause: String, Equatable, Sendable, CaseIterable {
     case settingsReapply
     /// The one retry of a switch whose new server never answered.
     case switchRetry
+    /// A pair picked on the Multi-Hop screen over a running VPN
+    /// (`VpnViewModel.switchToMultiHop`), which itself stops the VPN and dials
+    /// where the server cannot make the change in place (`MultiHopPick`).
+    case multiHopPick
+}
+
+/// Whether the user has ended the VPN that a live rebuild works on. Every
+/// disconnect, sign-out and account deletion moves the count that the rebuild
+/// took down as it began (`VpnViewModel.relayRetryGeneration`), and no dial, which
+/// moves it too, begins while a rebuild runs (`TunnelDialGate`). An answer that
+/// comes after that belongs to no VPN: the rebuild then says nothing, puts
+/// nothing back and dials nothing, and only the key it was given is released.
+enum RebuildStanding {
+    static func isOver(began: Int, now: Int) -> Bool { began != now }
 }
 
 /// MR-2624 (owner, 2026-12-02, "Retry once, same country"): a live IN-PLACE
