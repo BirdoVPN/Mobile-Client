@@ -273,7 +273,15 @@ final class VpnViewModel: ObservableObject {
     /// Snapshotted on every status transition and after every kill-switch
     /// save (MR-975). This — not the Settings preference — is what decides
     /// whether the UI may claim traffic is being blocked or held.
-    @Published private(set) var killSwitchSystem: KillSwitchSystemState?
+    @Published private(set) var killSwitchSystem: KillSwitchSystemState? {
+        didSet {
+            var loss = killSwitchLoss
+            loss.reads(killSwitchSystem, sessionUp: isConnected && !isTearingDownForRedial)
+            if loss != killSwitchLoss { killSwitchLoss = loss }
+        }
+    }
+    /// The running session had the kill switch and has it no more, for Home.
+    @Published private(set) var killSwitchLoss = KillSwitchLoss()
     var killSwitchArmed: Bool { killSwitchSystem?.isArmed ?? false }
 
     /// P1-ios-redial-loop-blackhole: the tripped circuit-breaker record left by
@@ -1569,6 +1577,9 @@ final class VpnViewModel: ObservableObject {
         actOnTunnelHeartbeat()
         checkLostKey()
         askLeftVPN()
+        // Nobody has read the on-demand rule since it may have changed
+        // (`OnDemandMark`): the extension waits for the word.
+        if TunnelBreakerStore.shared.onDemandMark == .unsure { vpnManager.refreshKillSwitchState() }
         let store = TunnelBreakerStore.shared
         guard let record = store.record else {
             breakerTrip = nil

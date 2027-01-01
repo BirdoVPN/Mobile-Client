@@ -101,27 +101,38 @@ final class TunnelBreakerStore: @unchecked Sendable {
 
     // MARK: - On-demand arming mirror
 
-    /// Whether the host app currently has an on-demand rule armed.
+    /// What is known of the host app's on-demand rule.
     ///
     /// The extension cannot read `NETunnelProviderManager.isOnDemandEnabled`
     /// (host-app API), yet that flag decides whether an extension-side teardown
     /// is a RECOVERY or a RE-DIAL. So the host mirrors it here on every
-    /// arm/disarm, corrects it from every fresh reading of the system's copy
-    /// (`OnDemandMark`), and the extension reads the mirror.
+    /// arm/disarm, corrects it from every fresh reading of the system's copy,
+    /// and the extension reads the mirror. `OnDemandMark` says who writes what.
     ///
-    /// FAIL OPEN: absent/unreadable reads as `false`, i.e. "cancelling is safe",
-    /// which preserves the pre-existing behaviour rather than inventing a new
-    /// hold state on a keychain glitch.
-    var onDemandArmed: Bool {
+    /// FAIL OPEN: absent/unreadable reads as `disarmed`, i.e. "cancelling is
+    /// safe", which preserves the pre-existing behaviour rather than inventing a
+    /// new hold state on a keychain glitch.
+    var onDemandMark: OnDemandMark {
         guard let data = read(account: Self.onDemandAccount),
-              let value = String(data: data, encoding: .utf8) else { return false }
-        return value == "1"
+              let value = String(data: data, encoding: .utf8) else { return .disarmed }
+        return OnDemandMark(rawValue: value) ?? .disarmed
     }
 
-    func setOnDemandArmed(_ armed: Bool) {
+    /// iOS dials again after a cancel, as the last reading showed it.
+    var onDemandArmed: Bool { onDemandMark == .armed }
+
+    /// Written in one step (`replace`): both processes write the mark, and a
+    /// reader that finds none takes the rule for gone.
+    func setOnDemandMark(_ mark: OnDemandMark) {
         lock.lock()
         defer { lock.unlock() }
-        write(account: Self.onDemandAccount, data: Data((armed ? "1" : "0").utf8))
+        replace(account: Self.onDemandAccount, data: Data(mark.rawValue.utf8), label: mark.rawValue)
+    }
+
+    /// The app takes its rule off (false), before it saves that. A rule that is
+    /// on is never said here: until it has been read it is `unsure`.
+    func setOnDemandArmed(_ armed: Bool) {
+        setOnDemandMark(armed ? .unsure : .disarmed)
     }
 
     // MARK: - Heartbeat hand-off (MR-2524)

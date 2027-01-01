@@ -93,6 +93,10 @@ final class VPNManager: @unchecked Sendable {
         }
     }
 
+    /// The app's changes of the profile. A second try to save one is made only
+    /// while it is the latest (`ProfileSave`).
+    private let profileEdits = ProfileEdits()
+
     /// REAL kill-switch blocking state, read from the system profile — NOT the
     /// user preference. True only when the persisted on-demand rule is armed
     /// AND the protocol has includeAllNetworks: that combination is what
@@ -145,8 +149,8 @@ final class VPNManager: @unchecked Sendable {
             guard let self else { return }
             let state = error == nil ? managers?.first.map(Self.killSwitchState(of:)) : nil
             let store = TunnelBreakerStore.shared
-            if let mark = OnDemandMark.correction(of: store.onDemandArmed, by: state) {
-                store.setOnDemandArmed(mark)
+            if let mark = OnDemandMark.correction(of: store.onDemandMark, by: state) {
+                store.setOnDemandMark(mark)
             }
             DispatchQueue.main.async { [weak self] in self?.onKillSwitchStateChange?(state) }
         }
@@ -308,6 +312,7 @@ final class VPNManager: @unchecked Sendable {
                                   to: proto)
         proto.disconnectOnSleep = false
 
+        profileEdits.begin(rule: false)
         mgr.protocolConfiguration = proto
         mgr.isEnabled = true
         mgr.localizedDescription = "BirdoVPN"
@@ -499,6 +504,7 @@ final class VPNManager: @unchecked Sendable {
         //    connected does not restart the session; the running tunnel is
         //    reconfigured in step 3, and the persisted profile is what an OS
         //    re-dial would start.
+        profileEdits.begin()
         var persisted: [String: Any] = [:]
         for (key, value) in providerConfiguration { persisted[key] = value }
         proto.providerConfiguration = persisted
@@ -693,6 +699,7 @@ final class VPNManager: @unchecked Sendable {
         // tunnel is stopped. Stopping first leaves the on-demand rule live, so
         // iOS immediately re-dials the tunnel it was just told to tear down and
         // the user's explicit disconnect bounces straight back to connected.
+        profileEdits.begin(rule: false)
         mgr.isOnDemandEnabled = false
         mgr.onDemandRules = nil
         // Mirror the disarm for the tunnel extension, which cannot read
@@ -728,7 +735,38 @@ final class VPNManager: @unchecked Sendable {
     /// asked for (toggling the kill switch while disconnected must not
     /// connect). Disarming is always safe. No-op when no VPN configuration
     /// exists yet — connect() reads the persisted UserDefaults value anyway.
+    ///
+    /// A save that iOS refuses gets a second try on the system's own copy
+    /// (`ProfileSave`).
     func applyKillSwitchFlag(_ enabled: Bool) {
+        let edit = profileEdits.begin(rule: enabled)
+        ProfileSave.run(
+            change: { [weak self] saved in self?.saveKillSwitchFlag(enabled, saved) },
+            reload: { [weak self] loaded in
+                self?.manager?.loadFromPreferences { [weak self] error in
+                    let isLoaded = error == nil
+                    // On the main queue, as a Disconnect: it comes before or after.
+                    DispatchQueue.main.async { [weak self] in
+                        self?.keepRuleOff()
+                        loaded(isLoaded)
+                    }
+                }
+            },
+            isWanted: { [weak self] in self?.profileEdits.isLatest(edit) ?? false },
+            // The system's copy, saved or not — never the in-memory edit.
+            done: { [weak self] _ in self?.refreshKillSwitchState() })
+    }
+
+    /// A Disconnect while the profile was loaded: the loaded copy can have the
+    /// rule again that the Disconnect took off. No later save may carry it.
+    private func keepRuleOff() {
+        guard profileEdits.isRuleOff, let mgr = manager else { return }
+        mgr.onDemandRules = nil
+        mgr.isOnDemandEnabled = false
+    }
+
+    /// The change itself, on the copy of the profile this app holds, and its save.
+    private func saveKillSwitchFlag(_ enabled: Bool, _ saved: @escaping @Sendable (Bool) -> Void) {
         guard let mgr = manager else { return }
         if let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol {
             // Local Network Sharing is carried over from the profile, never
@@ -746,23 +784,24 @@ final class VPNManager: @unchecked Sendable {
             connectRule.interfaceTypeMatch = .any
             mgr.onDemandRules = [connectRule]
             mgr.isOnDemandEnabled = true
-            // Tell the extension the rule is live. From this moment an
-            // extension-side `cancelTunnelWithError` is a RE-DIAL, not a stop —
-            // which is what the circuit breaker has to know to avoid feeding
-            // the loop. See `PacketTunnelProvider.handleDataPlaneFailure`.
-            TunnelBreakerStore.shared.setOnDemandArmed(true)
+            // Tell the extension that the rule may be live. From the moment it
+            // is, an extension-side `cancelTunnelWithError` is a RE-DIAL, not a
+            // stop — which is what the circuit breaker has to know to avoid
+            // feeding the loop. See `PacketTunnelProvider.handleDataPlaneFailure`.
+            // The save below can be refused, and iOS can stop this app before
+            // it is made: only the reading that follows it says "armed".
+            TunnelBreakerStore.shared.setOnDemandMark(.unsure)
         } else if !enabled {
             mgr.onDemandRules = nil
             mgr.isOnDemandEnabled = false
             TunnelBreakerStore.shared.setOnDemandArmed(false)
         }
-        mgr.saveToPreferences { [weak self] error in
+        mgr.saveToPreferences { error in
             if let error {
                 debugLog("[VPNManager] applyKillSwitchFlag saveToPreferences failed: %@",
                          error.localizedDescription)
             }
-            // The system's copy, saved or not — never the in-memory edit.
-            self?.refreshKillSwitchState()
+            saved(error == nil)
         }
     }
 
@@ -818,6 +857,7 @@ final class VPNManager: @unchecked Sendable {
             return false
         }
         debugLog("[VPNManager] circuit breaker tripped — failing OPEN (disarming on-demand, clearing kill-switch flags, stopping)")
+        profileEdits.begin(rule: false)
         if let proto = mgr.protocolConfiguration as? NETunnelProviderProtocol {
             Self.applyKillSwitchFlags(.forProfile(killSwitch: false,
                                                   localNetworkSharing: proto.excludeLocalNetworks),
@@ -999,6 +1039,9 @@ final class VPNManager: @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard !self.takeWaitingStop() else { return self.disconnect() }
                     self.onStatusChange?(status)
+                    // The rule may have changed while the app was closed, and
+                    // no status change follows a launch under a live tunnel.
+                    self.refreshKillSwitchState()
                 }
             }
             // MR-2568: bring a profile an older build saved up to the current

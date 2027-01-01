@@ -511,6 +511,9 @@ targets:
       # Foundation-only by design, pinned by KillSwitchChipTests; VPNManager
       # (NetworkExtension) and HomeView cannot be compiled into this bundle.
       - path: iosApp/Services/KillSwitchChip.swift
+      # The second try to save the kill switch's rule on the system's own copy
+      # of the VPN profile. Foundation-only, pinned by ProfileSaveTests.
+      - path: iosApp/Services/ProfileSave.swift
       # MR-1094: the App Lock's decisions (turn on only with a passcode, a
       # removed passcode switches it off with a notice, no fail-open, only the
       # background re-locks, the account number asks whenever a passcode
@@ -536,6 +539,9 @@ targets:
       # Asking a silent server again when nothing else would, and the
       # notification when the VPN ends all the same. Foundation-only.
       - path: iosApp/Services/TunnelRetry.swift
+      # Whether iOS dials the tunnel again, as far as anybody knows.
+      # Foundation-only, pinned by OnDemandMarkTests.
+      - path: iosApp/Services/OnDemandMark.swift
       - path: iosApp/Services/TunnelEndNotice.swift
       # The time iOS lends the app while it stops the tunnel and dials again.
       # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
@@ -673,6 +679,9 @@ targets:
       # What it does about a dead tunnel that nothing would dial again, and what
       # the user is told when that tunnel ends. Foundation-only.
       - path: iosApp/Services/TunnelRetry.swift
+      # Whether iOS would dial again: the app writes it, this extension goes by
+      # it and takes it back to "unsure" after a stop from outside.
+      - path: iosApp/Services/OnDemandMark.swift
       - path: iosApp/Services/TunnelEndNotice.swift
       # Owner item 96: the heartbeat sends the SAME User-Agent and
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on
