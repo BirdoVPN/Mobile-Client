@@ -54,7 +54,7 @@ import sys
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "."
 WF = os.path.join(ROOT, ".github", "workflows")
-APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml"]
+APPLE_WORKFLOWS = ["ios.yml", "macos.yml", "apple-ci.yml", "codeql-swift.yml", "codeql-swift-macos.yml"]
 GO_PIN = "iosApp/.go-version"
 # The keys that can publish in a store, by name: an expression can spell the
 # context in more than one way, and ignores letter case.

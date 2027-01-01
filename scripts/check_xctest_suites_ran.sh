@@ -15,16 +15,22 @@
 # Runs on macOS runners (apple-ci.yml, macos.yml): bash 3.2 only, which
 # scripts/check_macos_bash_compat.sh enforces.
 #
-# Usage: scripts/check_xctest_suites_ran.sh <xcodebuild-log> <tests-dir>
+# Usage: scripts/check_xctest_suites_ran.sh <xcodebuild-log> <tests-dir> [<suite>...]
 #   e.g. scripts/check_xctest_suites_ran.sh "$RUNNER_TEMP/iostest.log" iosApp/BirdoVPNTests
+#
+# A <suite> after the directory is one whose every test is compiled out on the
+# system the log is from. XCTest does not report an empty suite. Such a name
+# must be declared and must stay silent, so the list cannot go stale.
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: check_xctest_suites_ran.sh <xcodebuild-log> <tests-dir>" >&2
+if [ "$#" -lt 2 ]; then
+    echo "usage: check_xctest_suites_ran.sh <xcodebuild-log> <tests-dir> [<suite that is empty here>...]" >&2
     exit 2
 fi
 log=$1
 dir=$2
+shift 2
+empty=" ${*-} "
 
 if [ ! -s "$log" ]; then
     echo "::error::check_xctest_suites_ran: $log is missing or empty — the test run left no log"
@@ -45,7 +51,27 @@ fi
 
 expected=0
 missing=0
+stale=0
+declared=" $(printf '%s' "$suites" | tr '\n' ' ') "
+for suite in $empty; do
+    case "$declared" in
+        *" $suite "*) ;;
+        *)
+            echo "::error::$suite is named as empty here, but $dir declares no such suite"
+            stale=$((stale + 1))
+            ;;
+    esac
+done
 for suite in $suites; do
+    case "$empty" in
+        *" $suite "*)
+            if grep -qF "Test Suite '$suite'" "$log"; then
+                echo "::error::$suite is named as empty here, but it reported: take it off the list"
+                stale=$((stale + 1))
+            fi
+            continue
+            ;;
+    esac
     expected=$((expected + 1))
     if ! grep -qF "Test Suite '$suite'" "$log"; then
         echo "::error::$suite never reported — it is declared in $dir but did not run"
@@ -56,6 +82,13 @@ done
 if [ "$missing" -ne 0 ]; then
     echo "check_xctest_suites_ran: $missing of $expected suites did not run"
     exit 1
+fi
+if [ "$stale" -ne 0 ]; then
+    echo "check_xctest_suites_ran: the list of empty suites is wrong"
+    exit 1
+fi
+if [ "$empty" != "  " ]; then
+    echo "check_xctest_suites_ran: empty on this system, not expected:$empty"
 fi
 echo "check_xctest_suites_ran: all $expected suites declared in $dir reported:"
 echo "$suites" | tr '\n' ' '

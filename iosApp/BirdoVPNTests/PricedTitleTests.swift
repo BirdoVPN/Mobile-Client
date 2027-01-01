@@ -77,6 +77,8 @@ final class PricedTitleTests: XCTestCase {
                width: 400, size: size)
     }
 
+    #if !os(macOS)
+    // iPhone only: dynamicTypeSize does not change the text on a Mac.
     /// The bug. Even shrunk to its 85 % floor, the whole string needs three
     /// lines at AX5 in a narrow width; the old button had room for two.
     func testTheOldButtonCouldNotHoldTheWholePriceAtAX5() {
@@ -90,6 +92,7 @@ final class PricedTitleTests: XCTestCase {
         XCTAssertLessThan(old, needed(long, width: narrow, size: .accessibility5) - 1,
                           "the old button was tall enough after all")
     }
+    #endif
 
     /// The fix. At AX3 and AX5 the button is at least as tall as its whole
     /// label needs at full size, so nothing is cut and nothing shrinks.

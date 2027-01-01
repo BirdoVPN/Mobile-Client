@@ -1,7 +1,8 @@
 name: Apple CI
 
 # Pull-request and main-branch CI for the Apple apps: the iOS app's unit tests
-# on a simulator, and the macOS app's unsigned build.
+# on a simulator, and the macOS app's unsigned build with the same tests on the
+# Mac, where the code under #if os(macOS) runs.
 #
 # Until this workflow, the iOS simulator suite ran only when ios.yml did -- on
 # an android-v* tag or a manual dispatch (27 runs in the 30 days before, 22 of
@@ -336,6 +337,38 @@ jobs:
         if: ${{ failure() }}
         run: |
           grep -iE "error|warning: .*deprecated" "$RUNNER_TEMP/build.log" | tail -40 || echo "(none)"
+
+      # The unit bundle once more, on the Mac itself: the simulator run above
+      # never reaches a line under #if os(macOS). The bundle has no host app,
+      # so nothing is signed and no VPN starts.
+      - name: Run unit tests on the Mac
+        working-directory: iosApp
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project BirdoVPN.xcodeproj \
+            -scheme BirdoVPN \
+            -only-testing:BirdoVPNTests \
+            -destination 'platform=macOS,arch=arm64' \
+            -derivedDataPath "$RUNNER_TEMP/mac-tests" \
+            -configuration Debug \
+            ARCHS=arm64 \
+            LIBRARY_SEARCH_PATHS="$WG_LIB_DIR" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee "$RUNNER_TEMP/mactest.log" | xcpretty
+
+      # Every suite reported, and it was the Mac's bundle: Xcode puts that one
+      # in Debug/, an iPhone's in Debug-iphoneos/ or Debug-iphonesimulator/.
+      # DialogLayoutTests holds its tests under #if canImport(UIKit), so it is
+      # empty on a Mac.
+      - name: Assert the Mac's test bundle actually ran
+        run: |
+          set -euo pipefail
+          test -d "$RUNNER_TEMP/mac-tests/Build/Products/Debug/BirdoVPNTests.xctest"
+          bash scripts/check_xctest_suites_ran.sh "$RUNNER_TEMP/mactest.log" iosApp/BirdoVPNTests \
+            DialogLayoutTests
 
   # Same-name twin of the job above (MR-2060): runs exactly when that one does
   # not, so a check called "macOS build (unsigned)" always reports -- success here
