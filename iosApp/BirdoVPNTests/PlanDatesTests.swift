@@ -20,9 +20,9 @@ final class PlanDatesTests: XCTestCase {
 
     private func line(_ keys: String, plan: String = "OPERATIVE", status: String? = "ACTIVE",
                       source: String? = "WEB", endsAt: String? = "2030-02-10T12:00:00.000Z",
-                      renewal: PlanRenewal? = nil, now: Date? = nil) throws -> String {
+                      renewal: PlanRenewal? = nil, webIsOld: Bool = false, now: Date? = nil) throws -> String {
         PlanDateLine.text(plan: plan, status: status, source: source, endsAt: endsAt, renewal: renewal,
-                          web: try profile(keys).billing, now: now ?? self.now)
+                          web: try profile(keys).billing, webIsOld: webIsOld, now: now ?? self.now)
     }
 
     /// As VpnStats reads it: from the whole answer of `/vpn/stats`.
@@ -121,6 +121,43 @@ final class PlanDatesTests: XCTestCase {
         XCTAssertEqual(try line(withCredit + #","renews":true"#), "Renews Jan 31, 2030, then 10 days of credit")
     }
 
+    // MARK: - A profile that could not be read again (MR-3312)
+
+    /// Cancelled on the website, and only `/vpn/stats` could be read again.
+    func testACancelledPlanDoesNotRenewBecauseTheProfileIsOld() throws {
+        // Each of the two fields is enough.
+        for keys in [#","cancelAtPeriodEnd":true,"renews":false"#, #","cancelAtPeriodEnd":true"#,
+                     #","cancelAtPeriodEnd":false,"renews":false"#] {
+            XCTAssertEqual(try line(withCredit, renewal: try renewal(keys), webIsOld: true), "Access until Feb 10, 2030", keys)
+        }
+    }
+
+    /// The other way round: the plan was resumed, or a voucher gave way to a subscription.
+    func testAResumedPlanDoesNotEndBecauseTheProfileIsOld() throws {
+        let renewsNow = try renewal(#","cancelAtPeriodEnd":false,"renews":true"#)
+        XCTAssertEqual(try line(setToEnd, renewal: renewsNow, webIsOld: true), "Renews Feb 10, 2030")
+        XCTAssertEqual(try line(noCredit + #","renews":false"#, renewal: renewsNow, webIsOld: true), "Renews Feb 10, 2030")
+    }
+
+    /// An old profile still knows the next charge and the credit, which `/vpn/stats` does not send.
+    func testAnOldProfileThatAgreesKeepsItsDates() throws {
+        let renewsNow = try renewal(#","cancelAtPeriodEnd":false,"renews":true"#)
+        let endsNow = try renewal(#","cancelAtPeriodEnd":true,"renews":false"#)
+        let credit = "Renews Jan 31, 2030, then 10 days of credit"
+        XCTAssertEqual(try line(withCredit, renewal: renewsNow, webIsOld: true), credit)
+        XCTAssertEqual(try line(setToEnd, renewal: endsNow, webIsOld: true), "Access until Feb 10, 2030")
+        // The backend did not say whether it renews: nothing contradicts the profile.
+        for silent in [nil, try renewal(""), try renewal(#","cancelAtPeriodEnd":false"#)] {
+            XCTAssertEqual(try line(withCredit, renewal: silent, webIsOld: true), credit)
+        }
+    }
+
+    /// Both were read: the profile has the dates, whichever answer came first.
+    func testAProfileThatWasReadAgainIsNotDoubted() throws {
+        let endsNow = try renewal(#","cancelAtPeriodEnd":true,"renews":false"#)
+        XCTAssertEqual(try line(withCredit, renewal: endsNow), "Renews Jan 31, 2030, then 10 days of credit")
+    }
+
     // MARK: - Every other plan
 
     /// MR-3088: with auto-renew off a store plan stays ACTIVE until its end.
@@ -208,13 +245,34 @@ final class PlanDatesTests: XCTestCase {
         let view = try String(contentsOf: root.appendingPathComponent("iosApp/Views/ProfileView.swift"), encoding: .utf8)
         for part in ["PlanDateLine.text(plan: plan,", "source: subscription?.source,",
                      "endsAt: subscription?.subscriptionEndsAt,", "renewal: subscription?.renewal,",
-                     "web: authVM.user?.billing)", "Text(dateLine)"] {
+                     "web: authVM.user?.billing,", "webIsOld: authVM.userIsOld && vpnVM.subscriptionError == nil)",
+                     "Text(dateLine)"] {
             XCTAssertEqual(view.components(separatedBy: part).count - 1, 1, part)
         }
         let client = try String(contentsOf: root.appendingPathComponent("iosApp/Services/APIClient.swift"), encoding: .utf8)
         XCTAssertEqual(client.components(separatedBy: "renewal = try? PlanRenewal(from: decoder)").count - 1, 1)
         for words in ["\"Renews ", "\"Access until ", "\"Expires "] {
             XCTAssertFalse(view.contains(words), "the card words its dates itself again: \(words)")
+        }
+    }
+
+    /// AuthViewModel cannot be compiled into this bundle either. The mark is set by a
+    /// failed read, ends with the profile it was made for, and an answer for another
+    /// session changes nothing.
+    func testAFailedReadMarksTheProfileAsOld() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let file = try String(contentsOf: root.appendingPathComponent("iosApp/ViewModels/AuthViewModel.swift"), encoding: .utf8)
+        let model = SwiftSourceScan.code(file).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(model.contains("@Published private(set) var user: UserProfile? { didSet { userIsOld = false } }"))
+        XCTAssertEqual(model.components(separatedBy: "userIsOld = ").count - 1, 3, "somebody else sets the mark")
+        let start = try XCTUnwrap(model.range(of: "func refreshProfile() async {"))
+        let end = try XCTUnwrap(model.range(of: "func refreshStats()", range: start.upperBound..<model.endIndex))
+        let refresh = String(model[start.lowerBound..<end.lowerBound])
+        for part in ["let session = sessionEpoch do { let profile = try await api.fetchProfile() "
+                        + "guard session == sessionEpoch else { return } applyProfile(profile) }",
+                     "catch { guard session == sessionEpoch else { return } "
+                        + "if !logoutIfUnauthorized(error) { userIsOld = user != nil } }"] {
+            XCTAssertTrue(refresh.contains(part), refresh)
         }
     }
 }
