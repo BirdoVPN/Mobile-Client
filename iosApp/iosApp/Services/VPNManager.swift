@@ -81,6 +81,18 @@ final class VPNManager: @unchecked Sendable {
     /// MR-975 review: `.NEVPNConfigurationChange`, for the kill-switch chip.
     private var configurationObserver: NSObjectProtocol?
 
+    /// Somebody disconnected before the profile was loaded. `loadManager`
+    /// carries it out: until then the rule that dials the VPN again stays on.
+    private let stopLock = NSLock()
+    private var stopWaits = false
+
+    private func takeWaitingStop() -> Bool {
+        stopLock.withLock {
+            defer { stopWaits = false }
+            return stopWaits
+        }
+    }
+
     /// REAL kill-switch blocking state, read from the system profile — NOT the
     /// user preference. True only when the persisted on-demand rule is armed
     /// AND the protocol has includeAllNetworks: that combination is what
@@ -174,7 +186,11 @@ final class VPNManager: @unchecked Sendable {
 
     // MARK: - Public
 
-    func connect(config: VPNConnectionConfig) async throws {
+    /// - Parameter standing: whether the dial is still wanted. Asked after each
+    ///   wait: before anything is written, and before the start.
+    /// - Throws: `CancellationError` when it is not; nothing was started then.
+    func connect(config: VPNConnectionConfig,
+                 standing: @escaping @MainActor @Sendable () -> DialStanding) async throws {
         // SEC: validate the server response BEFORE any keychain write or
         // VPN preferences mutation. A malformed response must never reach
         // the system VPN configuration store.
@@ -197,7 +213,11 @@ final class VPNManager: @unchecked Sendable {
             throw VPNManagerError.quantumHandshakeFailed(.serverNotPostQuantum)
         }
 
+        // A stop that still waits was for the VPN before this dial.
+        _ = takeWaitingStop()
         let mgr = try await ensureManager()
+        // Ended while the manager was loaded: no key is written.
+        guard await standing() == .wanted else { throw CancellationError() }
 
         // The PSK decision is shared with the in-place rebuild (`swapConfig`),
         // so the two paths can never drift — see `resolveEffectivePsk`.
@@ -318,8 +338,14 @@ final class VPNManager: @unchecked Sendable {
                 }
             }
 
+            // Ended while the profile was saved. `disconnect()` had no tunnel to
+            // stop then, so the start itself must not happen.
+            guard await standing() == .wanted else { throw CancellationError() }
             try mgr.connection.startVPNTunnel()
         } catch {
+            // The profile and the keys are the next dial's by now.
+            let now = await standing()
+            if now == .replaced { throw error }
             // Tunnel start failed. On-demand was never armed above, so there is
             // no live rule to disarm — but defensively clear it and wipe the
             // shared secrets so a half-built local state can never outlive the
@@ -331,6 +357,8 @@ final class VPNManager: @unchecked Sendable {
             deleteSharedSecret(account: "wg_private_key")
             deleteSharedSecret(account: "wg_preshared_key")
             deleteSharedSecret(account: Self.heartbeatTokenAccount)
+            // A sign-out scrubbed the profile (D-13) before the save above.
+            if now == .ended { scrubHeartbeatCredentials() }
             throw (error as NSError).domain.hasPrefix("NE") ? VPNManagerError.setupRefused : error
         }
     }
@@ -656,7 +684,10 @@ final class VPNManager: @unchecked Sendable {
         deleteSharedSecret(account: "wg_preshared_key")
         deleteSharedSecret(account: Self.heartbeatTokenAccount)
 
-        guard let mgr = manager else { return }
+        guard let mgr = manager else {
+            stopLock.withLock { stopWaits = true }
+            return
+        }
 
         // ORDER MATTERS: on-demand must be disabled *and persisted* BEFORE the
         // tunnel is stopped. Stopping first leaves the on-demand rule live, so
@@ -808,6 +839,21 @@ final class VPNManager: @unchecked Sendable {
         return true
     }
 
+    /// Whether the keys the profile names are stored: without them iOS cannot
+    /// start the VPN by itself. nil while the profile is not loaded yet, and
+    /// when the keychain does not say (`LostVPNKey`).
+    var hasTunnelKeys: Bool? {
+        guard let proto = manager?.protocolConfiguration as? NETunnelProviderProtocol else { return nil }
+        // The same names, with the same meaning, as in the extension's start.
+        let named = proto.providerConfiguration ?? [:]
+        let accounts = [(named["wg-private-key-ref"] as? String) ?? "wg_private_key",
+                        (named["wg-preshared-key-ref"] as? String) ?? ""]
+        return LostVPNKey.hasKeys(accounts.filter { !$0.isEmpty }.map { account in
+            KeychainService.shared.lookup(service: Self.sharedKeychainService, account: account,
+                                          group: Self.sharedKeychainAccessGroup)
+        })
+    }
+
     /// Whether a tunnel runs under the profile, as the system says it now. nil
     /// while the profile is not loaded yet, or there is none.
     var tunnelIsUp: Bool? {
@@ -943,7 +989,10 @@ final class VPNManager: @unchecked Sendable {
                 // covers the reverse race where the callback is assigned after
                 // this completion already ran.)
                 let status = existing.connection.status
-                DispatchQueue.main.async { self.onStatusChange?(status) }
+                DispatchQueue.main.async {
+                    guard !self.takeWaitingStop() else { return self.disconnect() }
+                    self.onStatusChange?(status)
+                }
             }
             // MR-2568: bring a profile an older build saved up to the current
             // flags, once. On the SAME manager object just stored in `manager`,

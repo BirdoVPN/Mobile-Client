@@ -1,0 +1,306 @@
+import XCTest
+
+/// iOS closes the app while the VPN runs on. The app that starts again leaves that VPN on its
+/// route, and names its server only when it knows it. `RunningRoute` holds the rule and is
+/// run here; VpnViewModel and the screens cannot be compiled into this bundle, so their
+/// source is read.
+final class RunningRouteTests: XCTestCase {
+
+    // MARK: - The rule
+
+    private struct Node: RelayRetryCandidate {
+        let id: String
+        var name: String { id }
+        var countryCode = "DE"
+        var city = "Frankfurt"
+        var load: Int32 = 50
+        var isOnline = true
+        var accessible = true
+    }
+
+    /// nl-1 is what the app picks by itself: the least load.
+    private let list = [Node(id: "de-1"), Node(id: "de-2"),
+                        Node(id: "nl-1", countryCode: "NL", city: "Amsterdam", load: 1)]
+
+    private let single = HeartbeatRoute(keyId: "key-a", serverId: "de-1", automatic: false,
+                                        entryId: nil, exitId: nil, pairRoute: nil)
+    private let pair = HeartbeatRoute(keyId: "key-a", serverId: nil, automatic: false,
+                                      entryId: "de-2", exitId: "nl-1", pairRoute: "DE -> NL")
+
+    /// What the app knows after a start, the rule and the kept route's own `match` together:
+    /// the list is there or not.
+    private func afterStart(kept: HeartbeatRoute?, list: [Node]) -> RunningRoute {
+        var routeKeyId: String?
+        var left = kept
+        if let kept, kept.keyId == "key-a", !list.isEmpty {
+            switch kept.match(in: list) {
+            case .single, .pair:
+                routeKeyId = "key-a"
+                left = nil
+            case .unlisted:
+                break
+            }
+        }
+        return RunningRoute.of(activeKeyId: "key-a", routeKeyId: routeKeyId, kept: left, listLoaded: !list.isEmpty)
+    }
+
+    func testAfterAStartTheRouteIsKnownOnlyFromWhatWasKept() {
+        for route in [single, pair] {
+            XCTAssertEqual(afterStart(kept: route, list: list), .known)
+            XCTAssertEqual(afterStart(kept: route, list: []), .waitsForList)
+            XCTAssertEqual(afterStart(kept: route, list: [list[2]]), .notKnown, "its server is gone from the list")
+        }
+        XCTAssertEqual(afterStart(kept: nil, list: list), .notKnown, "a version that kept no route dialled it")
+        XCTAssertEqual(afterStart(kept: nil, list: []), .notKnown)
+    }
+
+    func testOnlyTheRouteOfThisVeryConnectionCounts() {
+        let other = HeartbeatRoute(keyId: "key-b", serverId: "de-1", automatic: false,
+                                   entryId: nil, exitId: nil, pairRoute: nil)
+        XCTAssertEqual(RunningRoute.of(activeKeyId: "key-a", routeKeyId: "key-a", kept: nil, listLoaded: false), .known)
+        XCTAssertEqual(RunningRoute.of(activeKeyId: "key-a", routeKeyId: "key-b", kept: nil, listLoaded: true), .notKnown)
+        XCTAssertEqual(RunningRoute.of(activeKeyId: "key-a", routeKeyId: nil, kept: other, listLoaded: false), .notKnown)
+        XCTAssertEqual(RunningRoute.of(activeKeyId: nil, routeKeyId: nil, kept: single, listLoaded: false), .notKnown,
+                       "without a handle nothing is known")
+    }
+
+    func testAChangedSettingRebuildsOnlyAKnownRoute() {
+        XCTAssertEqual(RunningRoute.known.settingsStep(signedIn: true), .rebuild)
+        XCTAssertEqual(RunningRoute.waitsForList.settingsStep(signedIn: true), .waitForList)
+        XCTAssertEqual(RunningRoute.notKnown.settingsStep(signedIn: true), .nextConnect)
+        for route in RunningRoute.allCases {
+            XCTAssertEqual(route.settingsStep(signedIn: false), .nextConnect, "signed out, the server gives no route")
+        }
+    }
+
+    func testTheAppSaysWhenASettingApplies() {
+        XCTAssertNil(RunningRoute.SettingsStep.rebuild.note, "a rebuild has its own words")
+        XCTAssertEqual(RunningRoute.SettingsStep.waitForList.note, "Saved. This applies once the server list has loaded.")
+        XCTAssertEqual(RunningRoute.SettingsStep.nextConnect.note, "Saved. This applies when you next connect.")
+    }
+
+    func testTheSelectionIsNamedForTheRunningVPNOnlyWhenItIsItsServer() {
+        for route in RunningRoute.allCases {
+            for isPair in [false, true] {
+                XCTAssertTrue(route.namesTheSelection(vpnUpOrComing: false, pair: isPair),
+                              "with the VPN off the selection is the next connect's")
+                XCTAssertEqual(route.namesTheSelection(vpnUpOrComing: true, pair: isPair), route == .known && !isPair)
+            }
+        }
+        XCTAssertEqual(RunningRoute.cardWord(.protected), "Connected")
+        XCTAssertEqual(RunningRoute.cardWord(.connecting), "Connecting…")
+        XCTAssertEqual(RunningRoute.cardWord(.disconnected), "Select Server")
+    }
+
+    func testTheNodeOfAKeptRoute() {
+        XCTAssertEqual(single.nodeId, "de-1")
+        XCTAssertEqual(pair.nodeId, "de-2", "a phone talks to the entry")
+    }
+
+    // MARK: - The app uses it (its models and views cannot be compiled into this bundle)
+
+    /// The code without its comments (SwiftSourceScan).
+    private func code(_ relative: String) throws -> String {
+        // .../iosApp/BirdoVPNTests/ThisFile.swift -> .../iosApp
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
+        return SwiftSourceScan.code(text.replacingOccurrences(of: "\r\n", with: "\n"))
+    }
+
+    /// From `start` to the end of that member, on one line, failing when absent.
+    private func member(_ start: String, in text: String, line: UInt = #line) throws -> String {
+        let from = try XCTUnwrap(text.range(of: start), "not found: \(start)", line: line)
+        let to = try XCTUnwrap(text.range(of: "\n    }\n", range: from.upperBound..<text.endIndex),
+                               "no end after: \(start)", line: line)
+        return text[from.lowerBound..<to.upperBound].split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private func assertInOrder(_ steps: [String], in text: String, line: UInt = #line) {
+        var from = text.startIndex
+        for step in steps {
+            guard let found = text.range(of: step, range: from..<text.endIndex) else {
+                return XCTFail("missing or out of order: \(step)", line: line)
+            }
+            from = found.upperBound
+        }
+    }
+
+    private func count(_ needle: String, in text: String) -> Int {
+        text.components(separatedBy: needle).count - 1
+    }
+
+    /// The first setting changed after such a start: the route comes back before anything is
+    /// chosen, and without it nothing is dialled.
+    func testAChangedSettingAsksForTheRouteFirst() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let reapply = try member("func reapplySettings() {", in: vm)
+        assertInOrder(["SettingsReapplyGate.decide(",
+                       "putRouteBack() let step = runningRoute.settingsStep(signedIn: hasSession) settingsNote = step.note",
+                       "case .waitForList:", "reapplyQueued = true if !isLoadingServers { loadServers() } return",
+                       "case .nextConnect:", "next connect\") return } guard activeMultiHop != nil || selectedServer != nil",
+                       "target = .multiHop(", "target = .single(server)", "isReapplyingSettings = true"], in: reapply)
+        XCTAssertEqual(count("settingsStep(", in: vm), 1)
+        let route = try member("private var runningRoute: RunningRoute {", in: vm)
+        XCTAssertTrue(route.contains("RunningRoute.of(activeKeyId: activeKeyId, routeKeyId: routeKeyId, kept: keptRoute, listLoaded: !servers.isEmpty)"))
+    }
+
+    /// The list and the first report of iOS come in either order. Whichever is second puts the
+    /// route back, before the app's own pick and before the server is named.
+    func testTheRouteComesBackBeforeTheAppsOwnPick() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let load = try member("func loadServers(forceRefresh: Bool = false) {", in: vm)
+        assertInOrder(["servers = list", "putRouteBack()", "if selectedServer == nil {",
+                       "selectionOrigin = .automatic", "applyQueuedReapply()", "} catch {"], in: load)
+        let status = try member("private func handleStatusChange(_ status: NEVPNStatus) {", in: vm)
+        assertInOrder(["case .connected:", "isConnected = true", "putRouteBack()",
+                       "connectedServerId = activeMultiHop?.entry.id ?? selectedServer?.id keepHeartbeatRoute()",
+                       "if runningRoute != .known { connectedServerId = keptRoute?.nodeId }",
+                       "case .reasserting: isConnecting = true putRouteBack()",
+                       "case .connecting:", "isConnecting = true putRouteBack()",
+                       "case .disconnected, .invalid:"], in: status)
+    }
+
+    /// Only for a VPN that is up or coming up, and only while the app has no dial of its own
+    /// out. It dials nothing, and a server that is gone changes nothing about the pick.
+    func testPuttingTheRouteBackDialsNothing() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let back = try member("private func putRouteBack() {", in: vm)
+        XCTAssertTrue(back.contains(
+            "guard let keyId = activeKeyId, routeKeyId != keyId, !appDialWaits, !servers.isEmpty, !isSwitching, !isRebuildingLive, isConnected || isConnecting || isReconnecting else { return }"),
+            "a list that comes in while a switch is out would take the tapped server away")
+        XCTAssertTrue(back.contains(
+            "let pick = selectionOrigin if heartbeatRouteKnowledge(for: keyId) != .known { selectionOrigin = pick }"))
+        for dial in ["connect(", "ebuildLive(", "Rebuild(", "vpnManager", "api."] {
+            XCTAssertFalse(back.contains(dial), "putting the route back dials: \(dial)")
+        }
+    }
+
+    /// Until the server has answered a dial of the app's own, `activeKeyId` is the session
+    /// before it, so its kept route says nothing.
+    func testADialOfTheAppsOwnIsNotAskedAboutTheLastRoute() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let connect = try member("func connect(userInitiated: Bool = true) {", in: vm)
+        assertInOrder(["settingsNote = nil appDialWaits = true isConnecting = true", "api.getConnectConfig(",
+                       "reportUnauthorized(error) appDialWaits = false isConnecting = false"], in: connect)
+        let multiHop = try member("func connectMultiHop(entry: ServerInfo, exit: ServerInfo) async -> Bool {", in: vm)
+        assertInOrder(["settingsNote = nil appDialWaits = true isConnecting = true", "api.getMultiHopConfig(",
+                       "reportUnauthorized(error) appDialWaits = false isConnecting = false"], in: multiHop)
+        let setKey = try member("private func setActiveKeyId(_ keyId: String?) {", in: vm)
+        XCTAssertTrue(setKey.contains("appDialWaits = false"))
+        XCTAssertEqual(count("appDialWaits = true", in: vm), 2)
+    }
+
+    /// A tap on another server: a pair refuses it also when the app only knows that it is a
+    /// pair, and a switch that does not take goes back to the server of the running VPN.
+    func testATapOnAnotherServerGuessesNothing() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let tap = try member("func selectServerLive(_ server: ServerInfo) {", in: vm)
+        assertInOrder(["if activeMultiHop != nil { error = MultiHopSwitchRefusal.message return }",
+                       "if runsKeptPair { error = MultiHopSwitchRefusal.message return }",
+                       "let previous = runningRoute == .known ? selectedServer : nil selectedServer = server",
+                       "revertSelectionTo: previous)"], in: tap)
+        let kept = try member("var runsKeptPair: Bool {", in: vm)
+        XCTAssertTrue(kept.contains("keptRoute?.isPair == true && !appDialWaits && (isConnected || isConnecting || isReconnecting)"))
+        let list = try code("iosApp/Views/ServerListView.swift")
+        let refused = try member("private var switchRefused: Bool {", in: list)
+        XCTAssertTrue(refused.contains("multiHopUp: vpnVM.runsKeptPair)"), "the list says nothing after the tap")
+    }
+
+    /// "Trying another server" starts from the failed server. The app's own pick is not one.
+    func testNoOtherServerIsTriedFromAGuess() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let retry = try member("private func retryOnAnotherRelay() -> Bool {", in: vm)
+        assertInOrder(["guard activeMultiHop == nil, runningRoute == .known,", "else { return false }",
+                       "RelayRetry.plan("], in: retry)
+    }
+
+    /// A rebuild that did not take gives the old key back, with what was known of its route
+    /// before and no more.
+    func testARebuildThatDoesNotTakeLearnsNothing() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let rebuild = try member("private func rebuildLive(_ target: RebuildTarget, cause: LiveRebuildCause,", in: vm)
+        assertInOrder(["oldRouteKnown: runningRoute == .known, oldKeptRoute: keptRoute,", "await attemptRebuild(&ctx)"],
+                      in: rebuild)
+        let finish = try member("private func finishRebuild(_ event: LiveRebuildEvent, _ ctx: RebuildContext) async -> Bool {", in: vm)
+        assertInOrder(["case .releaseNewKey:", "setActiveKeyId(ctx.oldKeyId)", "putBackRouteKnowledge(ctx)", "return false",
+                       "case .revertToOld:", "setActiveKeyId(ctx.oldKeyId)", "putBackRouteKnowledge(ctx)", "return false",
+                       "case .stayFailedClosed(", "setActiveKeyId(ctx.oldKeyId)", "putBackRouteKnowledge(ctx)",
+                       "} else if let newId"], in: finish)
+        XCTAssertEqual(count("setActiveKeyId(ctx.oldKeyId)", in: vm), 3, "a new place that gives the old key back")
+        let back = try member("private func putBackRouteKnowledge(_ ctx: RebuildContext) {", in: vm)
+        assertInOrder(["guard !ctx.oldRouteKnown else { keepHeartbeatRoute() return }",
+                       "routeKeyId = nil keptRoute = ctx.oldKeptRoute connectedServerId = keptRoute?.nodeId",
+                       "if let keptRoute { store(keptRoute) }"], in: back)
+    }
+
+    /// The note goes with the next connection, and not before.
+    func testTheNoteStandsUntilTheSettingApplies() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let reset = try member("private func resetSessionState() {", in: vm)
+        XCTAssertTrue(reset.contains("settingsNote = nil"))
+        XCTAssertEqual(count("settingsNote = nil", in: vm), 5,
+                       "connect, Multi-Hop connect, the end, a new connection, a rebuild for a sign-in")
+        let status = try member("private func handleStatusChange(_ status: NEVPNStatus) {", in: vm)
+        assertInOrder(["case .disconnected, .invalid:", "watch(.disconnected)",
+                       "if !isReconnecting, settingsNote != nil { settingsNote = RunningRoute.SettingsStep.nextConnect.note }",
+                       "case .disconnecting:"], in: status)
+        let drop = try member("private func dropSettingsNote() {", in: vm)
+        XCTAssertTrue(drop.contains("if !vpnManager.liveProfileNeedsRestart { settingsNote = nil }"))
+        XCTAssertEqual(count("dropSettingsNote()", in: vm), 3, "declared, a rebuild that took, a quiet redial")
+    }
+
+    /// Home, Profile and the list name the running VPN's server, or none. Only "Switching"
+    /// is about the server that was tapped.
+    func testTheScreensNameNoGuess() throws {
+        for view in ["HomeView", "ProfileView"] {
+            let screen = try code("iosApp/Views/\(view).swift")
+            XCTAssertEqual(count("vpnVM.selectedServer", in: screen), 0, view)
+        }
+        let list = try code("iosApp/Views/ServerListView.swift")
+        XCTAssertEqual(count("vpnVM.selectedServer", in: list), 1)
+        XCTAssertTrue(list.contains("isSelected: server.id == vpnVM.shownServer?.id,"))
+        let home = try code("iosApp/Views/HomeView.swift")
+        XCTAssertTrue(home.contains("vpnVM.shownServer?.name ?? RunningRoute.cardWord(vpnVM.tunnelPhase)"))
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let shown = try member("var shownServer: ServerInfo? {", in: vm)
+        assertInOrder(["(isConnected || isConnecting || isReconnecting) && !isSwitching && !appDialWaits",
+                       "runningRoute.namesTheSelection(vpnUpOrComing: vpnUpOrComing, pair: activeMultiHop != nil) ? selectedServer : nil"],
+                      in: shown)
+        let profile = try code("iosApp/Views/ProfileView.swift")
+        let detail = try member("private var connectionDetail: String {", in: profile)
+        assertInOrder(["case .protected:", "vpnVM.activeMultiHop", "vpnVM.shownServer", "return \"Connected\"",
+                       "case .connecting:", "vpnVM.shownServer?.name"], in: detail)
+        assertInOrder(["Text(connectionDetail)", ".accessibilityLabel(connectionDetail.replacingOccurrences(of: \" → \", with: \" to \"))",
+                       "Image(systemName: \"shield\")"], in: profile)
+    }
+
+    /// The note is on the screens where a setting is changed and on Home, and is said once.
+    func testTheNoteIsShownWhereASettingIsChanged() throws {
+        for view in ["SettingsView", "VpnSettingsView"] {
+            let screen = try code("iosApp/Views/\(view).swift")
+            XCTAssertEqual(count(".settingsNote(vpnVM.settingsNote)", in: screen), 1, view)
+        }
+        let home = try code("iosApp/Views/HomeView.swift")
+        let panel = try member("private var bottomPanel: some View {", in: home)
+        XCTAssertTrue(panel.contains("if let note = vpnVM.settingsNote { SettingsNoteBanner(note)"))
+        let root = try code("iosApp/ContentView.swift")
+        XCTAssertEqual(count(".onChange(of: vpnVM.settingsNote)", in: root), 1)
+        XCTAssertEqual(count("AccessibilityAnnouncer.post(note)", in: root), 1)
+        let banner = try code("iosApp/Views/Components/SettingsNoteBanner.swift")
+        XCTAssertFalse(banner.contains("nnounce"), "every mounted tab would say it")
+        XCTAssertTrue(banner.contains("safeAreaInset(edge: .bottom"), "an overlay covers the rows for the whole session")
+    }
+
+    /// The kill switch is no such setting. It changes no route and takes effect at once,
+    /// known route or not.
+    func testTheKillSwitchNeverWaitsForTheRoute() throws {
+        let settings = try code("iosApp/ViewModels/SettingsViewModel.swift")
+        let commit = try member("private func commitKillSwitch(_ enabled: Bool) {", in: settings)
+        assertInOrder(["persist(\"kill_switch\", enabled)", "vpnManager.applyKillSwitchFlag(enabled)"], in: commit)
+        for detour in ["eapply", "vpnVM", "RunningRoute", "Task", "await"] {
+            XCTAssertFalse(commit.contains(detour), "the kill switch waits: \(detour)")
+        }
+        let manager = try code("iosApp/Services/VPNManager.swift")
+        XCTAssertFalse(manager.contains("RunningRoute"), "the kill switch asks for the route")
+    }
+}

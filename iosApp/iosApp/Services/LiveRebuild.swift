@@ -731,6 +731,51 @@ enum TunnelDialGate {
     }
 }
 
+/// What became of a dial while it was out. A connect takes seconds (the request,
+/// the profile's save), and the user can sign out or disconnect in them. The
+/// answer of a dial that is no longer wanted starts no tunnel.
+enum DialStanding: Equatable {
+    /// Nothing ended it: go on.
+    case wanted
+    /// A disconnect, a sign-out or an account deletion ended it, and no dial has
+    /// begun since: what it left behind is its own to clear away.
+    case ended
+    /// Another dial has begun since. The profile, the keys and what the screen
+    /// says are that one's.
+    case replaced
+
+    /// - Parameters:
+    ///   - dial: this dial's number, and `latest` the number of the last one begun.
+    ///   - generation: the counter that every such ending moves, as this dial began.
+    ///   - current: the same counter now.
+    static func of(dial: Int, latest: Int, generation: Int, current: Int) -> DialStanding {
+        if dial != latest { return .replaced }
+        return generation == current ? .wanted : .ended
+    }
+
+    /// The tunnel's start, between two questions. `begin` (`VPNManager.connect`) asks
+    /// directly before the start. A sign-out can still fall between that question and
+    /// the start, and then its own stop finds no tunnel. So it is asked once more
+    /// afterwards: whoever comes second stops the tunnel.
+    /// - Returns: false when the dial had ended. Nothing of it runs then, and whatever
+    ///   ended it has released its key. A failure of a dial that is still wanted is
+    ///   thrown on.
+    @MainActor
+    static func start(standing: @MainActor () -> DialStanding,
+                      begin: @MainActor () async throws -> Void,
+                      stop: @MainActor () -> Void) async throws -> Bool {
+        do {
+            try await begin()
+        } catch {
+            guard standing() == .wanted else { return false }
+            throw error
+        }
+        let now = standing()
+        if now == .ended { stop() }
+        return now == .wanted
+    }
+}
+
 /// Review of #634 (MR-2371): what a settings change does to the tunnel right
 /// now. `VpnViewModel.reapplySettings()` used to RETURN whenever the tunnel
 /// was busy (a dial, a reassert, a rebuild, a teardown, a blip already

@@ -187,6 +187,10 @@ struct ContentView: View {
             authVM.onLogout = { [weak vpnVM] in
                 vpnVM?.resetForLogout()
             }
+            // A sign-in while the VPN of an earlier one still runs.
+            authVM.onSignedIn = { [weak vpnVM] keepsVPN in
+                vpnVM?.signedIn(keepsVPN: keepsVPN)
+            }
 
             // App Store purchase rail (Guideline 3.1.1). Wired here for the
             // same reason as the hooks above: this is the one place that can
@@ -338,6 +342,11 @@ struct ContentView: View {
             // should not leave the user staring at a tab that just turned into
             // a sign-in prompt.
             selectedTab = .home
+        }
+        // Said here and not by the banner: Home and the settings screens stay
+        // mounted, and each would say it.
+        .onChange(of: vpnVM.settingsNote) { _, note in
+            if let note { AccessibilityAnnouncer.post(note) }
         }
         .onChange(of: scenePhase) { _, phase in
             // P1-ios-redial-loop-blackhole: the recovery hook the user actually

@@ -90,8 +90,10 @@ final class KeychainService: @unchecked Sendable {
     /// Wiped by `clearAnonymousId()` on sign-out (`LocalSignOut.wipe`, as
     /// Android drops its pending id), account deletion and switching to an
     /// email account, and on the first launch of a fresh install
-    /// (`InstallIdentity`, MR-1726).
+    /// (`InstallIdentity`, MR-1726). When the sign-in ran out by itself
+    /// (`StoredSignIn.ranOut`) it moves into an item of its own (`KeptNumber`).
     var anonymousId: String? { read(.anonymousId) }
+    var hasKeptNumber: Bool { read(.keptAnonymousId) != nil }
     /// Owner item 97: this device's CURRENT session was signed in with Sign in
     /// with Apple. `/auth/me` does not say whether an account is Apple-linked,
     /// so this is what decides whether account deletion re-authenticates with
@@ -169,6 +171,10 @@ final class KeychainService: @unchecked Sendable {
         delete(.anonymousId)
     }
 
+    func clearKeptNumber() {
+        delete(.keptAnonymousId)
+    }
+
     /// Record how the session now being stored was signed in (owner item 97).
     func setSignedInWithApple(_ value: Bool) {
         if value {
@@ -198,6 +204,15 @@ final class KeychainService: @unchecked Sendable {
         delete(.heldDeletionFiledHere)
         // Also wipe any tunnel secrets that may have been left behind.
         clearAllSharedSecrets()
+    }
+
+    /// The sign-in is over, and a VPN may run on: `clear` without what the
+    /// tunnel needs. That goes when the VPN is off (`LeftVPN`).
+    func clearSignIn() {
+        session.clear(in: self)
+        delete(.userEmail)
+        delete(.signInMethod)
+        delete(.heldDeletionFiledHere)
     }
 
     // MARK: - Shared Secrets (host app ↔ PacketTunnel extension)
@@ -253,7 +268,7 @@ final class KeychainService: @unchecked Sendable {
         SecItemDelete(query as CFDictionary)
     }
 
-    private func clearAllSharedSecrets() {
+    func clearAllSharedSecrets() {
         // `hb_access_token`: the tunnel extension's heartbeat bearer token
         // (VPNManager.heartbeatTokenAccount, audit D-13) — a session
         // credential, so it dies with the session.

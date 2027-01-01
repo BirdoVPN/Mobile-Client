@@ -300,6 +300,17 @@ targets:
       # started cold, and when a rebuild or a move may use it. Foundation-only,
       # pinned by HeartbeatRouteTests; VpnViewModel cannot be compiled here.
       - path: iosApp/Services/HeartbeatRoute.swift
+      # What the app knows of the route of a VPN that runs already, and what a
+      # changed setting and the screens may do with it. Foundation-only, pinned
+      # by RunningRouteTests.
+      - path: iosApp/Services/RunningRoute.swift
+      # What becomes of the VPN and of the account number when a sign-in is
+      # over, and of a VPN whose key is gone. Foundation and CryptoKit only,
+      # pinned by SessionExpiryTests.
+      - path: iosApp/Services/SessionExpiry.swift
+      # The account number that stays when a sign-in ran out. Foundation only,
+      # pinned by KeptNumberTests.
+      - path: iosApp/Services/KeptNumber.swift
       # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.

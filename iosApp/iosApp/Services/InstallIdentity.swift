@@ -33,6 +33,10 @@ import Foundation
 /// and the next launch would then read that consent as an upgrade and keep the
 /// previous install's session and identity for good.
 ///
+/// SETTINGS THAT SAY NOTHING ARE NO PROOF by themselves. Before anything is
+/// removed, two signs on the disk are asked as well (`InstallProof`). Unless
+/// both say no, this launch changes nothing and the next one decides.
+///
 /// Sign-out does NOT go through here and does not change the device id, as on
 /// Android (`BirdoRepository.logout` keeps it; only account deletion rotates
 /// it, `APIClient.resetDeviceIdentity`). What a sign-out does drop is
@@ -67,6 +71,25 @@ enum InstallIdentity {
         [ConsentRecord.acceptedKey, ConsentRecord.versionKey, ConsentRecord.deferredKey]
     }
 
+    /// What settings say about the launches before this one.
+    enum Record: Equatable, Sendable {
+        /// The check has run to its end.
+        case checked
+        /// A clean-up was begun and is not finished.
+        case cleanupPending
+        /// An earlier launch, of a build without the check.
+        case ranBefore
+        case nothing
+
+        /// The same question for the settings and for their file on the disk.
+        static func of(_ value: (String) -> Any?) -> Record {
+            if value(sentinelKey) as? Bool == true { return .checked }
+            let pending = value(pendingKey) as? Bool == true
+            if !pending, earlierLaunchKeys.contains(where: { value($0) != nil }) { return .ranBefore }
+            return pending ? .cleanupPending : .nothing
+        }
+    }
+
     enum Outcome: Equatable, Sendable {
         /// The sentinel was already set: a later launch. Nothing changes.
         case alreadyChecked
@@ -84,7 +107,8 @@ enum InstallIdentity {
         /// session belongs to the previous install: do not run signed in on it.
         case cleanupIncomplete
         /// Nothing could be read this launch (protected data not yet
-        /// available): nothing changed, the next launch decides.
+        /// available, or the settings say nothing and the disk does not agree):
+        /// nothing changed, the next launch decides.
         case retryNextLaunch
 
         /// The session in the keychain must not be used this launch.
@@ -98,27 +122,37 @@ enum InstallIdentity {
     ///   - protectedDataAvailable: false before the first unlock after a boot,
     ///     when neither UserDefaults nor the keychain can be trusted to read
     ///     back what they hold — an absent sentinel then proves nothing.
+    ///   - proof: the signs on the disk, asked when the settings say nothing.
     ///   - mintDeviceId: the fresh random id to store in place of a previous
     ///     install's (`InstallIdentity.mintDeviceId` in the app).
     @discardableResult
     static func checkOnLaunch(defaults: UserDefaults,
                               store: any InstallIdentityStore,
+                              proof: InstallProof,
                               protectedDataAvailable: Bool,
                               mintDeviceId: () -> String) -> Outcome {
         guard protectedDataAvailable else { return .retryNextLaunch }
-        if defaults.bool(forKey: sentinelKey) { return .alreadyChecked }
-        let pending = defaults.bool(forKey: pendingKey)
-        if !pending, earlierLaunchKeys.contains(where: { defaults.object(forKey: $0) != nil }) {
+        switch Record.of({ defaults.object(forKey: $0) }) {
+        case .checked:
+            proof.leaveMark()
+            return .alreadyChecked
+        case .ranBefore:
             defaults.set(true, forKey: sentinelKey)
+            proof.leaveMark()
             return .upgradeKeptIdentity
+        case .nothing:
+            guard !proof.ranBefore else { return .retryNextLaunch }
+        case .cleanupPending: break
         }
         let leftoverSession = store.hasSession
         let leftoverDevice = store.deviceId != nil
         let leftoverAnonymous = store.anonymousId != nil
-        if !leftoverSession && !leftoverDevice && !leftoverAnonymous {
+        let leftoverKept = store.hasKeptNumber
+        if !leftoverSession && !leftoverDevice && !leftoverAnonymous && !leftoverKept {
             // Nothing (left) to discard; APIClient mints the id on first use.
             defaults.set(true, forKey: sentinelKey)
             defaults.removeObject(forKey: pendingKey)
+            proof.leaveMark()
             return .freshInstall
         }
         // Marked BEFORE anything is touched, cleared only when all of it is
@@ -144,8 +178,13 @@ enum InstallIdentity {
             store.clearAnonymousId()
             guard store.anonymousId == nil else { return .cleanupIncomplete }
         }
+        if leftoverKept {
+            store.clearKeptNumber()
+            guard !store.hasKeptNumber else { return .cleanupIncomplete }
+        }
         defaults.set(true, forKey: sentinelKey)
         defaults.removeObject(forKey: pendingKey)
+        proof.leaveMark()
         return .discardedPreviousInstall
     }
 
@@ -155,6 +194,81 @@ enum InstallIdentity {
     /// `DeviceInfoProvider.mintDeviceId`.
     static func mintDeviceId() -> String {
         "ios_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+    }
+}
+
+/// Two signs on the disk, beside the settings, that this install has run
+/// before. Both lie in the app's own container and go with it.
+///
+/// - A mark: an empty file of our own, written when the check has ended well,
+///   never while a clean-up is unfinished.
+/// - The file that holds the app's settings. What is IN it decides, not that
+///   it is there: anything may have written settings before the check.
+///
+/// Only "there is no such file" is a no. Any other error counts as a yes.
+struct InstallProof {
+    let mark: URL?
+    let settings: URL?
+
+    /// `Application Support/BirdoVPN/install-mark` and
+    /// `Preferences/<bundle id>.plist`, both in the app's own container.
+    static func ofThisApp() -> InstallProof {
+        let files = FileManager.default
+        return InstallProof(
+            mark: files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("BirdoVPN/install-mark", isDirectory: false),
+            settings: Bundle.main.bundleIdentifier.flatMap { id in
+                files.urls(for: .libraryDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("Preferences/\(id).plist", isDirectory: false)
+            })
+    }
+
+    var ranBefore: Bool {
+        guard let mark, let settings, case .missing = Self.look(at: mark) else { return true }
+        switch Self.look(at: settings) {
+        case .missing: return false
+        case .unreadable: return true
+        case .found(let data):
+            guard let stored = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                  let values = stored as? [String: Any] else { return true }
+            switch InstallIdentity.Record.of({ values[$0] }) {
+            case .checked, .ranBefore: return true
+            case .cleanupPending, .nothing: return false
+            }
+        }
+    }
+
+    /// Readable before the first unlock, and in no backup. A mark that cannot
+    /// be written like that is not left: the next launch tries again.
+    func leaveMark() {
+        guard var mark, case .missing = Self.look(at: mark) else { return }
+        do {
+            try FileManager.default.createDirectory(at: mark.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true,
+                                                    attributes: FileSpentRefreshFence.folderAttributes)
+            try Data().write(to: mark, options: FileSpentRefreshFence.writeOptions)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try mark.setResourceValues(values)
+        } catch {
+            try? FileManager.default.removeItem(at: mark)
+        }
+    }
+
+    private enum Look {
+        case missing
+        case found(Data)
+        case unreadable
+    }
+
+    private static func look(at url: URL) -> Look {
+        do {
+            return .found(try Data(contentsOf: url))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return .missing
+        } catch {
+            return .unreadable
+        }
     }
 }
 
@@ -173,9 +287,10 @@ enum LocalSignOut {
 }
 
 /// #485 review — the anonymous account number stored on this device belongs
-/// to the session signed in on it, and to nothing else: never a previous
-/// account's number kept across a sign-out, an expired session or a sign-in
-/// that did not say what the new number is.
+/// to the session signed in on it: never a previous account's number kept
+/// across a sign-out or a sign-in that did not say what the new number is.
+/// The number of a session that ran out by itself lies in an item of its own
+/// (`KeptNumber`).
 enum AnonymousNumberRecord {
     /// After a sign-in's tokens are stored. An anonymous sign-in records the
     /// number the server or the user gave for THIS account; given none, it
@@ -203,49 +318,6 @@ enum AnonymousNumberRecord {
         // number as it was; asterisks never overwrite it.
         if let number = AnonNumberMask.storable(number) { store.saveAnonymousId(number) }
     }
-
-    /// The UserDefaults flag of `purgeStaleOnLaunch`.
-    static let stalePurgeDoneKey = "stale_anonymous_id_purged_v1"
-
-    enum PurgeOutcome: Equatable, Sendable {
-        /// Done on an earlier launch.
-        case alreadyDone
-        /// Signed in: the stored number is this session's, and its sign-out
-        /// wipes it (`LocalSignOut`). The purge waits for a signed-out launch.
-        case signedIn
-        /// Signed out with no number stored: nothing to purge; done.
-        case nothingStored
-        /// Signed out with a number stored: removed; done.
-        case purged
-        /// Nothing could be read, or the removal did not stick: next launch.
-        case retryNextLaunch
-    }
-
-    /// One-time, at launch. Builds before the sign-out wipe kept
-    /// `anonymous_id` after a sign-out, and an expired session's clean-up
-    /// kept it as well, so a device signed out on one of those builds still
-    /// holds a previous account's number. Only ever removed while SIGNED OUT,
-    /// when no screen reads it.
-    ///
-    /// - Parameter protectedDataAvailable: false before the first unlock after
-    ///   a boot, when an absent number proves nothing (see `InstallIdentity`).
-    @discardableResult
-    static func purgeStaleOnLaunch(defaults: UserDefaults,
-                                   store: any InstallIdentityStore,
-                                   signedIn: Bool,
-                                   protectedDataAvailable: Bool) -> PurgeOutcome {
-        guard protectedDataAvailable else { return .retryNextLaunch }
-        if defaults.bool(forKey: stalePurgeDoneKey) { return .alreadyDone }
-        guard !signedIn else { return .signedIn }
-        var outcome = PurgeOutcome.nothingStored
-        if store.anonymousId != nil {
-            store.clearAnonymousId()
-            guard store.anonymousId == nil else { return .retryNextLaunch }
-            outcome = .purged
-        }
-        defaults.set(true, forKey: stalePurgeDoneKey)
-        return outcome
-    }
 }
 
 /// The keychain items the check and the sign-out read and replace.
@@ -258,6 +330,9 @@ protocol InstallIdentityStore: AnyObject {
     @discardableResult func saveDeviceId(_ id: String) -> Bool
     @discardableResult func saveAnonymousId(_ id: String) -> Bool
     func clearAnonymousId()
+    /// The number of an earlier account is kept (`KeptNumber`).
+    var hasKeptNumber: Bool { get }
+    func clearKeptNumber()
     /// Drop the session: tokens and everything stored with them.
     func clearSession()
 }
