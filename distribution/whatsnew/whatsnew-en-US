@@ -1,6 +1,7 @@
-• The app no longer sends crash or error reports.
-• Encrypted DNS works again with our DNS provider's new certificates.
-• The plan card shows your next payment, any credit after it, and when your access ends.
-• Wherever the app says "unlimited data", it now says what that means: fair use, device limit, some blocked ports.
-• If a connection gets stuck while it starts, the app now stops it after a short time.
-• If your settings ever have to be reset, the app tells you right away and names them.
+• A plan that will not renew now says "Access until", not "Renews".
+• Buy buttons appear only once the app knows your plan.
+• Very large text no longer breaks words on the plan screens.
+• If Android stops the VPN from restarting, the app tells you once, not every time.
+• A rare unexpected sign-out is now rarer.
+• Google's app check stops after it has worked once.
+• The unused crash report library is gone.
