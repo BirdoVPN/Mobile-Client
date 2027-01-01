@@ -24,7 +24,9 @@ Usage:
   asc_create_version.py --platform MAC_OS --version 1.4.27 \
       [--whats-new "..."] [--build 10427] [--dry-run]
 
-Exit codes: 0 created or already present, 1 failed.
+Exit codes: 0 the version is there, and so are the text and the build that were
+asked for, or the build is still being processed (a ::warning::); 1 failed, or
+the version is there without them.
 """
 import argparse, base64, io, json, os, subprocess, sys, tempfile, time
 import urllib.error, urllib.request
@@ -218,13 +220,15 @@ def find_build(tok, app_id, platform, build):
     ignored still cannot attach the other platform's build. Only a VALID
     (processed) build can be attached.
 
-    Returns (build_id, None), or (None, why) for a ::warning::. Read-only.
+    Returns (build_id, None, False), or (None, why, failed): `failed` is False
+    for a build that Apple may still be processing, which is a ::warning::, and
+    True when Apple did not answer the question. Read-only.
     """
     res = api(tok, f"builds?filter[app]={app_id}&filter[version]={build}"
                    f"&filter[preReleaseVersion.platform]={platform}"
                    f"&include=preReleaseVersion&limit=20")
     if "_http" in res:
-        return None, f"could not look up build {build} (HTTP {res['_http']})"
+        return None, f"could not look up build {build} (HTTP {res['_http']})", True
     platform_of = {i.get("id"): (i.get("attributes") or {}).get("platform")
                    for i in res.get("included") or []
                    if i.get("type") == "preReleaseVersions"}
@@ -235,12 +239,35 @@ def find_build(tok, app_id, platform, build):
             continue
         state = (b.get("attributes") or {}).get("processingState")
         if state == "VALID":
-            return b["id"], None
+            return b["id"], None, False
         not_ready.append(str(state))
     if not_ready:
         return None, (f"{platform} build {build} is {', '.join(not_ready)}, not VALID yet "
-                      f"- it is probably still processing")
-    return None, f"{platform} build {build} not found yet - it is probably still processing"
+                      f"- it is probably still processing"), False
+    return None, f"{platform} build {build} not found yet - it is probably still processing", False
+
+
+def set_whats_new(tok, version_id, text):
+    """Put `text` on every language of the version. Returns what went wrong, a list."""
+    locs = api(tok, f"appStoreVersions/{version_id}/appStoreVersionLocalizations")
+    if "_http" in locs:
+        return [f"What's New is not set: could not list the languages (HTTP {locs['_http']})"]
+    if not locs.get("data"):
+        return ["What's New is not set: the version has no language"]
+    problems = []
+    for loc in locs["data"]:
+        lang = loc["attributes"].get("locale")
+        r = api(tok, f"appStoreVersionLocalizations/{loc['id']}", method="PATCH",
+                payload={"data": {"type": "appStoreVersionLocalizations",
+                                  "id": loc["id"],
+                                  "attributes": {"whatsNew": text}}})
+        if "_http" in r:
+            print(f"what's-new [{lang}]: FAILED ({r['_http']})")
+            problems.append(f"What's New is not set for {lang} (HTTP {r['_http']}): "
+                            f"{json.dumps(r.get('_err'))[:200]}")
+        else:
+            print(f"what's-new [{lang}]: ok")
+    return problems
 
 
 def main():
@@ -361,26 +388,26 @@ def main():
         if args.whats_new:
             print("DRY RUN: would set What's New on every localization")
         if args.build:
-            bid, why = find_build(tok, app_id, args.platform, args.build)
+            bid, why, failed = find_build(tok, app_id, args.platform, args.build)
+            if failed:
+                fail(why)
             if bid:
                 print(f"DRY RUN: would attach {args.platform} build {args.build} ({bid})")
             else:
                 print(f"DRY RUN: would attach no build: {why}")
         return
 
+    # What did not get onto the version. The rest is still done, then the job
+    # ends red: a green one is read as "text and build are there".
+    problems = []
     if args.whats_new:
-        locs = api(tok, f"appStoreVersions/{version_id}/appStoreVersionLocalizations")
-        for loc in locs.get("data", []):
-            r = api(tok, f"appStoreVersionLocalizations/{loc['id']}", method="PATCH",
-                    payload={"data": {"type": "appStoreVersionLocalizations",
-                                      "id": loc["id"],
-                                      "attributes": {"whatsNew": args.whats_new}}})
-            state = "ok" if "_http" not in r else f"FAILED ({r['_http']})"
-            print(f"what's-new [{loc['attributes'].get('locale')}]: {state}")
+        problems += set_whats_new(tok, version_id, args.whats_new)
 
     if args.build:
-        bid, why = find_build(tok, app_id, args.platform, args.build)
-        if not bid:
+        bid, why, failed = find_build(tok, app_id, args.platform, args.build)
+        if failed:
+            problems.append(why)
+        elif not bid:
             # Not fatal: processing can lag well behind the upload, and the
             # version record is the thing that was missing. Say so plainly
             # rather than failing a job that achieved its main purpose.
@@ -391,8 +418,8 @@ def main():
                     method="PATCH",
                     payload={"data": {"type": "builds", "id": bid}})
             if "_http" in r:
-                print(f"::warning::could not attach build {args.build}: "
-                      f"{json.dumps(r.get('_err'))[:200]}")
+                problems.append(f"could not attach build {args.build} (HTTP {r['_http']}): "
+                                f"{json.dumps(r.get('_err'))[:200]}")
             else:
                 print(f"attached build {args.build} ({bid})")
 
@@ -400,6 +427,11 @@ def main():
     print("  * a Review Screenshot on each In-App Purchase")
     print("  * attaching those IAPs to this version")
     print("  See _local/apple/macos-iap-submission-clickpath.md")
+
+    if problems:
+        for p in problems[:-1]:
+            print(f"::error::{p}")
+        fail(problems[-1])
 
 
 if __name__ == "__main__":

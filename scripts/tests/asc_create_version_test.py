@@ -1,4 +1,5 @@
-"""Tests for scripts/asc_create_version.py: which build a version gets, and dry runs (MR-2691).
+"""Tests for scripts/asc_create_version.py: which build a version gets, dry runs (MR-2691),
+and a red end when the text or the build did not get onto the version.
 
 Run: python3 scripts/tests/asc_create_version_test.py   (Android CI "CI gate self-tests")
 
@@ -41,10 +42,12 @@ def build(bid, platform, state="VALID", number="10440"):
 class FakeASC:
     """Answers the calls the script makes; records every write."""
 
-    def __init__(self, versions=(), builds=(), honour_platform_filter=True):
+    def __init__(self, versions=(), builds=(), honour_platform_filter=True, languages=("en-US",), refuse=()):
         self.versions = list(versions)
         self.builds = list(builds)
         self.honour_platform_filter = honour_platform_filter
+        self.languages = list(languages)
+        self.refuse = list(refuse)  # (method, part of the path): answered with an error
         self.calls = []
 
     @property
@@ -59,8 +62,14 @@ class FakeASC:
         return [p["data"]["id"] for meth, path, p in self.calls
                 if meth == "PATCH" and path.endswith("/relationships/build")]
 
+    def texts(self):
+        return {path.split("/")[1]: p["data"]["attributes"]["whatsNew"] for meth, path, p in self.calls
+                if meth == "PATCH" and path.startswith("appStoreVersionLocalizations/")}
+
     def __call__(self, tok, path, method="GET", payload=None):
         self.calls.append((method, path, payload))
+        if any(method == meth and part in path for meth, part in self.refuse):
+            return {"_http": 409, "_err": {"errors": [{"title": "Refused", "detail": "not in this state"}]}}
         if method == "GET" and path.startswith("apps?filter[bundleId]="):
             return {"data": [{"id": "app-1", "attributes": {"name": "Birdo VPN"}}]}
         if method == "GET" and "/appStoreVersions?" in path:
@@ -71,7 +80,7 @@ class FakeASC:
         if method == "PATCH" and path.startswith("appStoreVersions/") and "/relationships/" not in path:
             return {"data": {"id": path.split("/")[1], "attributes": {"appStoreState": "PREPARE_FOR_SUBMISSION"}}}
         if method == "GET" and path.endswith("/appStoreVersionLocalizations"):
-            return {"data": [{"id": "loc-1", "attributes": {"locale": "en-US"}}]}
+            return {"data": [{"id": "loc-" + x, "attributes": {"locale": x}} for x in self.languages]}
         if method == "PATCH" and path.startswith("appStoreVersionLocalizations/"):
             return {}
         if method == "GET" and path.startswith("builds?"):
@@ -97,8 +106,9 @@ class FakeASC:
         raise AssertionError(f"unexpected call: {method} {path}")
 
 
-def run(fake, *argv):
+def run(fake, *argv, exits=0):
     out = io.StringIO()
+    code = 0
     with mock.patch.dict(os.environ, _ENV), \
             mock.patch.object(m, "api", fake), \
             mock.patch.object(m, "make_token", lambda *a: "tok"), \
@@ -108,8 +118,9 @@ def run(fake, *argv):
         try:
             m.main()
         except SystemExit as e:
-            if e.code not in (0, None):
-                raise AssertionError(f"exit {e.code}:\n{out.getvalue()}")
+            code = e.code or 0
+    if code != exits:
+        raise AssertionError(f"exit {code}, not {exits}:\n{out.getvalue()}")
     return out.getvalue()
 
 
@@ -179,6 +190,62 @@ class DryRun(unittest.TestCase):
         run(fake, "--platform", "MAC_OS", "--version", "1.4.40", "--build", "10440")
         self.assertIn(("POST", "appStoreVersions"), fake.writes)
         self.assertEqual(fake.attached(), ["b-mac"])
+
+
+class WhatDidNotGetThere(unittest.TestCase):
+    """The version is there, the text or the build is not: the job is red, and the rest is still done."""
+
+    ARGS = ("--platform", "MAC_OS", "--version", "1.4.40", "--build", "10440", "--whats-new", "Fixes.")
+
+    def test_with_text_and_build_in_place_it_is_green(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, languages=("en-US", "de-DE"))
+        out = run(fake, *self.ARGS)
+        self.assertEqual(fake.texts(), {"loc-en-US": "Fixes.", "loc-de-DE": "Fixes."})
+        self.assertEqual(fake.attached(), ["b-mac"])
+        self.assertNotIn("::error::", out)
+
+    def test_the_languages_cannot_be_listed(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, refuse=[("GET", "/appStoreVersionLocalizations")])
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertIn("::error::What's New is not set: could not list the languages (HTTP 409)", out)
+        self.assertEqual(fake.attached(), ["b-mac"])
+
+    def test_the_version_has_no_language(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, languages=())
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertIn("::error::What's New is not set: the version has no language", out)
+
+    def test_the_text_is_refused_in_one_language(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, languages=("en-US", "de-DE"),
+                       refuse=[("PATCH", "appStoreVersionLocalizations/loc-en-US")])
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertIn("::error::What's New is not set for en-US (HTTP 409)", out)
+        self.assertIn("not in this state", out)
+        self.assertNotIn("not set for de-DE", out)
+        self.assertIn("loc-de-DE", fake.texts())
+        self.assertEqual(fake.attached(), ["b-mac"])
+
+    def test_the_build_cannot_be_looked_up(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, refuse=[("GET", "builds?")])
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertIn("::error::could not look up build 10440 (HTTP 409)", out)
+        self.assertEqual(fake.texts(), {"loc-en-US": "Fixes."})
+
+    def test_the_build_is_refused(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, refuse=[("PATCH", "/relationships/build")])
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertIn("::error::could not attach build 10440 (HTTP 409)", out)
+        self.assertNotIn("attached build", out)
+
+    def test_two_things_are_missing_and_both_are_named(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, languages=(), refuse=[("GET", "builds?")])
+        out = run(fake, *self.ARGS, exits=1)
+        self.assertEqual(out.count("::error::"), 2)
+
+    def test_a_dry_run_that_got_no_answer_about_the_build_is_red_too(self):
+        fake = FakeASC(versions=MAC_EXISTS, builds=BOTH, refuse=[("GET", "builds?")])
+        run(fake, *self.ARGS, "--dry-run", exits=1)
+        self.assertEqual(fake.writes, [])
 
 
 if __name__ == "__main__":
