@@ -477,6 +477,7 @@ struct HomeView: View {
     }
 
     private var statusIcon: String? {
+        if vpnVM.relayRecovery?.isUnderWay == false { return "exclamationmark.circle" }
         if vpnVM.isSwitching || vpnVM.relayRecovery != nil || vpnVM.connectionPhase == .reconnecting {
             return "arrow.triangle.2.circlepath"
         }

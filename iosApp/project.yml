@@ -547,6 +547,11 @@ targets:
       # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
       # in PlatformCompat.swift (above).
       - path: iosApp/Services/BackgroundTime.swift
+      # How long the app waits before it asks the server again for a new key
+      # while the VPN stays up, and which answers are worth it. Foundation-only,
+      # pinned by RedialPauseTests; VpnViewModel (its caller) cannot be compiled
+      # into this bundle.
+      - path: iosApp/Services/RedialPause.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled

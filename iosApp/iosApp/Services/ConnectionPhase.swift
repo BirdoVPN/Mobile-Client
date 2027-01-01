@@ -15,6 +15,9 @@ enum ConnectionPhase: Equatable, Sendable {
     /// dialling again (`ReconnectWatch`).
     case reconnecting
     case protected
+    /// The VPN needs a new key, its server gives none, and the app has stopped
+    /// asking. The kill switch holds, and the user decides (`RedialPause`).
+    case serverNotAvailable
     /// The last attempt, or the live tunnel, ended in an error.
     case failed
 
@@ -32,7 +35,9 @@ enum ConnectionPhase: Equatable, Sendable {
                         isSwitching: Bool,
                         isReconnecting: Bool,
                         awaitingRedial: Bool = false,
+                        serverNotAvailable: Bool = false,
                         hasError: Bool) -> ConnectionPhase {
+        if serverNotAvailable { return .serverNotAvailable }
         // A live server switch also raises `.reasserting` (the extension swaps
         // the peer in place) -- that is "Switching", never "Reconnecting".
         if isSwitching { return .connecting }
@@ -47,6 +52,7 @@ enum ConnectionPhase: Equatable, Sendable {
     /// The status pill text while re-dialling. The other phases keep their
     /// existing labels in `HomeView` (Protected adds the Multi-Hop suffix there).
     static let reconnectingLabel = "Reconnecting…"
+    static let serverNotAvailableLabel = "Server not available"
 
     /// What VoiceOver should say on arriving at `new` from `old`, or nil when
     /// nothing should be spoken (no change, or the app launching disconnected).
@@ -62,9 +68,10 @@ enum ConnectionPhase: Equatable, Sendable {
         case .protected:     return "Protected"
         case .reconnecting:  return "Reconnecting"
         case .disconnected:  return "Disconnected"
+        case .serverNotAvailable: return serverNotAvailableLabel
         case .failed:
             switch old {
-            case .connecting, .reconnecting, .protected: return "Connection failed"
+            case .connecting, .reconnecting, .protected, .serverNotAvailable: return "Connection failed"
             case .disconnected, .failed: return nil
             }
         }
