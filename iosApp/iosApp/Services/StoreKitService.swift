@@ -94,9 +94,9 @@ final class StoreKitService: ObservableObject {
     var onEntitlementChanged: @MainActor () -> Void = {}
 
     /// The account's plan, fetched NOW, past the 30 s cache; nil when it could
-    /// not be fetched. `resumePendingPurchase()` awaits it before the "paid
-    /// elsewhere" gate (MR-2120). The default answers nil, which cancels a
-    /// resumed purchase rather than opening the payment sheet blind.
+    /// not be fetched. `planAllowsPurchase()` awaits it before the "paid
+    /// elsewhere" gate (MR-2120, MR-3363). The default answers nil, which
+    /// cancels a purchase rather than opening the payment sheet blind.
     var fetchPlanNow: @MainActor () async -> VpnStats? = { nil }
 
     private let api: APIClient
@@ -185,11 +185,8 @@ final class StoreKitService: ObservableObject {
     /// purchase that retries itself forever.
     ///
     /// MR-2120: the account just signed into may already be paid on another
-    /// rail (the website, Google Play, a voucher), and the subscription
-    /// screen's "paid elsewhere" gate never ran on this path. So the plan is
-    /// fetched first, forced and AWAITED (the snapshot ContentView refreshes at
-    /// sign-in is still in flight here, and a guest's is nil), and
-    /// `PendingPurchaseResume` decides with the same `StorePurchaseGate`.
+    /// rail (the website, Google Play, a voucher). `purchase()` asks for that
+    /// before the payment sheet, here as at every tap.
     func resumePendingPurchase() async {
         guard let productId = pendingPurchaseProductId else { return }
         pendingPurchaseProductId = nil
@@ -207,37 +204,37 @@ final class StoreKitService: ObservableObject {
                 break
             }
         }
-        guard !alreadyOwned else { return }
+        // A sign-out during that sweep ends the intent (cancelPendingPurchase);
+        // purchase() would raise sign-in again.
+        guard !alreadyOwned, isSignedIn(),
+              let product = products.first(where: { $0.id == productId }) else { return }
+        await purchase(product)
+    }
 
+    /// The last question before every payment sheet (MR-2120, MR-3363): does
+    /// the account already pay somewhere else? The plan is fetched, forced and
+    /// AWAITED, because the one on screen may be old, and straight after a
+    /// sign-in there is none yet. False, with a banner, when it does or when
+    /// the plan cannot be read.
+    private func planAllowsPurchase(_ productId: String) async -> Bool {
         let stats = await fetchPlanNow()
         await refreshOwnership()
-        // A sign-out while those were in flight ends the intent
-        // (cancelPendingPurchase); purchase() would raise sign-in again.
-        guard isSignedIn() else { return }
+        // A sign-out while those were in flight ends the intent.
+        guard isSignedIn() else { return false }
         let decision = PendingPurchaseResume.decide(productAlreadyOwned: false,
                                                     planFetched: stats != nil,
                                                     plan: stats?.plan,
                                                     source: stats?.source,
                                                     liveSources: stats?.liveSources,
                                                     thisStoreOwnsSubscription: ownsStoreSubscription)
-        switch decision {
-        case .purchase:
-            guard let product = products.first(where: { $0.id == productId }) else { return }
-            await purchase(product)
-        case .alreadyOwned:
-            return
-        case .planUnknown, .paidElsewhere:
-            Self.log("pending purchase \(productId) not resumed: \(decision)")
-            if let text = PendingPurchaseResume.notice(for: decision,
-                                                        source: stats?.source,
-                                                        liveSources: stats?.liveSources) {
-                if decision == .paidElsewhere {
-                    notice = .info(text)
-                } else {
-                    notice = .error(text)
-                }
-            }
+        guard decision != .purchase else { return true }
+        Self.log("purchase of \(productId) not started: \(decision)")
+        if let text = PendingPurchaseResume.notice(for: decision,
+                                                    source: stats?.source,
+                                                    liveSources: stats?.liveSources) {
+            notice = decision == .paidElsewhere ? .info(text) : .error(text)
         }
+        return false
     }
 
     /// Clear a pending purchase. A sign-out means the intent is gone; keeping it
@@ -330,13 +327,19 @@ final class StoreKitService: ObservableObject {
         purchasingProductId = product.id
         notice = nil
         defer { purchasingProductId = nil }
+        guard await planAllowsPurchase(product.id) else { return }
 
         let appAccountToken: UUID
         do {
             appAccountToken = try await api.mintApplePurchaseToken()
         } catch {
             // Nothing has been charged: the App Store sheet was never shown.
-            notice = .error(Self.purchaseSetupFailureMessage(error))
+            if case APIError.serverRefusal(let message, let status, let code, _) = error,
+               let text = StorePurchaseGate.refusalNotice(status: status, code: code, message: message) {
+                notice = .info(text)
+            } else {
+                notice = .error(Self.purchaseSetupFailureMessage(error))
+            }
             return
         }
 

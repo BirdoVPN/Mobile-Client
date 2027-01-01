@@ -53,17 +53,30 @@ struct SubscriptionView: View {
                        bandwidthLimitGb: vpnVM.subscription?.bandwidthLimitGb)
     }
 
-    /// The account's paid plan was bought OUTSIDE the App Store (the website,
-    /// a voucher or Google Play): nothing here may sell it a second one
-    /// (audit 2026-09-29, A-9 / A-16). See `StorePurchaseGate`.
-    private var managedElsewhere: Bool {
-        StorePurchaseGate.paidElsewhere(
-            plan: vpnVM.subscription?.plan,
-            source: vpnVM.subscription?.source,
-            liveSources: vpnVM.subscription?.liveSources,
-            thisStore: StorePurchaseGate.sourceAppStore,
-            thisStoreOwnsSubscription: store.ownsStoreSubscription
+    /// What the paid plans' cards may offer. No Subscribe before the plan is
+    /// known (MR-3363), and none when it was bought OUTSIDE the App Store (the
+    /// website, a voucher or Google Play): nothing here may sell a second one
+    /// (audit 2026-09-29, A-9 / A-16). See `PurchaseOffer`.
+    private var purchaseOffer: PurchaseOffer {
+        PurchaseOffer.decide(
+            isGuest: authVM.isGuest,
+            planRead: vpnVM.subscription != nil,
+            isReading: vpnVM.isLoadingSubscription,
+            paidElsewhere: StorePurchaseGate.paidElsewhere(
+                plan: vpnVM.subscription?.plan,
+                source: vpnVM.subscription?.source,
+                liveSources: vpnVM.subscription?.liveSources,
+                thisStore: StorePurchaseGate.sourceAppStore,
+                thisStoreOwnsSubscription: store.ownsStoreSubscription
+            )
         )
+    }
+
+    /// Why nothing at all can be bought right now; nil when something can.
+    private var unavailableReason: String? {
+        if purchaseOffer == .planUnreadable { return PurchaseOffer.unreadableText }
+        if case .unavailable(let reason) = store.storefront { return reason }
+        return nil
     }
 
     var body: some View {
@@ -91,7 +104,7 @@ struct SubscriptionView: View {
                         noticeBanner(notice)
                     }
 
-                    if managedElsewhere {
+                    if purchaseOffer == .paidElsewhere {
                         managedElsewhereCard
                     }
 
@@ -104,8 +117,8 @@ struct SubscriptionView: View {
                     // Honest degradation: when nothing is purchasable the user
                     // is told why, in place, instead of being shown buttons
                     // that cannot work or a list that looks broken.
-                    if case .unavailable(let reason) = store.storefront {
-                        storefrontUnavailableCard(reason)
+                    if let unavailableReason {
+                        purchasingUnavailableCard(unavailableReason)
                     }
 
                     SegmentedTabs(
@@ -248,11 +261,12 @@ struct SubscriptionView: View {
 
     // MARK: - Store banners
 
-    /// Zero products resolved. The App Store has no Birdo products to offer
-    /// until the Paid Applications Agreement is active, so this is the state a
-    /// real device is in TODAY — it has to read as a temporary, explained
-    /// condition, not as a broken screen.
-    private func storefrontUnavailableCard(_ reason: String) -> some View {
+    /// Zero products resolved, or the account's plan could not be read. The
+    /// App Store has no Birdo products to offer until the Paid Applications
+    /// Agreement is active, so this is the state a real device is in TODAY —
+    /// it has to read as a temporary, explained condition, not as a broken
+    /// screen. "Try again" asks for whatever is missing.
+    private func purchasingUnavailableCard(_ reason: String) -> some View {
         BirdoCard(horizontalPadding: 16, verticalPadding: 16) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
@@ -269,7 +283,10 @@ struct SubscriptionView: View {
                     .foregroundStyle(BirdoTheme.white60)
                     .fixedSize(horizontal: false, vertical: true)
                 PrimaryButton("Try again", variant: .secondary, height: 44) {
-                    Task { await store.loadProducts() }
+                    if vpnVM.subscription == nil { vpnVM.refreshSubscription(force: true) }
+                    if case .unavailable = store.storefront {
+                        Task { await store.loadProducts() }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,12 +377,6 @@ struct SubscriptionView: View {
     /// Shown instead of Subscribe buttons when the paid plan was bought
     /// outside the App Store. Not dismissible: it explains why there is
     /// nothing to tap here.
-    ///
-    /// Worded conditionally (second-pass #8): until `/vpn/stats` reports
-    /// `source` / `liveSources`, the gate falls back to "this device's App
-    /// Store account owns no Birdo subscription", which is also true of a
-    /// genuine App Store subscriber in billing retry (empty
-    /// `currentEntitlements`). The copy must not tell them otherwise.
     private var managedElsewhereCard: some View {
         BirdoCard(horizontalPadding: 16, verticalPadding: 16) {
             HStack(alignment: .top, spacing: 10) {
@@ -373,7 +384,7 @@ struct SubscriptionView: View {
                     .birdoFont(16)
                     .foregroundStyle(BirdoTheme.blue)
                     .accessibilityHidden(true)
-                Text("Your plan is already active on this account. If you bought it outside the App Store, manage it where you bought it: subscribing here would bill you twice.")
+                Text(StorePurchaseGate.managedElsewhereText)
                     .font(BirdoTheme.Fonts.bodySmall)
                     .foregroundStyle(BirdoTheme.onSurface)
                     .fixedSize(horizontal: false, vertical: true)
@@ -565,13 +576,15 @@ struct SubscriptionView: View {
         if plan.slug == "RECON" {
             // Free tier: nothing to buy, and no button pretending otherwise.
             EmptyView()
-        } else if managedElsewhere {
+        } else if purchaseOffer == .paidElsewhere {
             // Paid on another rail: no Subscribe, no "change plan". The card
             // at the top of the screen says why.
             Text("Your current plan is managed where you bought it.")
                 .birdoFont(12)
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .padding(.top, 4)
+        } else if purchaseOffer == .checkingPlan {
+            waitingLine(PurchaseOffer.checkingText)
         } else if isCurrent {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
@@ -586,7 +599,7 @@ struct SubscriptionView: View {
                     .buttonStyle(.plain)
             }
             .padding(.top, 4)
-        } else if let product {
+        } else if purchaseOffer == .offer, let product {
             VStack(alignment: .leading, spacing: 6) {
                 PrimaryButton(
                     authVM.isGuest ? "Sign in to subscribe" : "Subscribe",
@@ -611,7 +624,7 @@ struct SubscriptionView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.top, 4)
-        } else if store.storefront == .loading {
+        } else if purchaseOffer == .offer, store.storefront == .loading {
             // STILL LOADING — not a verdict. Branching on `product == nil`
             // alone made every card announce "Not available to purchase in the
             // app right now." for the whole of the in-flight fetch, so the
@@ -622,24 +635,30 @@ struct SubscriptionView: View {
             //
             // The spinner is bounded: StorefrontState.loadDeadlineSeconds (15 s)
             // forces `.unavailable`, so this can never be the terminal state.
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(BirdoTheme.onSurfaceFaint)
-                Text("Checking the App Store for prices…")
-                    .birdoFont(12)
-                    .foregroundStyle(BirdoTheme.onSurfaceFaint)
-            }
-            .padding(.top, 4)
-            .accessibilityElement(children: .combine)
+            waitingLine("Checking the App Store for prices…")
         } else {
-            // The fetch has FINISHED and this product did not resolve. Say
-            // exactly that rather than rendering a dead button.
+            // The fetch has FINISHED and this product did not resolve, or the
+            // plan could not be read (the card above says so). Say exactly
+            // that rather than rendering a dead button.
             Text("Not available to purchase in the app right now.")
                 .birdoFont(12)
                 .foregroundStyle(BirdoTheme.onSurfaceFaint)
                 .padding(.top, 4)
         }
+    }
+
+    /// A card that cannot say yet whether it has a button.
+    private func waitingLine(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(BirdoTheme.onSurfaceFaint)
+            Text(text)
+                .birdoFont(12)
+                .foregroundStyle(BirdoTheme.onSurfaceFaint)
+        }
+        .padding(.top, 4)
+        .accessibilityElement(children: .combine)
     }
 
     private func planChips(_ plan: PlanCardModel, accent: Color, isCurrent: Bool) -> [PlanCardHeader.Chip] {
