@@ -55,8 +55,8 @@ case_() {
 fixture "$t/full" 00-launch 01-connect 02-servers 03-settings
 case_ "all four store screenshots" 0 4 "$t/full"
 
-fixture "$t/warm" 00-launch 00-already-signed-in 01-connect 02-servers 03-settings
-case_ "a warm keychain adds 00-already-signed-in" 0 5 "$t/warm"
+fixture "$t/extra" 00-launch 00-extra 01-connect 02-servers 03-settings
+case_ "one named capture more than required" 0 5 "$t/extra"
 
 # The case the old 'n == 0' check passed: the server row was never found.
 fixture "$t/no-servers" 00-launch 01-connect 03-settings
@@ -66,7 +66,7 @@ fixture "$t/launch-only" 00-launch
 case_ "only 00-launch" 1 1 "$t/launch-only"
 
 fixture "$t/stuck" 00-launch 99-stuck
-case_ "stuck at sign-in (99-stuck)" 1 2 "$t/stuck"
+case_ "not a guest's Home (99-stuck)" 1 2 "$t/stuck"
 
 fixture "$t/stuck-late" 00-launch 01-connect 02-servers 03-settings 99-stuck
 case_ "a 99-stuck capture fails even beside the full set" 1 5 "$t/stuck-late"

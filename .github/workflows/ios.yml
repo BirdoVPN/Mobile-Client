@@ -583,12 +583,10 @@ jobs:
           # readable; pipefail makes the step's status xcodebuild's, not
           # xcpretty's.
           # -only-testing the UNIT bundle. The scheme also carries
-          # BirdoVPNUITests, whose only test captures App Store screenshots and
-          # asserts on BIRDO_ANON_ID — a secret that is deliberately supplied
-          # ONLY by the screenshots job in macos.yml (-only-testing:BirdoVPNUITests,
-          # TEST_RUNNER_BIRDO_ANON_ID), never on a PR. Running the whole scheme
-          # here therefore always fails that test; nobody noticed because the
-          # missing pipefail swallowed it too.
+          # BirdoVPNUITests, whose only test captures App Store screenshots from
+          # the live app: it needs the network and minutes of waiting, and it
+          # says nothing about a change here. It runs in macos.yml's
+          # screenshots job (-only-testing:BirdoVPNUITests), on a dispatch.
           xcodebuild test \
             -project BirdoVPN.xcodeproj \
             -scheme BirdoVPN \

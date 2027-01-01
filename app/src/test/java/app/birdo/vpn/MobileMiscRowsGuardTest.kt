@@ -19,8 +19,8 @@ import java.io.File
  * checks it (the style of IosRequiredRowsGuardTest): Apple CI runs only when
  * iosApp/ changes, macos.yml and ios.yml only on a dispatch or a tag, and none
  * of the Swift views compiles into the un-hosted iOS test bundle. The pure
- * logic is tested where it lives (scripts/tests/extract_mac_screenshots_test.sh,
- * TunnelRoutesTests, AccountIdentityTests).
+ * logic is tested where it lives (scripts/tests/extract_mac_screenshots_test.sh
+ * and pad_mac_screenshots_test.py, TunnelRoutesTests, AccountIdentityTests).
  */
 class MobileMiscRowsGuardTest {
 
@@ -85,6 +85,57 @@ class MobileMiscRowsGuardTest {
             "the self-test must run in the required Lint Check job",
             "run: bash scripts/tests/extract_mac_screenshots_test.sh" in job("android-ci.yml", "lint"),
         )
+    }
+
+    @Test
+    fun `the Mac store pictures are made by the tested script and uploaded`() {
+        val shots = job("macos.yml", "screenshots-macos")
+        val store = "\"\$RUNNER_TEMP/screenshots/store\""
+        val pad = shots.indexOf("run: python3 scripts/pad_mac_screenshots.py \"\$RUNNER_TEMP/screenshots\" $store\n")
+        assertTrue("the captures are no longer made into store pictures", pad >= 0)
+        assertTrue("the store pictures come from the extracted captures", pad > shots.indexOf("extract_mac_screenshots.py"))
+        assertTrue(
+            "the store pictures are not uploaded",
+            "screenshots/store/*.png" in shots.substringAfter("- name: Upload screenshots").substringBefore("- name:"),
+        )
+        assertTrue(
+            "the self-test must run in the required Lint Check job",
+            "run: python3 scripts/tests/pad_mac_screenshots_test.py" in job("android-ci.yml", "lint"),
+        )
+    }
+
+    @Test
+    fun `the Mac screenshot test is a guest that types nothing and gets no secret`() {
+        workflows.forEach { (name, yml) -> assertFalse("$name hands the UI test a login", "ANON_ID" in yml) }
+        val shots = job("macos.yml", "screenshots-macos")
+        assertFalse("a secret for the whole job would reach the UI test", "secrets." in shots.substringBefore("    steps:"))
+        val run = shots.substringAfter("- name: Run the screenshot UI test").substringBefore("- name:")
+        assertFalse("xcodebuild hands every TEST_RUNNER_ variable to the test", "TEST_RUNNER_" in run)
+        assertEquals(
+            "the test step has the two signing ids and no other secret",
+            setOf("APPSTORE_API_KEY_ID", "APPSTORE_API_ISSUER_ID"),
+            Regex("""secrets\.(\w+)""").findAll(run).map { it.groupValues[1] }.toSet(),
+        )
+
+        val code = source("iosApp/BirdoVPNUITests/ScreenshotTests.swift").lines()
+            .joinToString("\n") { it.substringBefore("//") }
+        listOf("typeText", "typeKey", "Pasteboard", "textFields", "secureTextFields", "ProcessInfo", "login_", "coordinate(")
+            .forEach { assertFalse("ScreenshotTests uses $it", it in code) }
+        // One place presses, only a `Page`, and no page sets up an account.
+        assertEquals(
+            listOf("click(", "tap("),
+            Regex("""\w*(?:[tT]ap|[cC]lick)\(""").findAll(code).map { it.value }.toList(),
+        )
+        assertEquals(
+            listOf("press(_ element", "press(entry"),
+            Regex("""\bpress\([^:)]*""").findAll(code).map { it.value }.toList(),
+        )
+        assertTrue("let entry = control(page.rawValue)" in code)
+        assertEquals(
+            listOf("Browse locations", "Settings"),
+            Regex("""\n        case \w+ = "([^"]+)"""").findAll(code).map { it.groupValues[1] }.toList(),
+        )
+        assertTrue("it must stop unless Home is a guest's", "guard isGuestHome() else {" in code)
     }
 
     // ── MR-1085: no BirdoShared framework on the Apple side ──────────────────

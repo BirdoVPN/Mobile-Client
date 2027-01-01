@@ -188,8 +188,8 @@ jobs:
 
       # Same invocation as ios.yml's test-ios: the simulator is RESOLVED, not
       # named (a hard-coded device silently stopped matching once), only the
-      # UNIT bundle runs (the UI bundle needs the screenshot secret), and the
-      # step's status is xcodebuild's, not xcpretty's.
+      # UNIT bundle runs (the UI bundle makes the store screenshots, in
+      # macos.yml), and the step's status is xcodebuild's, not xcpretty's.
       - name: Run iOS tests
         working-directory: iosApp
         run: |

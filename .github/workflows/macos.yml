@@ -196,6 +196,9 @@ jobs:
   # store screenshot or a 99-stuck capture turns the job red. The extraction and upload steps
   # still run after a failure, because partial captures and the raw log are
   # exactly what a failure needs.
+  #
+  # The UI test runs as a guest: it has no account, types nothing and gets no
+  # secret. The secrets below are for signing only.
   # ==========================================================================
   screenshots-macos:
     needs: tag-on-main
@@ -205,10 +208,6 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_screenshots }}
     permissions:
       contents: read
-    env:
-      # A throwaway anonymous account supplied for exactly this purpose. Held as
-      # a secret rather than inlined so the suite carries no credential.
-      BIRDO_ANON_ID: ${{ secrets.BIRDO_SCREENSHOT_ANON_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -329,9 +328,6 @@ jobs:
       - name: Run the screenshot UI test
         working-directory: iosApp
         env:
-          # Xcode forwards only TEST_RUNNER_-prefixed variables into the test
-          # process; the bare name arrives empty and the test asserts on it.
-          TEST_RUNNER_BIRDO_ANON_ID: ${{ secrets.BIRDO_SCREENSHOT_ANON_ID }}
           ASC_KEY_ID:    ${{ secrets.APPSTORE_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
         run: |
@@ -374,8 +370,7 @@ jobs:
       # having. But a missing result bundle, a missing manifest, a missing
       # store screenshot (00-launch, 01-connect, 02-servers, 03-settings) or a
       # 99-stuck capture is a failure in its own right, never a warning
-      # (MR-1797): the test skips a screen it cannot reach rather than failing,
-      # so this is the check that a run produced the full set.
+      # (MR-1797): the pictures decide here, whatever the test itself said.
       - name: Extract screenshots
         if: ${{ !cancelled() }}
         run: |
@@ -399,18 +394,30 @@ jobs:
           ls -la "$OUT"
           exit "$status"
 
+      # Apple takes a Mac screenshot only at one of four sizes and without an
+      # alpha channel, and the captures above are the app's window alone. This
+      # writes the three store pictures, ready to upload, into store/; tested by
+      # scripts/tests/pad_mac_screenshots_test.py (Android CI).
+      - name: Make the store pictures
+        run: python3 scripts/pad_mac_screenshots.py "$RUNNER_TEMP/screenshots" "$RUNNER_TEMP/screenshots/store"
+
+      # "UI|" lines are the test's own: what was on screen where it expected
+      # something else.
       - name: UI test diagnostics
         if: ${{ always() }}
         run: |
           grep -iE "error:|Testing failed|XCTAssert|Never reached|failed to launch|automation mode|signal kill" \
             "$RUNNER_TEMP/uitest.log" | grep -viE "warning:" | sort -u | tail -20 || echo "(none)"
+          grep "^UI|" "$RUNNER_TEMP/uitest.log" | head -200 || true
 
       - name: Upload screenshots
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: birdo-vpn-macos-screenshots
-          path: ${{ runner.temp }}/screenshots/*.png
+          path: |
+            ${{ runner.temp }}/screenshots/*.png
+            ${{ runner.temp }}/screenshots/store/*.png
           retention-days: 30
           # MR-1797: a run that captured nothing must not upload "successfully".
           if-no-files-found: error
@@ -502,9 +509,9 @@ jobs:
         run: xcodegen generate
 
       # Same invocation as ios.yml's test-ios and apple-ci.yml: the simulator
-      # is RESOLVED, not named; only the UNIT bundle runs (the UI bundle needs
-      # the screenshot secret); the step's status is xcodebuild's, not
-      # xcpretty's.
+      # is RESOLVED, not named; only the UNIT bundle runs (the UI bundle makes
+      # the store screenshots, in screenshots-macos above); the step's status is
+      # xcodebuild's, not xcpretty's.
       - name: Run unit tests
         working-directory: iosApp
         run: |
