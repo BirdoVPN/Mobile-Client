@@ -339,6 +339,11 @@ struct ContentView: View {
             // a sign-in prompt.
             selectedTab = .home
         }
+        // Said here and not by the banner: Home and the settings screens stay
+        // mounted, and each would say it.
+        .onChange(of: vpnVM.settingsNote) { _, note in
+            if let note { AccessibilityAnnouncer.post(note) }
+        }
         .onChange(of: scenePhase) { _, phase in
             // P1-ios-redial-loop-blackhole: the recovery hook the user actually
             // reaches. When the tunnel extension has trapped the device behind a

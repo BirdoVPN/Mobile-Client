@@ -386,6 +386,13 @@ final class VpnViewModel: ObservableObject {
     /// Review D1: when this process first waited for the server list to match
     /// `keptRoute` against (`HeartbeatRouting.waitingForList`).
     private var routeWaitSince: Date?
+    /// A dial of the app's own waits for the server's answer. Until then
+    /// `activeKeyId` still names the session before it.
+    private var appDialWaits = false
+    /// What becomes of a changed setting that the running VPN does not use yet
+    /// (`RunningRoute.SettingsStep.note`). Home and the settings screens show it
+    /// until the setting applies or the VPN is dialled again.
+    @Published private(set) var settingsNote: String?
 
     /// REBUILD (Mobile-Client #159): an in-place live rebuild is in flight.
     /// Re-entrancy guard for `rebuildLive`; also suppresses the generic
@@ -549,6 +556,9 @@ final class VpnViewModel: ObservableObject {
                 let list = try await api.fetchServers()
                 servers = list
                 serverCacheTimestamp = Date()
+                // First the route of a VPN that runs already, then the app's
+                // own pick, which is only for the next connect.
+                putRouteBack()
                 // Mirror the Android `loadServers()`: pre-select the best usable
                 // node. Without this nothing ever assigns `selectedServer`, so a
                 // fresh install's first Connect tap always failed with
@@ -562,6 +572,8 @@ final class VpnViewModel: ObservableObject {
                     selectedServer = QuickSelect.bestServer(in: list)
                     selectionOrigin = .automatic
                 }
+                // A setting that waited for the route applies now.
+                applyQueuedReapply()
             } catch {
                 serversError = error.localizedDescription
                 reportUnauthorized(error)
@@ -729,6 +741,8 @@ final class VpnViewModel: ObservableObject {
         // itself, so nothing kept for a rebuild is still owed.
         updateReconnect { $0.stop() }
         reapplyQueued = false
+        settingsNote = nil
+        appDialWaits = true
         isConnecting = true
         error = nil
         // MR-2493: whatever this dial is, an offer made before it is history.
@@ -797,6 +811,7 @@ final class VpnViewModel: ObservableObject {
                 noteDialFailure(after: error)
                 self.error = error.localizedDescription
                 reportUnauthorized(error)
+                appDialWaits = false
                 isConnecting = false
                 isReapplyingSettings = false
                 // A failed (re)connect must not leave the UI stuck on "Switching…".
@@ -1006,6 +1021,8 @@ final class VpnViewModel: ObservableObject {
         // MR-2371: the app's own dial, as in connect().
         updateReconnect { $0.stop() }
         reapplyQueued = false
+        settingsNote = nil
+        appDialWaits = true
         isConnecting = true
         error = nil
 
@@ -1061,6 +1078,7 @@ final class VpnViewModel: ObservableObject {
             noteDialFailure(after: error)
             self.error = error.localizedDescription
             reportUnauthorized(error)
+            appDialWaits = false
             isConnecting = false
             isReapplyingSettings = false
             // A failed (re)connect must not leave the UI stuck on "Switching…".
@@ -1108,6 +1126,24 @@ final class VpnViewModel: ObservableObject {
             return
         case .apply:
             reapplyQueued = false
+        }
+        // The VPN is rebuilt only on the route it has, never on the app's own
+        // pick. A setting that cannot apply now is not dropped in silence: the
+        // app says when it applies.
+        putRouteBack()
+        let step = runningRoute.settingsStep(signedIn: hasSession)
+        settingsNote = step.note
+        switch step {
+        case .rebuild:
+            break
+        case .waitForList:
+            debugLog("[VpnViewModel] reapply: the server list is missing, so the change waits for the route")
+            reapplyQueued = true
+            if !isLoadingServers { loadServers() }
+            return
+        case .nextConnect:
+            debugLog("[VpnViewModel] reapply: the route of the running VPN is not known, so the change applies at the next connect")
+            return
         }
         guard activeMultiHop != nil || selectedServer != nil else { return }
         let target: RebuildTarget
@@ -1808,8 +1844,13 @@ final class VpnViewModel: ObservableObject {
             // stops lying about egress the instant the new peer is real. For a
             // Multi-Hop session the node this device talks to is the ENTRY node,
             // never the unrelated `selectedServer` the user last browsed to.
+            // For a VPN an earlier start of the app dialled, first its route
+            // comes back.
+            putRouteBack()
             connectedServerId = activeMultiHop?.entry.id ?? selectedServer?.id
             keepHeartbeatRoute()
+            // Without the route, never the app's own pick.
+            if runningRoute != .known { connectedServerId = keptRoute?.nodeId }
             isSwitching = false
             // On-demand is armed only after a REAL handshake — see
             // armKillSwitchAfterHandshake(). NEVPNStatus.connected means the
@@ -1838,6 +1879,7 @@ final class VpnViewModel: ObservableObject {
             startHeartbeat()
         case .reasserting:
             isConnecting = true
+            putRouteBack()
             watch(.reasserting)
         case .connecting:
             // A connect that begins while a session was live is a re-dial, not
@@ -1845,6 +1887,7 @@ final class VpnViewModel: ObservableObject {
             // so is the system's re-dial of a session that dropped (MR-2371).
             watch(.connecting)
             isConnecting = true
+            putRouteBack()
         case .disconnected, .invalid:
             // An OS-initiated drop carries the extension's failure reason. Show
             // it: a tunnel torn down by iOS because the provider failed to start
@@ -1874,6 +1917,8 @@ final class VpnViewModel: ObservableObject {
             // "Connection failed". The reason stays on the banner meanwhile.
             watch(.disconnected)
             if isReconnecting, let dropReason = error { recoveringFromError = dropReason }
+            // A changed setting that waited for the list now waits for a dial.
+            if !isReconnecting, settingsNote != nil { settingsNote = RunningRoute.SettingsStep.nextConnect.note }
             resetHandshakeProof()
             quantumActive = false
             connectedSince = nil
@@ -1930,6 +1975,7 @@ final class VpnViewModel: ObservableObject {
         // and a kept settings change is the next dial's to read.
         updateReconnect { $0.stop() }
         reapplyQueued = false
+        settingsNote = nil
         // The notice spoke of this session. Only the notice itself goes, never
         // a later message.
         if let notice = failClosedNotice {
@@ -1969,6 +2015,11 @@ final class VpnViewModel: ObservableObject {
             error = MultiHopSwitchRefusal.message
             return
         }
+        // Nor for a pair whose route is not back.
+        if runsKeptPair {
+            error = MultiHopSwitchRefusal.message
+            return
+        }
         if server.id == connectedServerId { return }
         // The same gate every other entry point reads (#336: one decision, not
         // five), switched on rather than collapsed to a Bool because this door
@@ -1992,7 +2043,9 @@ final class VpnViewModel: ObservableObject {
             // to the legacy stop-wait-redial path on purpose.
             break
         }
-        let previous = selectedServer
+        // A switch that does not take goes back to the server of the running
+        // VPN, or to none; never to the app's own pick.
+        let previous = runningRoute == .known ? selectedServer : nil
         selectedServer = server
         error = nil
         isSwitching = true
@@ -2033,6 +2086,9 @@ final class VpnViewModel: ObservableObject {
         let previous: ServerInfo?
         /// The key the live tunnel is riding — the one the server defers.
         let oldKeyId: String
+        /// What was known of that key's route before the attempt.
+        let oldRouteKnown: Bool
+        let oldKeptRoute: HeartbeatRoute?
         /// The live profile + secrets, for the swap-back.
         let snapshot: TunnelProfileSnapshot
         /// The minted config, once /connect answered.
@@ -2101,6 +2157,7 @@ final class VpnViewModel: ObservableObject {
             applyQueuedReapply()
         }
         var ctx = RebuildContext(target: target, cause: cause, previous: previous, oldKeyId: oldKeyId,
+                                 oldRouteKnown: runningRoute == .known, oldKeptRoute: keptRoute,
                                  snapshot: snapshot, newConfig: nil, confirmedRoute: nil)
         let event = await attemptRebuild(&ctx)
         flagsOwnedElsewhere = await finishRebuild(event, ctx)
@@ -2308,6 +2365,7 @@ final class VpnViewModel: ObservableObject {
                 // "Connection not found".
                 setActiveKeyId(ctx.oldKeyId)
                 if let previous = ctx.previous { selectedServer = previous }
+                putBackRouteKnowledge(ctx)
                 return false
 
             case .commitNew:
@@ -2344,6 +2402,7 @@ final class VpnViewModel: ObservableObject {
                     vpnManager.applyKillSwitchFlag(killSwitch)
                 }
                 killSwitchSystem = vpnManager.killSwitchState
+                dropSettingsNote()
                 error = nil
                 // Belt-and-braces: the server retires the old key itself once
                 // the new peer handshakes (its supersede sweeper); this only
@@ -2411,6 +2470,7 @@ final class VpnViewModel: ObservableObject {
                     selectedServer = previous
                     connectedServerId = previous.id
                 }
+                putBackRouteKnowledge(ctx)
                 if let newId = ctx.newConfig?.keyId { release(keyId: newId) }
                 // MR-2624 (owner 2026-12-02): a switch the user made whose new
                 // server never answered gets ONE retry in that server's country,
@@ -2467,6 +2527,7 @@ final class VpnViewModel: ObservableObject {
                         selectedServer = previous
                         connectedServerId = previous.id
                     }
+                    putBackRouteKnowledge(ctx)
                 } else if let newId = ctx.newConfig?.keyId {
                     setActiveKeyId(newId)
                 }
@@ -2671,7 +2732,8 @@ final class VpnViewModel: ObservableObject {
     /// the user picked stays in its country as the list the dial was chosen
     /// from gives it (`RelayRetry.next`, `cached`).
     private func retryOnAnotherRelay() -> Bool {
-        guard activeMultiHop == nil,
+        // Only from a server the app knows, never from its own pick.
+        guard activeMultiHop == nil, runningRoute == .known,
               let failedId = connectedServerId ?? selectedServer?.id else { return false }
         let origin = selectionOrigin
         let spentBefore = relayRetryBudget.spent
@@ -2924,6 +2986,7 @@ final class VpnViewModel: ObservableObject {
         routeKeyId = keyId
         keptRoute = nil
         routeWaitSince = nil
+        appDialWaits = false
         let defaults = UserDefaults.standard
         if let keyId {
             defaults.set(keyId, forKey: Self.lastKeyIdDefaultsKey)
@@ -2948,8 +3011,72 @@ final class VpnViewModel: ObservableObject {
                                    entryId: activeMultiHop?.entry.id,
                                    exitId: activeMultiHop?.exit.id,
                                    pairRoute: activeMultiHop?.route)
+        store(route)
+    }
+
+    private func store(_ route: HeartbeatRoute) {
         guard let data = try? JSONEncoder().encode(route) else { return }
         UserDefaults.standard.set(data, forKey: Self.lastRouteDefaultsKey)
+    }
+
+    // MARK: - The route of a running VPN
+
+    /// Where the running VPN goes, as far as this start of the app knows.
+    private var runningRoute: RunningRoute {
+        RunningRoute.of(activeKeyId: activeKeyId, routeKeyId: routeKeyId,
+                        kept: keptRoute, listLoaded: !servers.isEmpty)
+    }
+
+    /// The single server the screens may name. `selectedServer` is the server
+    /// of the next connect; the running VPN uses it only when its route is
+    /// known and is not a pair (`activeMultiHop` names that one).
+    var shownServer: ServerInfo? {
+        let vpnUpOrComing = (isConnected || isConnecting || isReconnecting)
+            && !isSwitching && !appDialWaits
+        return runningRoute.namesTheSelection(vpnUpOrComing: vpnUpOrComing,
+                                              pair: activeMultiHop != nil) ? selectedServer : nil
+    }
+
+    /// A Multi-Hop pair that an earlier start of the app dialled is up, or being
+    /// brought back, and its route is not known: the server list is missing, or
+    /// one of its servers is gone.
+    var runsKeptPair: Bool {
+        keptRoute?.isPair == true && !appDialWaits
+            && (isConnected || isConnecting || isReconnecting)
+    }
+
+    /// Put the kept route of a running VPN back into memory. The server list
+    /// and the first report of iOS about the VPN come in either order, so
+    /// both ask here, and so does a changed setting. Nothing is dialled. Not
+    /// while a switch is out: `selectedServer` is then the one that was tapped.
+    private func putRouteBack() {
+        guard let keyId = activeKeyId, routeKeyId != keyId, !appDialWaits, !servers.isEmpty,
+              !isSwitching, !isRebuildingLive,
+              isConnected || isConnecting || isReconnecting else { return }
+        let pick = selectionOrigin
+        // A kept server that is gone from the list says nothing about who
+        // picked the server of the next connect.
+        if heartbeatRouteKnowledge(for: keyId) != .known { selectionOrigin = pick }
+    }
+
+    /// A new connection carries every setting the server and the tunnel read,
+    /// so the note goes. It stays for the one iOS reads only at a tunnel's start.
+    private func dropSettingsNote() {
+        if !vpnManager.liveProfileNeedsRestart { settingsNote = nil }
+    }
+
+    /// The old key carries the VPN again after a rebuild that did not take,
+    /// with what was known of its route before and no more: `setActiveKeyId`
+    /// takes every key for one the app dialled on the route in memory.
+    private func putBackRouteKnowledge(_ ctx: RebuildContext) {
+        guard !ctx.oldRouteKnown else {
+            keepHeartbeatRoute()
+            return
+        }
+        routeKeyId = nil
+        keptRoute = ctx.oldKeptRoute
+        connectedServerId = keptRoute?.nodeId
+        if let keptRoute { store(keptRoute) }
     }
 
     /// MR-2524 review F1: what this process knows of the route of `keyId`'s
@@ -3487,6 +3614,7 @@ final class VpnViewModel: ObservableObject {
         lastHeartbeatOkAt = Date()
         quotaGrace = nil
         relayRecovery = nil
+        dropSettingsNote()
         error = nil
     }
 

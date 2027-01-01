@@ -300,6 +300,10 @@ targets:
       # started cold, and when a rebuild or a move may use it. Foundation-only,
       # pinned by HeartbeatRouteTests; VpnViewModel cannot be compiled here.
       - path: iosApp/Services/HeartbeatRoute.swift
+      # What the app knows of the route of a VPN that runs already, and what a
+      # changed setting and the screens may do with it. Foundation-only, pinned
+      # by RunningRouteTests.
+      - path: iosApp/Services/RunningRoute.swift
       # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.

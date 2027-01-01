@@ -64,7 +64,7 @@ struct HomeView: View {
             // Windows and Android); the connect transition still plays out.
             WorldGlobeView(servers: vpnVM.servers,
                            selectedServerId: vpnVM.activeMultiHop?.entry.id
-                               ?? vpnVM.selectedServer?.id,
+                               ?? vpnVM.shownServer?.id,
                            exitServerId: vpnVM.activeMultiHop?.exit.id,
                            isConnected: vpnVM.isProtected,
                            autoRotate: !vpnVM.isProtected)
@@ -570,6 +570,12 @@ struct HomeView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
 
+            // A changed setting the running VPN does not use yet.
+            if let note = vpnVM.settingsNote {
+                SettingsNoteBanner(note)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+
             if let trip = vpnVM.breakerTrip {
                 // P1-ios-redial-loop-blackhole. Takes priority over `error`: the
                 // fail-open provokes an OS `.disconnected` whose generic
@@ -695,6 +701,7 @@ struct HomeView: View {
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.breakerTrip)
         .animation(anim(BirdoTheme.Motion.easeStandard()),
                    value: vpnVM.isReapplyingSettings)
+        .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.settingsNote)
     }
 
     /// The standing promise, on the screen a guest lands on: an account buys
@@ -887,7 +894,7 @@ struct HomeView: View {
                                          style: .continuous)
                             .strokeBorder(BirdoTheme.hairlineSoft, lineWidth: 1)
                         Text(vpnVM.activeMultiHop?.entry.flag
-                            ?? vpnVM.selectedServer?.flag ?? "🌐")
+                            ?? vpnVM.shownServer?.flag ?? "🌐")
                             .birdoFont(22, max: 28)
                     }
                     .frame(width: 44, height: 44)
@@ -914,10 +921,13 @@ struct HomeView: View {
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
                         } else {
-                            WholeWordText(vpnVM.selectedServer?.name ?? "Select Server", lines: 1)
+                            // Never the app's own pick for the next connect as
+                            // the server of the running VPN.
+                            WholeWordText(vpnVM.shownServer?.name ?? RunningRoute.cardWord(vpnVM.tunnelPhase),
+                                          lines: 1)
                                 .birdoFont(15, weight: .semibold)
                                 .foregroundStyle(BirdoTheme.onSurface)
-                            if let server = vpnVM.selectedServer {
+                            if let server = vpnVM.shownServer {
                                 // Server load is never shown to users — it
                                 // still drives selection, so the subtitle is
                                 // the city alone, without a dangling separator.
