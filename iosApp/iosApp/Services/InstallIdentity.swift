@@ -115,7 +115,8 @@ enum InstallIdentity {
         let leftoverSession = store.hasSession
         let leftoverDevice = store.deviceId != nil
         let leftoverAnonymous = store.anonymousId != nil
-        if !leftoverSession && !leftoverDevice && !leftoverAnonymous {
+        let leftoverKept = store.hasKeptNumber
+        if !leftoverSession && !leftoverDevice && !leftoverAnonymous && !leftoverKept {
             // Nothing (left) to discard; APIClient mints the id on first use.
             defaults.set(true, forKey: sentinelKey)
             defaults.removeObject(forKey: pendingKey)
@@ -143,6 +144,10 @@ enum InstallIdentity {
         if leftoverAnonymous {
             store.clearAnonymousId()
             guard store.anonymousId == nil else { return .cleanupIncomplete }
+        }
+        if leftoverKept {
+            store.clearKeptNumber()
+            guard !store.hasKeptNumber else { return .cleanupIncomplete }
         }
         defaults.set(true, forKey: sentinelKey)
         defaults.removeObject(forKey: pendingKey)
@@ -174,9 +179,9 @@ enum LocalSignOut {
 
 /// #485 review — the anonymous account number stored on this device belongs
 /// to the session signed in on it: never a previous account's number kept
-/// across a sign-out or a sign-in that did not say what the new number is. It
-/// stays when that session ran out by itself (`StoredSignIn.ranOut`), and a
-/// start of the app leaves a stored number where it is.
+/// across a sign-out or a sign-in that did not say what the new number is.
+/// The number of a session that ran out by itself lies in an item of its own
+/// (`KeptNumber`).
 enum AnonymousNumberRecord {
     /// After a sign-in's tokens are stored. An anonymous sign-in records the
     /// number the server or the user gave for THIS account; given none, it
@@ -216,6 +221,9 @@ protocol InstallIdentityStore: AnyObject {
     @discardableResult func saveDeviceId(_ id: String) -> Bool
     @discardableResult func saveAnonymousId(_ id: String) -> Bool
     func clearAnonymousId()
+    /// The number of an earlier account is kept (`KeptNumber`).
+    var hasKeptNumber: Bool { get }
+    func clearKeptNumber()
     /// Drop the session: tokens and everything stored with them.
     func clearSession()
 }

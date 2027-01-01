@@ -136,6 +136,8 @@ class OwnerDecisionGuardTest {
         val profile = source("$ios/Views/ProfileView.swift")
         assertTrue(Regex("""DeviceOwnerAuth\.confirmReveal\(""").findAll(profile).count() >= 2)
         assertFalse(source("$ios/Views/LoginView.swift").contains("DeviceOwnerAuth"))
+        // The number that the sign-in sheet still offers asks like Profile's.
+        assertTrue(source("$ios/Views/Components/KeptNumberCard.swift").contains("DeviceOwnerAuth.confirmReveal("))
         val project = source("iosApp/project.yml")
         assertTrue(project.contains("- path: iosApp/Services/AppLockPolicy.swift"))
         assertTrue(File(repoRoot, "iosApp/BirdoVPNTests/AppLockPolicyTests.swift").isFile)

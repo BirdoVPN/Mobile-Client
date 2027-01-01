@@ -308,6 +308,9 @@ targets:
       # over, and of a VPN whose key is gone. Foundation and CryptoKit only,
       # pinned by SessionExpiryTests.
       - path: iosApp/Services/SessionExpiry.swift
+      # The account number that stays when a sign-in ran out. Foundation only,
+      # pinned by KeptNumberTests.
+      - path: iosApp/Services/KeptNumber.swift
       # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.

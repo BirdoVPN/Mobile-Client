@@ -90,9 +90,10 @@ final class KeychainService: @unchecked Sendable {
     /// Wiped by `clearAnonymousId()` on sign-out (`LocalSignOut.wipe`, as
     /// Android drops its pending id), account deletion and switching to an
     /// email account, and on the first launch of a fresh install
-    /// (`InstallIdentity`, MR-1726). It stays when the sign-in ran out by
-    /// itself (`StoredSignIn.ranOut`).
+    /// (`InstallIdentity`, MR-1726). When the sign-in ran out by itself
+    /// (`StoredSignIn.ranOut`) it moves into an item of its own (`KeptNumber`).
     var anonymousId: String? { read(.anonymousId) }
+    var hasKeptNumber: Bool { read(.keptAnonymousId) != nil }
     /// Owner item 97: this device's CURRENT session was signed in with Sign in
     /// with Apple. `/auth/me` does not say whether an account is Apple-linked,
     /// so this is what decides whether account deletion re-authenticates with
@@ -168,6 +169,10 @@ final class KeychainService: @unchecked Sendable {
 
     func clearAnonymousId() {
         delete(.anonymousId)
+    }
+
+    func clearKeptNumber() {
+        delete(.keptAnonymousId)
     }
 
     /// Record how the session now being stored was signed in (owner item 97).

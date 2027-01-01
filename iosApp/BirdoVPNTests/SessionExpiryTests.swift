@@ -214,13 +214,13 @@ final class SessionExpiryTests: XCTestCase {
     func testAStartKeepsWhatTheVPNNeedsAndTheNumber() throws {
         let auth = try code("iosApp/ViewModels/AuthViewModel.swift")
         let start = try member("init(api: APIClient = .shared", in: auth)
-        assertInOrder(["if sessionLive {", "} else if install.storedSessionUnusable { LocalSignOut.wipe(keychain) } else { endStoredSignIn() }"],
+        assertInOrder(["if sessionLive {", "} else if install.storedSessionUnusable { LocalSignOut.wipe(keychain) keychain.clearKeptNumber() } else { endStoredSignIn() }"],
                       in: start)
         XCTAssertEqual(count("LocalSignOut", in: start), 1)
         XCTAssertFalse(start.contains("nonymous"), "a start of the app changes the stored number")
         let end = try member("private func endStoredSignIn() {", in: auth)
         assertInOrder(["StoredSignIn.of(access: access, refresh: refresh, refreshIsSpent: keychain.storedRefreshTokenIsSpent, now: Date())",
-                       "case .nothing, .live, .unreadable: return",
+                       "case .live, .unreadable: return",
                        "case .ranOut: break",
                        "case .ended: keychain.clearAnonymousId() }",
                        "LeftVPN.keep(ownerOf: [refresh, access]",
@@ -277,7 +277,7 @@ final class SessionExpiryTests: XCTestCase {
         assertInOrder(["if let words = vpnVM.leftVPNWords { ErrorBanner(words,",
                        "authVM.requestSignIn(.generic, saying: SignedOutNotice.expired)",
                        "} else if let trip = vpnVM.breakerTrip {",
-                       "if isGuest, vpnVM.leftVPNWords == nil { guestNote }"], in: panel)
+                       "if isGuest, vpnVM.leftVPNWords == nil, authVM.keptNumber == nil { guestNote }"], in: panel)
     }
 
     /// Another account's VPN ends before the new session is used. The same account keeps it,

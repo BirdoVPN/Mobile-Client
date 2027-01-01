@@ -368,6 +368,7 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
         var email: Data? = nil
         var method: Data? = nil
         var anonymousId: Data? = nil
+        var kept: Data? = nil
     }
 
     private let lock = NSLock()
@@ -379,6 +380,8 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
     var fails: (HostKeychainItem, Int) -> Bool = { _, _ in false }
     /// The keychain cannot be read.
     var failLookups = false
+    /// These items cannot be read.
+    var locked: Set<HostKeychainItem> = []
     /// Deletes do nothing (a keychain locked since boot, or an I/O error).
     var deletesFail = false
     /// Writes of these items report success and store nothing.
@@ -386,8 +389,9 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
     /// Runs before each write, with the item, outside the fake's lock.
     var onWrite: ((HostKeychainItem) -> Void)?
 
-    init(access: Data?, refresh: Data?, email: Data? = nil, method: Data? = nil, anonymousId: Data? = nil) {
-        current = Pair(access: access, refresh: refresh, email: email, method: method, anonymousId: anonymousId)
+    init(access: Data?, refresh: Data?, email: Data? = nil, method: Data? = nil, anonymousId: Data? = nil,
+         kept: Data? = nil) {
+        current = Pair(access: access, refresh: refresh, email: email, method: method, anonymousId: anonymousId, kept: kept)
     }
 
     var pair: Pair { lock.withLock { current } }
@@ -398,7 +402,7 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
 
     func hostLookup(_ item: HostKeychainItem) -> KeychainLookup {
         lock.withLock {
-            if failLookups { return .failed(errSecInteractionNotAllowed) }
+            if failLookups || locked.contains(item) { return .failed(errSecInteractionNotAllowed) }
             return value(item).map { .found($0) } ?? .notFound
         }
     }
@@ -428,6 +432,7 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
         case .userEmail: return current.email
         case .signInMethod: return current.method
         case .anonymousId: return current.anonymousId
+        case .keptAnonymousId: return current.kept
         default: return nil
         }
     }
@@ -439,6 +444,7 @@ final class MemoryKeychain: TokenPairStore, @unchecked Sendable {
         case .userEmail: current.email = data
         case .signInMethod: current.method = data
         case .anonymousId: current.anonymousId = data
+        case .keptAnonymousId: current.kept = data
         default:
             XCTFail("the session write touched \(item), which is not a session item")
             return

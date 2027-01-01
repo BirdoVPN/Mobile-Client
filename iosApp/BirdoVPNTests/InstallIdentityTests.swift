@@ -13,6 +13,7 @@ final class InstallIdentityTests: XCTestCase {
     private final class MemoryStore: InstallIdentityStore {
         var deviceId: String?
         var anonymousId: String?
+        var keptNumber: String?
         var accessToken: String?
         var refreshToken: String?
         var failWrites = false
@@ -57,6 +58,12 @@ final class InstallIdentityTests: XCTestCase {
 
         func clearAnonymousId() {
             if !ignoreClears { anonymousId = nil }
+        }
+
+        var hasKeptNumber: Bool { keptNumber != nil }
+
+        func clearKeptNumber() {
+            if !ignoreClears { keptNumber = nil }
         }
     }
 
@@ -230,6 +237,22 @@ final class InstallIdentityTests: XCTestCase {
         store.ignoreClears = true
         XCTAssertEqual(check(store), .cleanupIncomplete)
         XCTAssertFalse(defaults.bool(forKey: InstallIdentity.sentinelKey))
+    }
+
+    func testAPreviousInstallsKeptNumberGoesToo() {
+        let store = MemoryStore()
+        store.keptNumber = previousAnonymous
+        store.ignoreClears = true
+        XCTAssertEqual(check(store), .cleanupIncomplete)
+        XCTAssertFalse(defaults.bool(forKey: InstallIdentity.sentinelKey))
+        store.ignoreClears = false
+        XCTAssertEqual(check(store), .discardedPreviousInstall)
+        XCTAssertFalse(store.hasKeptNumber, "the previous install's account number survived a reinstall")
+        // This install's own stays, at every start and after a sign-out.
+        store.keptNumber = previousAnonymous
+        XCTAssertEqual(check(store), .alreadyChecked)
+        LocalSignOut.wipe(store)
+        XCTAssertTrue(store.hasKeptNumber)
     }
 
     // MARK: - An unfinished clean-up survives the consent screen (review M1)

@@ -695,7 +695,7 @@ struct HomeView: View {
 
             connectButton
 
-            if isGuest, vpnVM.leftVPNWords == nil { guestNote }
+            if isGuest, vpnVM.leftVPNWords == nil, authVM.keptNumber == nil { guestNote }
         }
         .frame(maxWidth: 480) // AdaptiveContainer parity (Android §8)
         .padding(.horizontal, BirdoTheme.Spacing.screenH)

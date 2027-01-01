@@ -21,6 +21,8 @@ final class AnonNumberKeychainTests: XCTestCase {
         func saveDeviceId(_ id: String) -> Bool { deviceId = id; return true }
         func saveAnonymousId(_ id: String) -> Bool { anonymousId = id; return true }
         func clearAnonymousId() { anonymousId = nil }
+        var hasKeptNumber: Bool { false }
+        func clearKeptNumber() {}
         func clearSession() {}
     }
 
