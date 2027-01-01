@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test for scripts/asc_iphone_page.py, run by Android CI's "CI gate self-tests".
 
-That script reads, fills in and hands in the iPhone app's App Store page, in a workflow whose log everybody can read.
+That script reads, fills in, hands in and releases the iPhone app's App Store page, in a workflow whose log everybody can read.
 So the cases hold what it must do and, more of them, what it must not: write anything else or for another version,
 write a second time, take one thing for another, stay silent about what it could not read, and print a word of the
 page. A made-up App Store Connect stands in for Apple's; no token is signed and nothing leaves the process. It answers
@@ -46,6 +46,8 @@ NOTE = HIDDEN + " note\n\nof ours\n"  # with the last line end, which a secret t
 OLD_NOTE = HIDDEN + " note. We keep no request\nlogs."
 SHOTS = {"iphone-6.9": ["01-connect.png", "02-locations.png"], "ipad-13": ["01-connect.png"]}
 PHONE, PAD, OLD_PHONE = "GROUP_PHONE", "GROUP_PAD", "GROUP_OLD_PHONE"
+WRITING = ("fill", "send", "release", "pause", "go-on")  # the modes that write
+AGAIN = ". Start pause again, it reads first what is there. If that is red, too, pause by hand in App Store Connect"  # how a red pause ends
 
 
 def sha(text):
@@ -77,10 +79,10 @@ PAGE = {
 BYTES = {screen: [p["bytes"] for p in some] for screen, some in PAGE["pictures"].items()}
 
 
-def run(number, title, hours=1.0, conclusion="success", status="completed", branch="main", event="workflow_dispatch"):
+def run(number, title, hours=1.0, conclusion="success", status="completed", branch="main", event="workflow_dispatch", attempt=1):
     """One entry of GitHub's list of this workflow's runs."""
     at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
-    return {"run_number": number, "display_title": title, "status": status, "conclusion": conclusion, "head_branch": branch, "event": event,
+    return {"run_number": number, "display_title": title, "status": status, "conclusion": conclusion, "head_branch": branch, "event": event, "run_attempt": attempt,
             "updated_at": at.strftime("%Y-%m-%dT%H:%M:%SZ"), "actor": {"login": HIDDEN}}
 
 
@@ -106,6 +108,9 @@ class FakeApple:
                    "demoAccountRequired": True, "demoAccountName": HIDDEN, "demoAccountPassword": HIDDEN}
         self.details = {"v-42": {**contact, "notes": NOTE}, "v-40": {**contact, "notes": OLD_NOTE}}
         self.version_build, self.phased = {"v-42": "10443", "v-40": "10401"}, {"v-42": "INACTIVE", "v-40": "COMPLETE"}
+        self.days = {}  # {a version: the day of its slow release, and how long it was paused}
+        # What a release brings, one step for each time that the versions are listed after it: a state, a function, or None for no change yet.
+        self.coming, self.steps, self.slow = [], ["PROCESSING_FOR_DISTRIBUTION", "READY_FOR_DISTRIBUTION"], "ACTIVE"
         self.infos = {"n-live": "READY_FOR_DISTRIBUTION", "n-next": "PREPARE_FOR_SUBMISSION"}
         self.names = {"n-live": [{"locale": "en-GB", "name": TEXTS["name"], "subtitle": HIDDEN, "privacyPolicyUrl": "https://birdo.app/privacy"}],
                       "n-next": [{"locale": "en-GB", "name": TEXTS["name"], "subtitle": TEXTS["subtitle"], "privacyPolicyUrl": "https://birdo.app/privacy"}]}
@@ -154,8 +159,8 @@ class FakeApple:
     def __call__(self, method, url, headers, body):
         address = urlsplit(url)
         if address.netloc == "api.github.com":
-            assert (method, body, headers["Authorization"], address.path) == (
-                "GET", None, "Bearer %s-github" % HIDDEN, "/repos/BirdoVPN/Mobile-Client/actions/workflows/asc-iphone-page.yml/runs")
+            assert (method, body, headers["Authorization"], address.path, address.query) == (
+                "GET", None, "Bearer %s-github" % HIDDEN, "/repos/BirdoVPN/Mobile-Client/actions/workflows/asc-iphone-page.yml/runs", "per_page=100")
             return self.fail.get("github") or (200, json.dumps({"total_count": len(self.runs), "workflow_runs": self.runs}).encode())
         self.requests.append((method, url, body))
         if address.netloc == "store-1.blobstore.apple.com":
@@ -259,6 +264,10 @@ class FakeApple:
             assert not a
             self.submissions[int(links.pop("reviewSubmission")["id"][2:])][2].append("v-42")
             self.versions["v-42"]["appVersionState"] = "READY_FOR_REVIEW"
+        elif kind == "appStoreVersionReleaseRequests":
+            of("appStoreVersion", "appStoreVersions", "v-42")
+            assert "attributes" not in data and (self.versions["v-42"]["appVersionState"], self.phased["v-42"]) == ("PENDING_DEVELOPER_RELEASE", "INACTIVE")
+            self.coming = list(self.steps)
         else:
             raise AssertionError("nothing of this kind is made")
         assert not links, "more relationships"
@@ -295,6 +304,10 @@ class FakeApple:
         elif kind == "reviewSubmissions":
             assert a == {"submitted": True} and self.submissions[int(id[2:])] == ["IOS", "READY_FOR_REVIEW", ["v-42"]], "not this version alone"
             self.submissions[int(id[2:])][1] = self.versions["v-42"]["appVersionState"] = "WAITING_FOR_REVIEW"
+        elif kind == "appStoreVersionPhasedReleases":
+            assert id == "f-v-42" and a in ({"phasedReleaseState": "PAUSED"}, {"phasedReleaseState": "ACTIVE"}), a
+            assert (self.versions["v-42"]["appVersionState"], {self.phased["v-42"], *a.values()}) == ("READY_FOR_DISTRIBUTION", {"ACTIVE", "PAUSED"})
+            self.phased["v-42"] = a["phasedReleaseState"]
         else:
             raise AssertionError("nothing of this kind is changed")
         return item(kind, id, {**a, "more": HIDDEN})
@@ -318,6 +331,11 @@ class FakeApple:
         self.old_list = {kind: [{"fileSize": p[2].get("fileSize"), "fileName": p[2].get("fileName"), "sourceFileChecksum": None, "assetDeliveryState": {"state": "COMPLETE"}}
                                 for p in self.shown["v-42"] if p[:2] == ["APP_SCREENSHOT", group]]
                          for kind, group in (("APP_IPHONE_67", PHONE), ("APP_IPAD_PRO_3GEN_129", PAD), ("APP_IPHONE_55", OLD_PHONE))}
+
+    def on_sale(self, slow="ACTIVE", day=(1, 0)):
+        """1.4.42 is on sale now, in its slow release, and no longer 1.4.40."""
+        self.versions["v-42"]["appVersionState"], self.versions["v-40"]["appVersionState"] = "READY_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_VERSION"
+        self.phased["v-42"], self.days["v-42"] = slow, day
 
     # ── reading ──
 
@@ -348,13 +366,22 @@ class FakeApple:
         if parts[0] == "appAssetLibraries":
             return rows([(id_of("i", i), {**i, "state": None} if self.bare.get("images") else i) for i in self.library], "appAssetLibraryImages")
         if last == "appStoreVersions":
-            return rows(self.versions.items())
+            step = self.coming.pop(0) if self.coming and "cursor" not in params else None
+            if callable(step):
+                step(self)
+            elif step == "READY_FOR_DISTRIBUTION":
+                self.on_sale(self.slow)
+            elif step:
+                self.versions["v-42"]["appVersionState"] = step
+            return rows((id, v) for id, v in self.versions.items() if v["appVersionState"] != "GONE")
         if last == "appStoreVersionLocalizations":
             return rows([("t-%d%s" % (i, id), t) for i, t in enumerate(self.texts[id])])
         if last == "build":
             return {"data": item("builds", "b", {"version": self.version_build[id]}) if self.version_build[id] else None}
         if last == "appStoreVersionPhasedRelease":
-            return {"data": item(last + "s", "p", {"phasedReleaseState": self.phased[id]})} if self.phased[id] else None
+            day, paused = self.days.get(id, (None, None))
+            return {"data": item(last + "s", "f-" + id, {"phasedReleaseState": self.phased[id], "startDate": HIDDEN, "currentDayNumber": day,
+                                                         "totalPauseDuration": paused})} if self.phased[id] else None
         if last == "appStoreReviewDetail":
             return {"data": item(last + "s", "d-" + id, self.details[id])} if self.details[id] else None
         if last == "appInfos":
@@ -441,14 +468,18 @@ class Case(unittest.TestCase):
             f.write(self.page)
 
     def others(self):
-        """All that no mode may change."""
-        a = self.apple
+        """All that no mode may change. That 1.4.42 takes the place of 1.4.40 when it goes on sale is Apple's doing."""
+        a = copy.copy(self.apple)
+        if a.versions.get("v-42", {}).get("appVersionState") == "READY_FOR_DISTRIBUTION":
+            a.versions = {**a.versions, "v-40": {**a.versions["v-40"], "appVersionState": "READY_FOR_DISTRIBUTION"}}
         return copy.deepcopy([{id: x for id, x in some.items() if id != "v-42"} for some in (a.versions, a.texts, a.details, a.version_build, a.phased, a.shown)]
                              + [a.names["n-live"], a.infos["n-live"], a.countries, a.subscriptions, a.builds])
 
     def run_it(self, mode="plan", version="1.4.42", build="10443", send=None, page=None):
         out, before, kept = io.StringIO(), len(self.apple.written), self.others()
-        more = ["--page", sha(self.page)[:12] if page is None else page] if mode in ("fill", "send") else []
+        if page is None and mode in WRITING and mode != "pause":  # pause is told no sum
+            page = sha(self.page)[:12]
+        more = [] if page is None else ["--page=" + page]
         with mock.patch.object(m, "send", send or self.apple), mock.patch.object(m, "WANTED", self.file), mock.patch.object(m.time, "sleep", self.slept.append), \
                 mock.patch.object(asc_store_page, "make_token", lambda *a: HIDDEN + "-token"), \
                 mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -458,11 +489,13 @@ class Case(unittest.TestCase):
         self.assertNotIn("@", out)
         self.assertEqual(self.apple.wrong, [], out)
         self.assertEqual(self.others(), kept, "it changed something else than 1.4.42")
-        self.assertFalse(self.new and mode not in ("fill", "send"), "it wrote something")
+        self.assertFalse(self.new and mode not in WRITING, "it wrote something")
         self.assertFalse([r for r in self.apple.requests if "password" in r[1].lower()], "it asked for the password")
         self.assertEqual(len({repr(body) for body in bodies}), len(bodies), "a write went out twice")
         if code:
-            self.assertTrue(out.endswith(". Writes sent before this: %d. Start plan next, nothing else\n" % len(self.new) if self.new else ". Nothing was changed\n"), out)
+            after = "Writes sent before this: %d%s" % (len(self.new), ", the request to release" if mode == "release" else "") if self.new else "Nothing was changed"
+            after += AGAIN if mode == "pause" else ". Start plan next, nothing else" if self.new else ""
+            self.assertTrue(out.endswith(". %s\n" % after), out)
         return code, out
 
     def shapes(self):
@@ -492,7 +525,7 @@ class WhatPlanSays(Case):
             **{name: "SAME" for name in TEXTS}, "support link": "THERE", "copyright line": "THERE", "privacy link": "SAME", "languages of the name": "SAME",
             "pictures iphone-6.9": "SAME", "pictures ipad-13": "SAME", "older list, APP_IPHONE_67": "SAME", "older list, APP_IPAD_PRO_3GEN_129": "SAME",
             "pictures for other iPhones and iPads": "NONE", "pictures that fill leaves": "NONE", "preview videos and other media": "NONE",
-            "build of the version": "SAME", "release by hand": "SAME", "release over 7 days": "SAME", "build 10443": "THERE",
+            "build of the version": "SAME", "release by hand": "SAME", "release over 7 days": "SAME", "slow release of 1.4.40, on sale": "COMPLETE", "build 10443": "THERE",
             "its answer about encryption": "SAME", "note": "SAME", "note of 1.4.40, on sale": "THERE", '"request logs" in it': "THERE", "contact e-mail": "SAME",
             "contact name and phone": "THERE", "sign-in required": "YES", "sign-in name": "THERE", "kind of the sign-in name": "OTHER", "open submission": "NONE",
             "countries": "SAME", "new countries by themselves": "NO", "wanted, but switched off": "NONE", "switched on, but not wanted": "NONE",
@@ -661,6 +694,45 @@ class WhatPlanSays(Case):
         self.check(lambda a: a.phased.update({"v-42": None}), "release over 7 days", "MISSING", False, True, True, True)
         self.check(lambda a: a.phased.update({"v-42": "ACTIVE"}), "release over 7 days", "DIFFERENT", True, True, True)  # fill cannot put that right
 
+    def test_how_far_the_slow_release_has_come(self):
+        """The line about the version on sale, which holds up nothing. Apple does not say what its two numbers count, so they are told by Apple's names."""
+        what = "slow release of 1.4.40, on sale"
+        for state, day, found, said in (("ACTIVE", (3, 0), "ACTIVE", "currentDayNumber 3, totalPauseDuration 0"), ("PAUSED", (5, 12), "PAUSED", "currentDayNumber 5, totalPauseDuration 12"),
+                                        ("COMPLETE", (None, None), "COMPLETE", "no day named"), (None, (None, None), "NONE", "no day named"),
+                                        (HIDDEN + "@", (HIDDEN, 3.5), "UNKNOWN", "currentDayNumber UNKNOWN, totalPauseDuration 3.5")):
+            out = self.check(lambda a: (a.phased.update({"v-40": state}), a.days.update({"v-40": day})), what, found, False, False, False)
+            self.assertIn("%s: %s\n" % (what, said), out)
+            asked = [url for _, url, _ in self.apple.requests if "/appStoreVersionPhasedRelease?" in url]
+            self.assertTrue(asked and all("=phasedReleaseState%2CcurrentDayNumber%2CtotalPauseDuration" in url for url in asked), asked)
+        self.apple = FakeApple()  # with 1.4.42 on sale it is the one of 1.4.42
+        self.apple.on_sale(day=(3, 0))
+        code, out = self.run_it()
+        self.assertEqual((code, self.lines(out)["slow release of 1.4.42, on sale"]), (0, "ACTIVE"), out)
+        self.assertNotIn("slow release of 1.4.40", out)
+        self.apple.versions["v-42"]["appVersionState"] = "PREPARE_FOR_SUBMISSION"  # none is on sale
+        code, out = self.run_it()
+        self.assertEqual((code, "slow release of" in out), (0, False), out)
+
+    def test_a_slow_release_on_sale_that_cannot_be_read(self):
+        """It holds up nothing, so no other mode depends on it. plan says that it was not read, and does not say that all was."""
+        for answer, said in (((403, b"{}"), "App Store Connect answered HTTP 403 for appStoreVersionPhasedRelease. The key may not do this"), (OSError(HIDDEN), "OSError in line ")):
+            self.setUp()
+            self.apple.fail["v-40/appStoreVersionPhasedRelease"] = answer
+            code, out = self.run_it()
+            self.assertEqual((code, self.held_up(out)), (0, {"a filling": [], "a hand-in": [], "a release": ["version 1.4.42: PREPARE_FOR_SUBMISSION"]}), out)
+            self.assertIn("\n  NOT READ           slow release of 1.4.40, on sale: " + said, out)
+            self.assertTrue(out.endswith("\nplan: everything else was read, but not the slow release of 1.4.40, nothing was changed.\n"), out)
+            for mode, title in (("fill", "plan"), ("send", "fill")):
+                self.setUp()
+                self.apple.fail["v-40/appStoreVersionPhasedRelease"] = answer
+                self.apple.runs = [run(7, "%s 1.4.42 (10443) %s" % (title, sha(self.page)[:12]))]
+                code, out = self.run_it(mode)
+                self.assertEqual((code, self.shapes()), (0, [] if mode == "fill" else HANDED_IN), out)
+            self.setUp()  # that of our own version still counts
+            self.apple.fail["v-42/appStoreVersionPhasedRelease"] = answer
+            code, out = self.run_it()
+            self.assertEqual((code, "How it is released: COULD NOT BE READ" in self.held_up(out)["a hand-in"]), (1, True), out)
+
     def test_the_build(self):
         build, answer = "build 10443", "its answer about encryption"
         self.check(lambda a: a.builds.pop(0), build, "MISSING", True, True, True)  # the Mac's and another number stay
@@ -784,7 +856,8 @@ class WhatPlanSays(Case):
 class WhatItRefuses(Case):
     FORBIDDEN = (
         ("DELETE", "appStoreVersions/v-42"), ("PATCH", "appStoreVersions/v-40"), ("PATCH", "appStoreVersionLocalizations/t-0v-40"), ("POST", "appStoreVersionSubmissions"),
-        ("POST", "appStoreVersionReleaseRequests"), ("PATCH", "appStoreVersionPhasedReleases/p"), ("DELETE", "appStoreVersionPhasedReleases/p"),
+        ("POST", "appStoreVersionReleaseRequests"), ("PATCH", "appStoreVersionPhasedReleases/f-v-42"), ("PATCH", "appStoreVersionPhasedReleases/f-v-40"),
+        ("DELETE", "appStoreVersionPhasedReleases/f-v-42"),
         ("DELETE", "appAssetLibraryPlacements/p"), ("DELETE", "appAssetLibraryImages/i"), ("DELETE", "appScreenshots/x"), ("DELETE", "appScreenshotSets/x"),
         ("PATCH", "territoryAvailabilities/c"), ("POST", "v2/appAvailabilities"), ("POST", "appPriceSchedules"), ("POST", "subscriptionPrices"), ("PATCH", "subscriptions/q"),
         ("POST", "inAppPurchases"), ("PATCH", "ageRatingDeclarations/a"), ("POST", "appEncryptionDeclarations"), ("PATCH", "builds/b-0"), ("PATCH", "appInfos/n-next"),
@@ -796,30 +869,40 @@ class WhatItRefuses(Case):
         """An Apple whose mode has opened its writes and knows every part of 1.4.42, as in the middle of a run."""
         apple = m.Apple(lambda: HIDDEN + "-token")
         with mock.patch.object(m, "WANTED", self.file):
-            wanted = m.Wanted(self.file, "1.4.42", "10443")
+            wanted = m.Wanted(self.file)
             files = m.Files(wanted, NOTE)
         for kind, id in (("appStoreVersions", "v-42"), ("appStoreVersionLocalizations", "t-0v-42"), ("appInfoLocalizations", "l-0n-next"), ("appStoreReviewDetails", "d-v-42"),
-                         ("builds", "b-0"), ("appAssetLibraries", "lib"), ("appAssetLibraryImages", "i"), ("appAssetLibraryPlacements", "p"), ("reviewSubmissions", "s")):
+                         ("builds", "b-0"), ("appAssetLibraries", "lib"), ("appAssetLibraryImages", "i"), ("appAssetLibraryPlacements", "p"), ("reviewSubmissions", "s"),
+                         ("appStoreVersionPhasedReleases", "f-v-42")):
             apple.mine({"type": kind, "id": id})
         for kind, id in (("appStoreVersions", "v-40"), ("appStoreVersionLocalizations", "t-0v-40"), ("appInfoLocalizations", "l-0n-live"), ("appStoreReviewDetails", "d-v-40"),
-                         ("builds", "b-2"), ("appAssetLibraryImages", "other"), ("appAssetLibraryPlacements", "on-sale"), ("reviewSubmissions", "mac"), ("subscriptions", "q")):
+                         ("builds", "b-2"), ("appAssetLibraryImages", "other"), ("appAssetLibraryPlacements", "on-sale"), ("reviewSubmissions", "mac"), ("subscriptions", "q"),
+                         ("appStoreVersionPhasedReleases", "f-v-40")):
             apple.part({"type": kind, "id": id})
         apple.writes = m.writes_of(mode, wanted, files, (PAD, PHONE))
         return apple
 
-    def test_no_mode_but_fill_and_send_writes(self):
-        self.assertEqual([m.writes_of(mode) for mode in ("plan", "checksum", "release", "")], [{}] * 4)
+    def test_a_request_that_is_refused_here_is_not_told_as_sent(self):
+        apple, out = self.opened("release"), io.StringIO()
+        with mock.patch.object(m, "send", self.apple), contextlib.redirect_stdout(out), self.assertRaises(m.Refused):
+            apple.write("release", lambda: True, "POST", "appStoreVersionReleaseRequests", None, {"appStoreVersion": ("appStoreVersions", "v-40")}, tell=True)
+        self.assertEqual((out.getvalue(), self.apple.requests), ("", []))
+
+    def test_what_each_mode_writes(self):
+        self.assertEqual([m.writes_of(mode) for mode in ("plan", "checksum", "complete", "")], [{}] * 4)
+        self.assertEqual({shape for shape in m.writes_of("release")}, {("POST", "appStoreVersionReleaseRequests")})
+        self.assertEqual([{shape for shape in m.writes_of(mode)} for mode in ("pause", "go-on")], [{("PATCH", "appStoreVersionPhasedReleases/ID")}] * 2)
         self.assertEqual({shape for shape in m.writes_of("send")}, {("POST", "reviewSubmissions"), ("POST", "reviewSubmissionItems"), ("PATCH", "reviewSubmissions/ID")})
         apple = self.opened("fill")
         fill, apple.writes = apple.writes, {}
         self.assertEqual(len(fill), 13)
-        for method, shape in [*fill, *m.writes_of("send")]:
+        for method, shape in [*fill, *(shape for mode in WRITING[1:] for shape in m.writes_of(mode))]:
             with mock.patch.object(m, "send", self.apple), self.assertRaisesRegex(m.Refused, "this run does not write that"):
                 apple.call(method, shape.replace("ID", "v-42"), None, {"data": {}} if method != "DELETE" else None)
         self.assertEqual((self.apple.requests, apple.sent), ([], []))
 
     def test_what_no_mode_writes(self):
-        for mode in ("fill", "send", "plan"):
+        for mode in (*WRITING, "plan"):
             apple = self.opened(mode)
             with mock.patch.object(m, "send", self.apple):
                 for method, path in self.FORBIDDEN:
@@ -942,6 +1025,26 @@ class WhatItRefuses(Case):
                     apple.call(method, path, None, m.body_of(method, path, values, links))
         self.assertEqual((self.apple.requests, apple.sent), ([], []))
 
+    def test_what_release_pause_and_go_on_may_write(self):
+        """One request each: to release this one version, and for its slow release one word, which is never the one that ends it early."""
+        ours, slow = ("appStoreVersions", "v-42"), "appStoreVersionPhasedReleases/f-v-42"
+        right = {"release": ("POST", "appStoreVersionReleaseRequests", None, {"appStoreVersion": ours}), "pause": ("PATCH", slow, {"phasedReleaseState": "PAUSED"}, None),
+                 "go-on": ("PATCH", slow, {"phasedReleaseState": "ACTIVE"}, None)}
+        wrong = [("POST", "appStoreVersionReleaseRequests", None, {"appStoreVersion": ("appStoreVersions", "v-40")}), ("POST", "appStoreVersionReleaseRequests", None, None),
+                 ("POST", "appStoreVersionReleaseRequests", {"releaseType": "MANUAL"}, {"appStoreVersion": ours}), ("POST", "appStoreVersionReleaseRequests", None, {"app": ("apps", m.APP_ID)}),
+                 *(("PATCH", slow, {"phasedReleaseState": state}, None) for state in ("COMPLETE", "INACTIVE", None)), ("PATCH", slow, None, None),
+                 ("PATCH", slow, {"phasedReleaseState": "PAUSED", "totalPauseDuration": 0}, None), ("PATCH", slow, {"phasedReleaseState": "PAUSED"}, {"appStoreVersion": ours}),
+                 *(("PATCH", "appStoreVersionPhasedReleases/f-v-40", {"phasedReleaseState": state}, None) for state in ("PAUSED", "ACTIVE")),
+                 ("DELETE", slow, None, None), ("POST", "appStoreVersionPhasedReleases", {"phasedReleaseState": "INACTIVE"}, {"appStoreVersion": ours})]
+        for mode, one in right.items():
+            apple = self.opened(mode)
+            m.permit(*one[:2], {}, m.body_of(*one), apple.seen, apple.own, apple.writes)
+            with mock.patch.object(m, "send", self.apple):
+                for method, path, values, links in wrong + [other for name, other in right.items() if name != mode]:
+                    with self.subTest(mode=mode, method=method, path=path, values=values), self.assertRaises(m.Refused):
+                        apple.call(method, path, None, m.body_of(method, path, values, links) if method != "DELETE" else None)
+            self.assertEqual((self.apple.requests, apple.sent), ([], []))
+
     def test_the_same_write_a_second_time(self):
         apple = self.opened("fill")
         data = m.body_of("PATCH", "appStoreVersions/v-42", {"releaseType": "MANUAL"}, None)
@@ -970,11 +1073,12 @@ class WhatItRefuses(Case):
 
     def test_what_was_named_has_to_be_what_is_wanted(self):
         for version, build in (("1.4.42", "10442"), ("1.4.41", "10443"), ("1.4.42", ""), ("1.4.42\n", "10443"), ("1.4", "10443"), ("$(x)", "10443"), ("1.4.42", "010443")):
-            for mode in ("plan", "checksum", "fill", "send"):
+            # pause and go-on are for the version on sale, so there it is Apple that knows the right one: WhatPauseAndGoOnDo.
+            for mode in ("plan", "checksum", "fill", "send", "release", *(() if (version, build) in (("1.4.42", "10442"), ("1.4.41", "10443")) else ("pause", "go-on"))):
                 with self.subTest(version=version, build=build, mode=mode):
                     code, out = self.run_it(mode, version, build)
                     self.assertEqual(code, 1)
-                    self.assertTrue(out.startswith("::error::") and out.endswith("Nothing was changed\n"), out)
+                    self.assertTrue(out.startswith("::error::") and out.endswith("Nothing was changed%s\n" % (AGAIN if mode == "pause" else "")), out)
         self.assertEqual(self.apple.requests, [])
 
     def test_the_password_is_never_asked_for(self):
@@ -993,7 +1097,7 @@ class WhatItRefuses(Case):
         self.assertFalse([url for _, url, _ in self.apple.requests if "appStoreReviewDetail" in url])
 
     def test_there_is_no_other_mode(self):
-        for mode in ("password", "release", "pause", "go-on", "apply", "submit", ""):
+        for mode in ("password", "complete", "release-to-all", "resume", "remove", "apply", "submit", ""):
             with self.subTest(mode=mode), self.assertRaises(SystemExit):
                 self.run_it(mode)
         self.assertEqual(self.apple.requests, [])
@@ -1242,6 +1346,12 @@ class WritingCase(Case):
         self.assertIn(saying, out)
         return out
 
+    def next_run(self, before, conclusion="success"):
+        """The run that has ended stands in GitHub's list now, and the next one is a new run."""
+        number = int(self.env["GITHUB_RUN_NUMBER"])
+        self.apple.runs.append(run(number, before + " 1.4.42 (10443) " + ("" if before == "plan" else sha(self.page)[:12]), conclusion=conclusion))
+        self.env["GITHUB_RUN_NUMBER"] = str(number + 1)
+
     def held(self, changes, mode, ending):
         """Each change by itself holds up the mode: red, and not one write."""
         for change in changes:
@@ -1249,7 +1359,7 @@ class WritingCase(Case):
             change(self.apple)
             with self.subTest(change=changes.index(change)):
                 out = self.stops("::error::%s: " % ending, mode)
-                self.assertNotEqual(self.held_up(out)["a filling" if mode == "fill" else "a hand-in"], [])
+                self.assertNotEqual(self.held_up(out)[{"fill": "a filling", "send": "a hand-in", "release": "a release"}[mode]], [])
 
 
 class WhatFillDoes(WritingCase):
@@ -1382,7 +1492,7 @@ class WhatFillDoes(WritingCase):
         del self.apple.versions["v-42"]
         with mock.patch.object(m, "send", self.apple), contextlib.redirect_stdout(io.StringIO()):
             apple = m.Apple(lambda: HIDDEN + "-token")
-            page, lines = m.look(apple, m.Wanted(self.file, "1.4.42", "10443"))
+            page, lines = m.look(apple, m.Wanted(self.file))
         self.assertEqual((page.subtitle_id, apple.own, len(lines) > 40), (None, {"apps": {m.APP_ID}}, True))
         # Without exactly one record in preparation all else is written, and the run ends red.
         for change in (lambda a: a.infos.pop("n-next"), lambda a: a.infos.update({"n-next": "WAITING_FOR_REVIEW"}), lambda a: a.infos.update({"n-next": "REJECTED"}),
@@ -1407,7 +1517,9 @@ class WhatFillDoes(WritingCase):
             sent = run(5, "send 1.4.42 (10443) " + sha(json.dumps(PAGE))[:12], 30)
             self.apple.runs.append({**sent, "display_title": "send 1.4.42 (10443) " + sha(self.page)[:12]})
             self.stops("::error::this page.json was handed in before, and Apple refused the version. It takes a new one")
-            self.apple.runs[-1] = sent
+            self.apple.runs[-1] = {**self.apple.runs[-1], "run_attempt": 2}  # it was in a send all the same
+            self.stops("::error::this page.json was handed in before, and Apple refused the version. It takes a new one")
+            self.apple.runs[-1:] = [sent, {**self.apple.runs[-1], "head_branch": "other"}]  # that one was no send
             code, out = self.run_it("fill")
             self.assertEqual((code, self.shapes()), (0, ["PATCH appStoreVersionLocalizations"]), out)
             self.as_wanted()
@@ -1506,21 +1618,28 @@ class WhatFillIsGiven(WritingCase):
         self.assertEqual((self.run_it("fill")[0], self.new), (0, []))
 
     def test_what_ran_before(self):
-        """fill starts right after a green plan, send right after a green plan or fill, and only on a green fill of this page.json."""
+        """What writes starts right after a green plan, send also right after a green fill, and only on a green fill of this page.json."""
         page = " " + sha(self.page)[:12]
         this = "1.4.42 (10443)"
         plan, fill, sent = "plan %s" % this, "fill %s%s" % (this, page), "send %s%s" % (this, page)
         plans, fills = "::error::the run before this one was not a green plan of the last 24 hours", "::error::the run before this one was not a green plan or fill of the last 24 hours"
-        no_fill = "::error::there was no green fill of this page.json in the last 24 hours"
+        no_fill, late = "::error::there was no green fill of this page.json in the last 24 hours", "::error::GitHub's list does not name the run before this one. Start plan first. "
         for mode, runs, saying in (
                 ("fill", [run(7, plan)], None), ("fill", [run(7, plan + page)], None), ("fill", [run(6, fill, conclusion="failure"), run(7, plan)], None),
                 ("fill", [run(7, plan, 23.9)], None), ("fill", [run(7, plan), run(8, fill, conclusion=None, status="in_progress"), run(9, fill, conclusion=None, status="queued")], None),
                 ("fill", [run(7, plan), run(9, "fill", branch="other")], None),
-                ("fill", [], plans), ("fill", [run(7, plan, 24.1)], plans), ("fill", [run(7, plan, conclusion="failure")], plans),
+                *((mode, [run(7, plan)], None) for mode in ("release", "go-on")),
+                *((mode, [before], plans) for mode in ("release", "go-on") for before in (
+                    run(7, plan, 24.1), run(7, plan, conclusion="failure"), run(7, fill), run(7, sent), run(7, plan.replace("plan", mode) + page), run(7, plan, attempt=2))),
+                *((mode, runs, late) for mode in ("fill", "send", "release", "go-on") for runs in ([], [run(6, plan)], [run(6, plan), run(8, plan)], [run(5, fill), run(6, plan), run(9, plan)])),
+                *(("fill", [run(7, plan, conclusion=conclusion)], plans) for conclusion in ("skipped", "timed_out", "neutral", "action_required", "stale", "startup_failure", None)),
+                ("fill", [run(7, plan, attempt=2)], plans), ("send", [run(5, fill, 5, attempt=2), run(7, plan)], no_fill),
+                ("fill", [run(6, plan), run(7, "fill", branch="other", conclusion="skipped")], plans),  # that was no run of ours, but nobody has looked since
+                ("fill", [run(7, plan, 24.1)], plans), ("fill", [run(7, plan, conclusion="failure")], plans),
                 ("fill", [run(7, plan, conclusion="cancelled")], plans), ("fill", [run(7, plan, conclusion=None, status="in_progress")], plans),
                 ("fill", [run(6, plan), run(7, fill, conclusion="failure")], plans), ("fill", [run(6, plan), run(7, fill)], plans), ("fill", [run(6, plan), run(7, sent)], plans),
                 ("fill", [run(6, plan), run(7, "plan 1.4.41 (10443)")], plans), ("fill", [run(7, "plan 1.4.42 (10442)")], plans), ("fill", [run(7, "explan " + this)], plans),
-                ("fill", [run(7, plan, branch="other")], plans), ("fill", [run(7, plan, event="push")], plans), ("fill", [run(8, plan)], plans), ("fill", [run(9, plan)], plans),
+                ("fill", [run(7, plan, branch="other")], plans), ("fill", [run(7, plan, event="push")], plans), ("fill", [run(8, plan)], late), ("fill", [run(9, plan)], late),
                 ("send", [run(7, fill)], None), ("send", [run(5, fill, 5), run(7, plan)], None), ("send", [run(7, plan), run(5, fill, 5)], None),
                 ("send", [run(4, fill, 20), run(5, fill, 5, "failure"), run(7, plan)], None),
                 ("send", [run(7, plan)], no_fill), ("send", [run(5, fill, 24.1), run(7, plan)], no_fill), ("send", [run(5, fill, 1, "failure"), run(7, plan)], no_fill),
@@ -1528,6 +1647,10 @@ class WhatFillIsGiven(WritingCase):
                 ("send", [run(6, fill), run(7, fill, conclusion="failure")], fills), ("send", [run(6, fill), run(7, sent, conclusion="failure")], fills),
                 ("send", [run(6, fill), run(7, sent)], fills), ("send", [run(7, "fill %s %s" % (this, "0" * 12))], fills), ("send", [run(7, fill, 24.1)], fills)):
             self.apple = FakeApple()
+            if mode == "release":
+                self.apple.versions["v-42"]["appVersionState"] = "PENDING_DEVELOPER_RELEASE"
+            elif mode == "go-on":
+                self.apple.on_sale("PAUSED")
             self.apple.runs = runs
             with self.subTest(mode=mode, runs=[(r["run_number"], r["display_title"], r["conclusion"]) for r in runs]):
                 if saying:
@@ -1547,16 +1670,16 @@ class WhatFillIsGiven(WritingCase):
             self.assertEqual((code, self.shapes()), (0, HANDED_IN), out)
 
     def test_without_githubs_list(self):
-        for change, saying in (({"GITHUB_RUN_NUMBER": ""}, "only started as a run of the workflow"), ({"GITHUB_TOKEN": ""}, "only started as a run of the workflow"),
-                               ({"GITHUB_RUN_NUMBER": "x8"}, "only started as a run of the workflow")):
-            for mode in ("fill", "send"):
+        modes = [mode for mode in WRITING if mode != "pause"]
+        for change in ({"GITHUB_RUN_NUMBER": ""}, {"GITHUB_TOKEN": ""}, {"GITHUB_RUN_NUMBER": "x8"}):
+            for mode in modes:
                 self.setUp()
                 self.env.update(change)
-                self.stops("::error::fill and send are " + saying, mode)
+                self.stops("::error::%s is only started as a run of the workflow" % mode, mode)
         self.setUp()
         for answer, saying in (((403, b"{}"), "GitHub's list of the runs before this one could not be read: HTTP 403"), ((200, b"{}"), "KeyError in line "),
                                ((200, HIDDEN.encode()), "JSONDecodeError in line ")):
-            for mode in ("fill", "send"):
+            for mode in modes:
                 self.apple.fail["github"] = answer
                 self.stops("::error::" + saying, mode)
 
@@ -2079,6 +2202,15 @@ class WhatSendDoes(WritingCase):
         with mock.patch.object(m, "MAC_APART_FROM", (1, 4, 42)):
             code, out = self.run_it("send")
         self.assertEqual((code, self.shapes(), self.apple.submissions[1]), (0, HANDED_IN, ["MAC_OS", "IN_REVIEW", ["v-mac"]]), out)
+        # And its submission is not taken for ours when ours was not handed in.
+        for answer in ((409, b"{}"), (200, b'{"data": {}}')):
+            self.setUp()
+            self.apple.submissions.append(["MAC_OS", "IN_REVIEW", ["v-mac"]])
+            self.apple.trouble["PATCH", "reviewSubmissions/ID"] = False, answer
+            with mock.patch.object(m, "MAC_APART_FROM", (1, 4, 42)):
+                code, out = self.run_it("send")
+            self.assertEqual((code, self.shapes()), (1, HANDED_IN), out)
+            self.assertRegex(out, r"::error::handed in: .*, and it does not show when read again\. ")
 
     def test_what_slips_in_before_the_last_step(self):
         """The version, its release and the submission are looked at once more after the version was put in, and before it is submitted."""
@@ -2154,6 +2286,308 @@ class WhatSendDoes(WritingCase):
         self.assertEqual(self.run_it("send")[0], 0)
 
 
+RELEASE = ["POST appStoreVersionReleaseRequests"]
+SLOW = ["PATCH appStoreVersionPhasedReleases"]
+
+
+class WhatReleaseDoes(WritingCase):
+    def setUp(self):
+        super().setUp()
+        a = self.apple
+        a.versions["v-42"]["appVersionState"], a.infos["n-next"] = "PENDING_DEVELOPER_RELEASE", "PENDING_RELEASE"
+        a.submissions.append(["IOS", "COMPLETE", ["v-42"]])
+        a.words["v-42", True] = "PARENT_APPROVED"
+
+    def test_releasing(self):
+        code, out = self.run_it()
+        self.assertEqual((code, self.held_up(out)["a release"]), (0, []), out)
+        code, out = self.run_it("release")
+        self.assertEqual((code, self.shapes()), (0, RELEASE), out)
+        self.assertEqual(self.apple.bodies[-1][2], {"data": {"type": "appStoreVersionReleaseRequests", "relationships": {"appStoreVersion": {"data": {"type": "appStoreVersions", "id": "v-42"}}}}})
+        self.assertTrue(out.endswith(
+            "\nReleasing\n  SENT     release of 1.4.42. Apple took it\n  WRITTEN  release of 1.4.42\n\nApple's state now: version 1.4.42 (10443) is READY_FOR_DISTRIBUTION, its slow release is ACTIVE, currentDayNumber 1, "
+            "totalPauseDuration 0.\nrelease: released. It is on sale, and its 7 days have begun.\n"), out)
+        # A second start needs a plan, and then finds it released.
+        self.next_run("release")
+        self.stops("::error::the run before this one was not a green plan", "release")
+        self.next_run("plan")
+        self.stops("::error::not released: version 1.4.42: READY_FOR_DISTRIBUTION; release over 7 days: DIFFERENT. ", "release")
+
+    def test_when_it_takes_apple_longer(self):
+        for steps, slow, asleep, last in (
+                ([None] * 30 + ["PROCESSING_FOR_DISTRIBUTION"] * 5 + ["READY_FOR_DISTRIBUTION"], "INACTIVE", 175, "It is on sale, and its 7 days have begun."),
+                (["READY_FOR_DISTRIBUTION"], "INACTIVE", 0, "It is on sale, and its 7 days have begun."),
+                ([lambda a: a.on_sale("INACTIVE")] + [None] * 7 + [lambda a: a.on_sale()], "INACTIVE", 40, "It is on sale, and its 7 days have begun."),
+                (["PROCESSING_FOR_DISTRIBUTION"], "INACTIVE", 300, "It is not on sale yet, Apple is still at work. A plan later says when it is."),
+                (["PROCESSING_FOR_DISTRIBUTION"], "ACTIVE", 300, "It is not on sale yet, Apple is still at work. A plan later says when it is.")):
+            self.setUp()
+            self.apple.steps = steps
+            self.apple.after["POST", "appStoreVersionReleaseRequests"] = lambda a: a.phased.update({"v-42": slow})
+            with self.subTest(steps=len(steps), slow=slow, last=last):
+                code, out = self.run_it("release")
+                self.assertEqual((code, self.shapes(), sum(self.slept)), (0, RELEASE, asleep), out)
+                self.assertTrue(out.endswith("\nrelease: released. %s\n" % last), out)
+
+    def test_released_but_not_as_wanted(self):
+        """On sale without its 7 days, or in another state than on the way there: the log says what Apple says, and the run is red."""
+        for steps, slow, said in (
+                (["READY_FOR_DISTRIBUTION"], "INACTIVE", "READY_FOR_DISTRIBUTION, its slow release is INACTIVE"), (["READY_FOR_DISTRIBUTION"], "COMPLETE", "READY_FOR_DISTRIBUTION, its slow release is COMPLETE"),
+                (["READY_FOR_DISTRIBUTION"], None, "READY_FOR_DISTRIBUTION, its slow release is NONE"), (["READY_FOR_DISTRIBUTION"], "PAUSED", "READY_FOR_DISTRIBUTION, its slow release is PAUSED"),
+                (["PROCESSING_FOR_DISTRIBUTION"], "COMPLETE", "PROCESSING_FOR_DISTRIBUTION, its slow release is COMPLETE"), (["PROCESSING_FOR_DISTRIBUTION"], None, "PROCESSING_FOR_DISTRIBUTION, its slow release is NONE"),
+                (["PROCESSING_FOR_DISTRIBUTION", "REJECTED"], "INACTIVE", "REJECTED, its slow release is INACTIVE"), (["PROCESSING_FOR_DISTRIBUTION", "GONE"], "ACTIVE", "MISSING, its slow release is ACTIVE")):
+            self.setUp()
+            self.apple.steps, self.apple.slow = steps, slow
+            self.apple.after["POST", "appStoreVersionReleaseRequests"] = lambda a: a.phased.update({"v-42": slow})
+            with self.subTest(steps=steps, slow=slow):
+                code, out = self.run_it("release")
+                self.assertEqual((code, self.shapes()), (1, RELEASE), out)
+                self.assertIn("\nApple's state now: version 1.4.42 (10443) is %s, " % said, out)
+                self.assertTrue(out.endswith("::error::the version is released, but not in its 7 days as wanted. Writes sent before this: 1, the request to release. Start plan next, nothing else\n"), out)
+
+    def test_a_state_that_does_not_show_the_release(self):
+        """The version is gone, and 1.4.40, which is on sale, is not taken for it. Or it has a state that is not the way to being on sale."""
+        for state in ("GONE", "PENDING_APPLE_RELEASE", "ACCEPTED", "REJECTED", HIDDEN + "@"):
+            self.setUp()
+            self.apple.steps = [state]
+            with self.subTest(state=state):
+                self.does_not_show()
+
+    def does_not_show(self):
+        code, out = self.run_it("release")
+        self.assertEqual((code, self.shapes(), sum(self.slept)), (1, RELEASE, 300), out)
+        self.assertIn("::error::release of 1.4.42: Apple took it, and it does not show when read again. It is not sent a second time. ", out)
+
+    def test_when_nothing_can_be_read_after_the_request(self):
+        """The run ends red, and the log says first what went out and what Apple answered to it."""
+        for part in ("/appStoreVersions", "v-42/appStoreVersionPhasedRelease"):
+            for happens, answer, said in ((True, None, "Apple took it"), (True, (500, b"<HIDDEN>"), "App Store Connect answered HTTP 500 for appStoreVersionReleaseRequests"),
+                                          (True, OSError(HIDDEN), "OSError in line ")):
+                for trouble, ends in (((500, b""), "::error::App Store Connect answered HTTP 500 for appStoreVersion"), (OSError(HIDDEN), "::error::OSError in line ")):
+                    self.setUp()
+                    self.apple.trouble["POST", "appStoreVersionReleaseRequests"] = happens, answer
+                    self.apple.after["POST", "appStoreVersionReleaseRequests"] = lambda a: a.fail.update({part: trouble})
+                    with self.subTest(part=part, answer=answer, trouble=trouble):
+                        code, out = self.run_it("release")
+                        self.assertEqual((code, self.shapes()), (1, RELEASE), out)
+                        self.assertIn("\nReleasing\n  SENT     release of 1.4.42. " + said, out)
+                        self.assertIn(ends, out)
+
+    def test_the_countries(self):
+        """Only the two that it is not sold in hold up a release. Of the others the page says that they changed, and that they hold up nothing."""
+        for change, on in ((lambda a: a.countries.update(BRA=[True, ["AVAILABLE"]]), 35), (lambda a: a.countries.update(USA=[False, ["CANNOT_SELL"]]), 33)):
+            self.setUp()
+            change(self.apple)
+            code, out = self.run_it()
+            self.assertEqual((code, self.held_up(out)["a release"], self.held_up(out)["a filling"][1:]), (0, [], []), out)
+            self.assertIn("\n  DIFFERENT          countries: switched on in %d, wanted are 34. Only FRA and JPN can hold up a hand-in or a release, the others do not\n" % on, out)
+            self.others = lambda: None  # here the test changes them, during the run
+            for early in (True, False):
+                self.setUp()
+                if early:
+                    change(self.apple)
+                code, out = self.between(lambda a: early or change(a))
+                self.assertEqual((code, self.shapes()), (0, RELEASE), out)
+        self.setUp()
+        code, out = self.run_it()
+        self.assertIn("\n  SAME               countries: switched on in 34, wanted are 34\n", out)
+
+    def holding_up(self):
+        """Each of these by itself holds up a release."""
+        def of(what, **some):
+            return lambda a: getattr(a, what)["v-42"].update(some)
+        return [
+            *(of("versions", appVersionState=state) for state in (
+                "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW", "ACCEPTED", "PENDING_APPLE_RELEASE", "PROCESSING_FOR_DISTRIBUTION", "REJECTED", "METADATA_REJECTED",
+                "DEVELOPER_REJECTED", "INVALID_BINARY", "WAITING_FOR_EXPORT_COMPLIANCE", "REPLACED_WITH_NEW_VERSION", HIDDEN + "@")),
+            of("versions", releaseType="AFTER_APPROVAL"), of("versions", releaseType="SCHEDULED"), of("versions", earliestReleaseDate="2026-12-31"),
+            lambda a: a.version_build.update({"v-42": "10442"}), lambda a: a.version_build.update({"v-42": None}),
+            *(lambda a, slow=slow: a.phased.update({"v-42": slow}) for slow in (None, "ACTIVE", "PAUSED", "COMPLETE")),
+            lambda a: a.texts["v-42"][0].update(whatsNew="x"), lambda a: a.names["n-next"][0].update(subtitle="x"), lambda a: a.pictures.pop(),
+            lambda a: a.pictures.append(["APP_SCREENSHOT", OLD_PHONE, {}]), lambda a: a.words.update({("v-42", True): "PENDING"}),
+            lambda a: a.builds[0][3].update(processingState="INVALID"),
+            lambda a: a.countries.update(FRA=[True, ["AVAILABLE"]]), lambda a: a.countries.update(JPN=[False, ["AVAILABLE"]]), lambda a: a.countries.pop("FRA"),
+            lambda a: a.fail.update(territoryAvailabilities=OSError(HIDDEN)),
+        ]
+
+    def test_what_holds_it_up(self):
+        self.held(self.holding_up() + [lambda a: a.fail.update(subscriptionGroups=(403, b"{}"))], "release", "not released")
+        self.setUp()
+        del self.apple.versions["v-42"]
+        self.stops("::error::not released: version 1.4.42: MISSING", "release")
+
+    def between(self, change):
+        """A release for which something changes after its first look."""
+        real = m.look_again
+
+        def look_again(apple, *known):
+            self.assertEqual(apple.writes, {}, "it may write before it has looked again")
+            change(self.apple)
+            return real(apple, *known)
+        with mock.patch.object(m, "look_again", look_again):
+            return self.run_it("release")
+
+    def test_the_same_in_the_last_look(self):
+        self.others = lambda: None  # here the test changes these things, during the run
+        for number, change in enumerate(self.holding_up()):
+            self.setUp()
+            with self.subTest(change=number):
+                code, out = self.between(change)
+                self.assertEqual((code, self.new), (1, []), out)
+                self.assertRegex(out, r"::error::(not released: \w|OSError in line )")
+        self.setUp()
+        code, out = self.between(lambda a: [some.update({"v-x": some.pop("v-42")}) for some in (a.versions, a.texts, a.details, a.version_build, a.phased, a.shown)])
+        self.assertEqual((code, self.new), (1, []), out)
+        self.assertIn("Apple has another version of this number now. Nothing was changed", out)
+
+    def test_trouble_at_the_request(self):
+        for happens in (True, False):
+            for answer, saying in TROUBLE + (() if happens else (((201, b'{"data": {}}'), "Apple took it"),)):
+                self.setUp()
+                self.apple.trouble[with_id(RELEASE[0])] = happens, answer
+                with self.subTest(happens=happens, answer=answer):
+                    code, out = self.run_it("release")
+                    self.assertEqual((code, self.shapes()), (1 - happens, RELEASE), out)
+                    if happens:
+                        self.assertRegex(out, r"\n  SENT     release of 1\.4\.42\. .*%s" % re.escape(saying))
+                        self.assertIn("  WRITTEN  release of 1.4.42. The answer was an error (", out)
+                        self.assertIn("), but read again it is there\n", out)
+                        continue
+                    self.assertRegex(out, r"::error::release of 1\.4\.42: .*%s.*, and it does not show when read again\. It is not sent a second time" % re.escape(saying))
+                    self.next_run("release", "failure")
+                    self.stops("::error::the run before this one was not a green plan", "release")
+                    self.next_run("plan")
+                    code, out = self.run_it("release")
+                    self.assertEqual((code, self.shapes()), (0, RELEASE), out)
+
+    def test_the_sum_of_page_json(self):
+        for page in ("", "0" * 12, sha(self.page)[:11]):
+            self.stops("::error::--page has to be the first 12 characters of the sha256 of page.json. Nothing was changed", "release", page=page)
+        self.assertEqual(self.apple.requests, [])
+
+
+class WhatPauseAndGoOnDo(WritingCase):
+    def setUp(self):
+        super().setUp()
+        self.apple.on_sale(day=(3, 0))
+
+    def test_pausing(self):
+        """The brake: it asks for no run before it and no sum, and reads only what it needs."""
+        self.apple.runs, self.apple.fail["github"] = [run(7, "pause 1.4.42 (10443)", conclusion="failure")], (500, b"")
+        del self.env["GITHUB_TOKEN"]
+        code, out = self.run_it("pause")
+        self.assertEqual((code, self.shapes(), self.new[0][2], self.apple.phased["v-42"]), (0, SLOW, {"phasedReleaseState": "PAUSED"}, "PAUSED"), out)
+        self.assertEqual(out, "Slow release of 1.4.42 (10443): ACTIVE, currentDayNumber 3, totalPauseDuration 0\n"
+                              "  SENT     slow release PAUSED. Apple took it\n  WRITTEN  slow release PAUSED\nSlow release of 1.4.42 (10443) now: PAUSED, currentDayNumber 3, totalPauseDuration 0\n"
+                              "pause: the automatic updates are paused. Everybody can still load this version in the App Store.\n")
+        self.assertEqual({urlsplit(url).path.split("/")[-1] for method, url, _ in self.apple.requests if method == "GET"}, {m.APP_ID, "appStoreVersions", "build", "appStoreVersionPhasedRelease"})
+        # A second start finds it paused and sends nothing.
+        code, out = self.run_it("pause")
+        self.assertEqual((code, self.new), (0, []), out)
+        self.assertTrue(out.endswith("): PAUSED, currentDayNumber 3, totalPauseDuration 0\npause: it is PAUSED already. Nothing was sent.\n"), out)
+
+    def test_going_on(self):
+        self.apple.on_sale("PAUSED", (3, 2))
+        code, out = self.run_it("go-on")
+        self.assertEqual((code, self.shapes(), self.new[0][2], self.apple.phased["v-42"]), (0, SLOW, {"phasedReleaseState": "ACTIVE"}, "ACTIVE"), out)
+        self.assertTrue(out.endswith("Slow release of 1.4.42 (10443): PAUSED, currentDayNumber 3, totalPauseDuration 2\n"
+                                     "  SENT     slow release ACTIVE. Apple took it\n  WRITTEN  slow release ACTIVE\n"
+                                     "Slow release of 1.4.42 (10443) now: ACTIVE, currentDayNumber 3, totalPauseDuration 2\ngo-on: the automatic updates go on.\n"), out)
+        code, out = self.run_it("go-on")
+        self.assertEqual((code, self.new), (0, []), out)
+        self.assertTrue(out.endswith("\ngo-on: it is ACTIVE already. Nothing was sent.\n"), out)
+
+    def test_only_in_its_7_days(self):
+        for state, said in (("INACTIVE", "INACTIVE"), ("COMPLETE", "COMPLETE"), (None, "NONE"), ("SOMETHING_NEW", "SOMETHING_NEW"), (HIDDEN + "@", "UNKNOWN")):
+            for mode in ("pause", "go-on"):
+                self.apple.on_sale(state, (None, None))
+                with self.subTest(state=state, mode=mode):
+                    out = self.stops("::error::only a slow release that has begun and is not over can be paused or go on, and this one is %s. Nothing was changed" % said, mode)
+                    self.assertIn("Slow release of 1.4.42 (10443): %s, no day named\n" % said, out)
+
+    def test_only_the_version_on_sale(self):
+        """The version and the build are compared with what Apple has on sale. 1.4.40 has a slow release, too, and it is never touched."""
+        def state(name, id="v-42"):
+            return lambda a: a.versions[id].update(appVersionState=name)
+        for change, version, build, saying in (
+                *((state(name), "1.4.42", "10443", "version 1.4.42 is not the one on sale: " + name) for name in (
+                    "PENDING_DEVELOPER_RELEASE", "PROCESSING_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_VERSION", "PREPARE_FOR_SUBMISSION")),
+                (lambda a: None, "1.4.40", "10401", "version 1.4.40 is not the one on sale: REPLACED_WITH_NEW_VERSION"), (lambda a: None, "1.4.41", "10443", "version 1.4.41 is not the one on sale: MISSING"),
+                (lambda a: a.versions.pop("v-42"), "1.4.42", "10443", "version 1.4.42 is not the one on sale: MISSING"),
+                (lambda a: a.versions.update({"v-x": a.versions["v-42"]}), "1.4.42", "10443", "version 1.4.42 is not the one on sale: READY_FOR_DISTRIBUTION, READY_FOR_DISTRIBUTION"),
+                (lambda a: None, "1.4.42", "10442", "version 1.4.42 is on sale with another build than 10442"),
+                (lambda a: a.version_build.update({"v-42": "10442"}), "1.4.42", "10443", "version 1.4.42 is on sale with another build than 10443"),
+                (lambda a: a.version_build.update({"v-42": None}), "1.4.42", "10443", "version 1.4.42 is on sale with another build than 10443"),
+                (lambda a: setattr(a, "bundle", HIDDEN), "1.4.42", "10443", "this is not our app")):
+            for mode in ("pause", "go-on"):
+                self.setUp()
+                self.apple.on_sale("ACTIVE" if mode == "pause" else "PAUSED")
+                self.apple.phased["v-40"] = self.apple.phased["v-42"]
+                change(self.apple)
+                with self.subTest(saying=saying, mode=mode):
+                    self.stops("::error::%s. Nothing was changed" % saying, mode, version=version, build=build)
+
+    def test_when_page_json_is_for_the_next_version(self):
+        """Then the version on sale can still be paused. For go-on the sum is that of the page.json which is there, and so is the plan before it."""
+        self.write({**PAGE, "version": "1.4.43", "build": "10444"})
+        code, out = self.run_it("pause")
+        self.assertEqual((code, self.shapes()), (0, SLOW), out)
+        self.stops("::error::the run before this one was not a green plan", "go-on")
+        self.apple.runs = [run(7, "plan 1.4.43 (10444)")]
+        code, out = self.run_it("go-on")
+        self.assertEqual((code, self.shapes()), (0, SLOW), out)
+        self.assertTrue(out.startswith("page.json: 1.4.43 (10444), sha256 "), out)
+        for mode in ("fill", "send", "release"):
+            self.stops("::error::page.json is for 1.4.43 (10444), not for the version and the build that were named", mode)
+
+    def test_the_sum_of_page_json(self):
+        """go-on wants it, as every mode that writes. pause does not look at it, whatever stands there."""
+        for page in ("", "0" * 12, sha(self.page)[:11]):
+            self.stops("::error::--page has to be the first 12 characters of the sha256 of page.json. Nothing was changed", "go-on", page=page)
+        self.assertEqual(self.apple.requests, [])
+        for page in ("", "0" * 12, sha(self.page)[:12], "x y; echo", "-1", "--mode"):
+            self.setUp()
+            code, out = self.run_it("pause", page=page)
+            self.assertEqual((code, self.shapes(), self.apple.phased["v-42"]), (0, SLOW, "PAUSED"), out)
+
+    def test_pause_does_not_open_page_json(self):
+        for change in (lambda: self.write("{"), lambda: self.write({**PAGE, "form": 2}), lambda: os.remove(self.file)):
+            self.setUp()
+            change()
+            self.assertEqual(self.run_it("go-on", page="0" * 12)[0], 1)
+            self.assertEqual(self.apple.requests, [])
+            code, out = self.run_it("pause")
+            self.assertEqual((code, self.shapes()), (0, SLOW), out)
+
+    def test_trouble_at_the_request(self):
+        for mode, before in (("pause", "ACTIVE"), ("go-on", "PAUSED")):
+            for happens in (True, False):
+                for answer, saying in TROUBLE + (() if happens else (((200, b'{"data": {}}'), "Apple took it"),)):
+                    self.setUp()
+                    self.apple.on_sale(before)
+                    self.apple.trouble[with_id(SLOW[0])] = happens, answer
+                    with self.subTest(mode=mode, happens=happens, answer=answer):
+                        code, out = self.run_it(mode)
+                        self.assertEqual((code, self.shapes()), (1 - happens, SLOW), out)
+                        self.assertRegex(out, r"\n  SENT     slow release %s\. .*%s" % (m.SLOW[mode], re.escape(saying)))
+                        if happens:
+                            self.assertIn("), but read again it is there\n", out)
+                            continue
+                        self.assertRegex(out, r"::error::slow release %s: .*%s.*, and it does not show when read again\. It is not sent a second time" % (m.SLOW[mode], re.escape(saying)))
+                        if mode == "go-on":
+                            self.next_run(mode, "failure")
+                            self.stops("::error::the run before this one was not a green plan", mode)
+                            self.next_run("plan")
+                        code, out = self.run_it(mode)
+                        self.assertEqual((code, self.shapes()), (0, SLOW), out)
+
+    def test_a_version_that_leaves_the_sale_in_between(self):
+        self.others = lambda: None  # here the test changes that, during the run
+        self.apple.after["PATCH", "appStoreVersionPhasedReleases/ID"] = lambda a: a.versions["v-42"].update(appVersionState="REPLACED_WITH_NEW_VERSION")
+        code, out = self.run_it("pause")
+        self.assertEqual((code, self.shapes()), (1, SLOW), out)
+        self.assertIn("  SENT     slow release PAUSED. Apple took it\n::error::version 1.4.42 is not the one on sale: REPLACED_WITH_NEW_VERSION. Writes sent before this: 1" + AGAIN, out)
+
+
 class TheRepository(unittest.TestCase):
     ROOT = os.path.join(HERE, "..", "..")
 
@@ -2163,7 +2597,8 @@ class TheRepository(unittest.TestCase):
 
     def test_page_json(self):
         page = json.loads(self.read("store-assets", "iphone-app-store", "page.json"))
-        m.Wanted(m.WANTED, page["version"], page["build"])
+        wanted = m.Wanted(m.WANTED)
+        self.assertEqual((wanted.version, wanted.build), (page["version"], page["build"]))
         self.assertEqual({screen: len(some) for screen, some in page["pictures"].items()}, {"iphone-6.9": 3, "ipad-13": 2})
         self.assertEqual((len(m.SOLD_IN), m.NOT_SOLD_IN), (34, ("FRA", "JPN")))
         self.assertFalse(m.SOLD_IN & set(m.NOT_SOLD_IN))
@@ -2171,7 +2606,7 @@ class TheRepository(unittest.TestCase):
     def test_the_texts_and_pictures(self):
         """Those in the repository are those of page.json, and in Apple's limits. The note lies nowhere here."""
         page = json.loads(self.read("store-assets", "iphone-app-store", "page.json"))
-        wanted = m.Wanted(m.WANTED, page["version"], page["build"])
+        wanted = m.Wanted(m.WANTED)
         wanted.note = sha("x")
         files = m.Files(wanted, "x")
         self.assertEqual({(p.screen, p.size) for p in files.pictures}, {("iphone-6.9", (1320, 2868)), ("ipad-13", (2064, 2752))})
@@ -2182,7 +2617,7 @@ class TheRepository(unittest.TestCase):
     def test_the_workflow(self):
         text = self.read(".github", "workflows", "asc-iphone-page.yml")
         code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-        self.assertEqual(re.findall(r"options: (.*)", code), ["[plan, fill, send]"])
+        self.assertEqual(re.findall(r"options: (.*)", code), ["[plan, fill, send, release, pause, go-on]"])
         self.assertEqual(re.findall(r"^on:\n((?:  .*\n)+?)    inputs:", code, re.M), ["  workflow_dispatch:\n"])
         self.assertIn("    if: github.ref == 'refs/heads/main' && github.run_attempt == 1\n", code)
         self.assertIn("\nrun-name: ${{ inputs.mode }} ${{ inputs.version }} (${{ inputs.build }}) ${{ inputs.page }}\n", code)  # run_before() reads it
@@ -2190,18 +2625,24 @@ class TheRepository(unittest.TestCase):
         self.assertEqual(re.findall(r"^permissions: (.*)$", code, re.M), ["{}"])
         self.assertEqual(re.findall(r"^    permissions:\n((?:      .*\n)+)", code, re.M), ["      actions: read # the list of this workflow's own runs\n      contents: read\n"])
         self.assertIn("persist-credentials: false", code)
-        self.assertIn("\n    timeout-minutes: 60\n", code)
+        # A go-on that hangs must not hold up a pause for an hour.
+        self.assertEqual(re.findall("timeout-minutes: (.*)", code), ["${{ contains(fromJSON('[\"pause\", \"go-on\"]'), inputs.mode) && 10 || 60 }}"])
+        self.assertNotIn("continue-on-error", code)  # red has to look red
+        # pause waits for no fill and no release, only for go-on, which could undo it.
+        self.assertEqual(re.findall(r"^concurrency:\n((?:  .*\n)+)", code, re.M), [
+            "  group: asc-iphone-page${{ contains(fromJSON('[\"pause\", \"go-on\"]'), inputs.mode) && '-slow-release' || '' }}\n  cancel-in-progress: false\n"])
         self.assertIn('\n      PYTHONUNBUFFERED: "1"\n', code.split("    steps:\n")[0])
         self.assertNotIn("GITHUB_ENV", code)
         steps = code.split("    steps:\n")[1].split("      - ")[1:]
         self.assertNotIn("secrets.", code.split("    steps:\n")[0] + steps[0])
         given = {}
         for step in steps[1:]:
-            mode = re.search(r"if: inputs.mode == '(\w+)'\n", step)[1]
+            mode = re.search(r"if: inputs.mode == '([\w-]+)'\n", step)[1]
             given[mode] = set(re.findall(r"\$\{\{ (?:secrets|github)\.(\w+) \}\}", step))
-            page = "" if mode == "plan" else ' --page "$PAGE"'
+            page = "" if mode in ("plan", "pause") else ' --page "$PAGE"'
             self.assertTrue(step.rstrip().endswith('        run: python3 scripts/asc_iphone_page.py --mode %s --version "$VERSION" --build "$BUILD"%s' % (mode, page)), step)
-        self.assertEqual(given, {"plan": set(ENV), "fill": {*ENV, "ASC_REVIEW_NOTE", "token"}, "send": {*ENV, "token"}})  # each step only what it needs
+        self.assertEqual(given, {"plan": set(ENV), "fill": {*ENV, "ASC_REVIEW_NOTE", "token"}, "send": {*ENV, "token"},
+                                 "release": {*ENV, "token"}, "pause": set(ENV), "go-on": {*ENV, "token"}})  # each step only what it needs
         for script in code.split("        run: ")[1:]:
             self.assertNotIn("${{", script.split("\n")[0], "an input would reach the shell as script text")
         self.assertRegex(code, r"uses: actions/checkout@[0-9a-f]{40} ")

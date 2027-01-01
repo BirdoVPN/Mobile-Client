@@ -1,13 +1,15 @@
 # Compare the iPhone app's App Store page with store-assets/iphone-app-store,
-# fill it in, and hand the version in to App Review.
+# fill it in, hand the version in to App Review, and release it.
 #
 # By scripts/asc_iphone_page.py, one mode for each start:
 #   plan  reads the page and says what differs, what is to be filled in, and what
 #         would hold up a filling, a hand-in and a release. Changes nothing.
 #   fill  makes the version if it is not there, writes what differs, reads all again.
 #   send  hands the version in, if the whole page is as wanted.
-# Nothing here releases a version. The script knows the few writes it needs and
-# refuses every other request.
+#   release  puts the version on sale, once App Review has approved it, in 7 days.
+#   pause, go-on  pause the automatic updates in these 7 days, and let them go on.
+# Nothing starts by itself. The script knows the few writes it needs and refuses
+# every other request.
 #
 # This log is public. The script prints no text of the page and no price, and
 # about the contact, the sign-in name and the note for App Review only whether
@@ -15,9 +17,10 @@
 #
 # Start it from main, plan first:
 #   gh workflow run asc-iphone-page.yml --ref main -f mode=plan -f version=1.4.42 -f build=10443
-# The version and the build must be those of page.json. fill and send also need
-# -f page=<the first 12 characters of its sha256>, which plan prints, and they
-# start only if the run before was green: after a red run comes plan.
+# The version and the build must be those of page.json, for pause and go-on those
+# on sale. fill, send, release and go-on also need -f page=<the first 12 characters
+# of its sha256>, which plan prints, and they start only if the run before was
+# green: after a red run comes plan. pause, the brake, needs neither.
 #
 # Uses the same three secrets altool already uses. fill also needs the secret
 # ASC_REVIEW_NOTE, the note for App Review, which is deleted after the hand-in.
@@ -29,10 +32,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: plan changes nothing, fill writes the page, send hands it in
+        description: plan changes nothing, fill writes the page, send hands it in, release puts it on sale
         required: true
         type: choice
-        options: [plan, fill, send]
+        options: [plan, fill, send, release, pause, go-on]
         default: plan
       version:
         description: Marketing version, e.g. 1.4.42
@@ -43,14 +46,16 @@ on:
         required: true
         type: string
       page:
-        description: For fill and send, the first 12 characters of the sha256 of page.json
+        description: For fill, send, release and go-on, the first 12 characters of the sha256 of page.json
         required: false
         type: string
 
 permissions: {}
 
 concurrency:
-  group: asc-iphone-page
+  # One at a time. Only pause, the brake, does not stand behind a fill or a release.
+  # It does wait for go-on, or go-on could undo it.
+  group: asc-iphone-page${{ contains(fromJSON('["pause", "go-on"]'), inputs.mode) && '-slow-release' || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -66,7 +71,8 @@ jobs:
     runs-on: ubuntu-24.04
     # A fill takes 5 to 10 minutes. It may wait twice until Apple has finished the
     # pictures, with all its reads up to 12 and 6 minutes, and must not be cut off there.
-    timeout-minutes: 60
+    # pause and go-on take about a minute. One that hangs must not hold up the next pause.
+    timeout-minutes: ${{ contains(fromJSON('["pause", "go-on"]'), inputs.mode) && 10 || 60 }}
     permissions:
       actions: read # the list of this workflow's own runs
       contents: read
@@ -108,3 +114,29 @@ jobs:
           APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/asc_iphone_page.py --mode send --version "$VERSION" --build "$BUILD" --page "$PAGE"
+
+      - name: Release the version
+        if: inputs.mode == 'release'
+        env:
+          APPSTORE_API_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/asc_iphone_page.py --mode release --version "$VERSION" --build "$BUILD" --page "$PAGE"
+
+      - name: Pause its slow release
+        if: inputs.mode == 'pause'
+        env:
+          APPSTORE_API_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+        run: python3 scripts/asc_iphone_page.py --mode pause --version "$VERSION" --build "$BUILD"
+
+      - name: Let its slow release go on
+        if: inputs.mode == 'go-on'
+        env:
+          APPSTORE_API_KEY_BASE64: ${{ secrets.APPSTORE_API_KEY_BASE64 }}
+          APPSTORE_API_KEY_ID: ${{ secrets.APPSTORE_API_KEY_ID }}
+          APPSTORE_API_ISSUER_ID: ${{ secrets.APPSTORE_API_ISSUER_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/asc_iphone_page.py --mode go-on --version "$VERSION" --build "$BUILD" --page "$PAGE"

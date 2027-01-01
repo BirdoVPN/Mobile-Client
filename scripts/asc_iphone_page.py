@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the iPhone app's App Store page with our files, fill it in, and hand the version in to App Review.
+"""Compare the iPhone app's App Store page with our files, fill it in, hand the version in to App Review, and release it.
 
 store-assets/iphone-app-store/page.json holds what is wanted: the version, the build, the language, the sha256
 of each text and of the note for App Review, and the name, size and sha256 of each picture. The texts and the
@@ -13,16 +13,22 @@ Modes, one for each start:
             it is not there, writes what differs, and reads everything again. Exit 1 unless all of that is there.
   send      Looks at everything as plan does and stops if anything is not as wanted, be it one old picture that is
             still there. Then hands this one version in and says what state Apple gives it.
+  release   Looks at everything, twice, and stops if anything holds up a release. Then tells Apple to put this one
+            version on sale, in the 7 days that fill has set. Nobody can take that back.
+  pause     Pauses the slow release of the version on sale: the automatic updates to it, and nothing else.
+  go-on     Lets it go on.
   checksum  Prints the sha256 of page.json and asks nobody anything.
-fill and send are told the first 12 characters of that sum, so they do what was read and agreed, or nothing. They
-start only if the run before was green (see run_before): after a red run comes plan.
+The modes that write are told the first 12 characters of that sum, so they do what was read and agreed, or nothing. They
+start only if the run before was green (see run_before): after a red run comes plan. pause, the brake, asks for neither
+and does not open page.json. For pause and go-on the version and the build are those on sale, whatever page.json is for.
 
 WHAT IT MAY WRITE. Every request goes through permit(). Reads go only to the addresses in the table READS, with the
 fields that stand there. Writes are refused until everything has been looked at. Then the mode opens its own list,
 writes_of(), with our values and no others, and only for parts of this one version of the iPhone app. Each write is
-sent once and then looked for by reading, also after an error, which does not say that nothing happened. It never
-releases, never answers App Review, and has no way to prices, countries, agreements, declarations, purchases, users,
-the Mac app, the version on sale, the name, or the sign-in for App Review, whose password it never asks for.
+sent once and then looked for by reading, also after an error, which does not say that nothing happened. Of a version
+on sale it can only pause its slow release and let it go on, never end it early. It never answers App Review, and has no
+way to prices, countries, agreements, declarations, purchases, users, the Mac app, the name, or the sign-in for App
+Review, whose password it never asks for.
 
 THE LOG IS PUBLIC. It says SAME, DIFFERENT, THERE, MISSING or NONE, and names states, versions, builds, languages,
 our products and the number of devices each tells, Apple's names for screens and the codes of countries that are not
@@ -33,7 +39,8 @@ Uses the three secrets altool uses, and helpers of asc_store_page.py (the Mac's 
 Written after Apple's App Store Connect API 4.6.1, https://developer.apple.com/documentation/appstoreconnectapi
 
 Usage: asc_iphone_page.py --mode plan --version 1.4.42 --build 10443
-       asc_iphone_page.py --mode fill|send --version 1.4.42 --build 10443 --page <12 characters>
+       asc_iphone_page.py --mode fill|send|release|go-on --version 1.4.42 --build 10443 --page <12 characters>
+       asc_iphone_page.py --mode pause --version 1.4.42 --build 10443
 Test:  python3 scripts/tests/asc_iphone_page_test.py (Android CI "CI gate self-tests")
 """
 import argparse
@@ -53,7 +60,7 @@ from asc_store_page import PICTURE_READY, AppleError, Refused, Stop, flat, png_s
 ROOT = "https://api.appstoreconnect.apple.com/"
 APP_ID, BUNDLE_ID, PLATFORM = "6762492199", "app.birdo.vpn", "IOS"
 WANTED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "store-assets", "iphone-app-store", "page.json")
-RUNS = "https://api.github.com/repos/BirdoVPN/Mobile-Client/actions/workflows/asc-iphone-page.yml/runs?branch=main&per_page=100"
+RUNS = "https://api.github.com/repos/BirdoVPN/Mobile-Client/actions/workflows/asc-iphone-page.yml/runs?per_page=100"
 CONTACT_EMAIL = "admin@birdo.app"  # it stands in this repository's README, too
 PRIVACY_LINK = "https://birdo.app/privacy"
 OLD_NOTE_PHRASE = "request logs"  # asked of the note of the version on sale, only to say it
@@ -91,9 +98,14 @@ CAN_BE_FILLED, REFUSED = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED"}, {"REJ
 RIGHT_STATE = {FILLING: CAN_BE_FILLED, HAND_IN: CAN_BE_FILLED | {"READY_FOR_REVIEW"}, RELEASE: {"PENDING_DEVELOPER_RELEASE"}}
 FINISHED = {"READY_FOR_DISTRIBUTION", "REPLACED_WITH_NEW_VERSION"}
 WITH_APPLE = {"WAITING_FOR_REVIEW", "IN_REVIEW"}
+ON_SALE = "READY_FOR_DISTRIBUTION"
+RELEASED = {"PROCESSING_FOR_DISTRIBUTION", ON_SALE}  # what a version can be right after we have released it
+# What pause and go-on make of a slow release that has begun. The third word, COMPLETE, would give the update to everybody at once.
+SLOW = {"pause": "PAUSED", "go-on": "ACTIVE"}
 MAC_APART_FROM = (1, 4, 43)  # from this version on, an open submission of the Mac app does not hold up the iPhone's hand-in
 # Seconds before a READ is tried again: after no answer or one that says "not now", or if a write does not show yet.
 PAUSES, NOT_NOW = (5, 20, None), {429, 500, 502, 503, 504}
+FIVE_MINUTES = (5,) * 60 + (None,)
 
 # Every read there is: the address (ID: an id that this run has read) and what is asked for.
 READS = {
@@ -104,7 +116,7 @@ READS = {
     "appStoreVersions/ID/appStoreVersionLocalizations": {
         "fields[appStoreVersionLocalizations]": "locale,whatsNew,promotionalText,description,keywords,supportUrl"},
     "appStoreVersions/ID/build": {"fields[builds]": "version"},
-    "appStoreVersions/ID/appStoreVersionPhasedRelease": {"fields[appStoreVersionPhasedReleases]": "phasedReleaseState"},
+    "appStoreVersions/ID/appStoreVersionPhasedRelease": {"fields[appStoreVersionPhasedReleases]": "phasedReleaseState,currentDayNumber,totalPauseDuration"},
     "appStoreVersions/ID/appStoreReviewDetail": {
         "fields[appStoreReviewDetails]":
             "contactFirstName,contactLastName,contactPhone,contactEmail,demoAccountRequired,demoAccountName,notes"},
@@ -177,14 +189,18 @@ def writes_of(mode, wanted=None, files=None, groups=()):
             ("POST", "reviewSubmissionItems"): ("reviewSubmissionItems", [{}], {"reviewSubmission": "reviewSubmissions", **version}),
             ("PATCH", "reviewSubmissions/ID"): ("reviewSubmissions", [{"submitted": True}], {}),
         }
+    if mode == "release":
+        return {("POST", "appStoreVersionReleaseRequests"): ("appStoreVersionReleaseRequests", [{}], version)}
+    if mode in SLOW:
+        return {("PATCH", "appStoreVersionPhasedReleases/ID"): ("appStoreVersionPhasedReleases", [{"phasedReleaseState": SLOW[mode]}], {})}
     return {}
 
 
 def permit(method, path, added, body, seen, own=None, writes=None):
     """The full list of what to ask for at this address, {} for a write. Raises Refused if this run may not do it.
 
-    `seen` holds what this run has read as a part of our app, `own` what belongs to the one version it fills or hands
-    in, and `writes` is the list of the mode, empty until the mode has opened it.
+    `seen` holds what this run has read as a part of our app, `own` what belongs to the one version that was named and
+    may be written to, and `writes` is the list of the mode, empty until the mode has opened it.
     """
     parts = path.split("/")
     shape = "/".join([parts[0]] + ["ID"] * (len(parts) > 1) + parts[2:])
@@ -345,7 +361,7 @@ class Apple:
             raise Stop("Apple's answer for %s is not in its form" % about)
         return answer
 
-    def write(self, what, there, method, path, values=None, links=None, whole=None):
+    def write(self, what, there, method, path, values=None, links=None, whole=None, pauses=PAUSES, tell=False):
         """Sends one write, once, and returns what there() then reads. An error does not say that nothing happened, so
         after one there() decides, too. What does not show ends the run: a write is never sent a second time."""
         trouble = ""
@@ -355,7 +371,9 @@ class Apple:
             raise
         except Exception as e:
             trouble = why(e)
-        for pause in PAUSES:
+        if tell:  # before anything is read again: if that fails, too, the log still says what went out
+            print("  SENT     %s. %s" % (what, trouble or "Apple took it"))
+        for pause in pauses:
             found = there()
             if found or pause is None:
                 break
@@ -454,7 +472,7 @@ def sha(data):
 class Wanted:
     """page.json, checked before anything is asked of Apple."""
 
-    def __init__(self, file, version, build):
+    def __init__(self, file):
         with open(file, "rb") as f:
             data = f.read()
         self.sum = sha(data)
@@ -473,8 +491,6 @@ class Wanted:
             whole = False
         if not whole:
             raise Stop("page.json is not whole, or not in its form")
-        if (self.version, self.build) != (version, build):
-            raise Stop("page.json is for %s (%s), not for the version and the build that were named" % (number(self.version), number(self.build)))
         self.folder = os.path.join(os.path.dirname(file), self.language)
 
     def md5(self, screen, p):
@@ -521,35 +537,39 @@ class Files:
 
 
 def run_before(mode, wanted):
-    """fill and send are no second try. fill starts only right after a green plan. send starts only right after a green
-    plan or fill, and only if fill was green for this page.json in the last 24 hours. So after a red run comes plan. What
-    ran and how it ended stands in GitHub's list of this workflow's runs. Returns whether this page.json was in a send."""
+    """No mode that writes is a second try. Each starts only right after a green plan, send also right after a green fill,
+    and only if fill was green for this page.json in the last 24 hours. So after a red run comes plan. What ran and how it
+    ended stands in GitHub's list of this workflow's runs. Returns whether this page.json was in a send."""
     number, token = os.environ.get("GITHUB_RUN_NUMBER", ""), os.environ.get("GITHUB_TOKEN", "")
     if not number.isdigit() or not token:
-        raise Stop("fill and send are only started as a run of the workflow")
+        raise Stop("%s is only started as a run of the workflow" % mode)
     status, raw = send("GET", RUNS, {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}, None)
     if status != 200:
         raise Stop("GitHub's list of the runs before this one could not be read: HTTP %d" % status)
-    runs = [r for r in json.loads(raw)["workflow_runs"] if (r["head_branch"], r["event"]) == ("main", "workflow_dispatch") and r["run_number"] < int(number)]
-    runs.sort(key=lambda r: -r["run_number"])
+    runs = sorted((r for r in json.loads(raw)["workflow_runs"] if r["run_number"] < int(number)), key=lambda r: -r["run_number"])
+    if not runs or runs[0]["run_number"] != int(number) - 1:  # GitHub's list can be late, and the missing one can be a red one
+        raise Stop("GitHub's list does not name the run before this one. Start plan first")
     this = " %s (%s)" % (wanted.version, wanted.build)
     whole, now = "%s %s" % (this, wanted.sum[:12]), datetime.datetime.now(datetime.timezone.utc)
 
+    def ours(run, title):
+        return (run["head_branch"], run["event"]) == ("main", "workflow_dispatch") and run["display_title"].startswith(title)
+
     def green(run, title):
         age = now - datetime.datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
-        return (run["status"], run["conclusion"]) == ("completed", "success") and run["display_title"].startswith(title) and age < datetime.timedelta(hours=24)
+        return ours(run, title) and (run["status"], run["conclusion"], run["run_attempt"]) == ("completed", "success", 1) and age < datetime.timedelta(hours=24)
     before = ["plan" + this] + (["fill" + whole] if mode == "send" else [])
     if not any(green(run, title) for run in runs[:1] for title in before):
         raise Stop("the run before this one was not a green %s of the last 24 hours. Start plan first" % " or ".join(title.split()[0] for title in before))
     if mode == "send" and not any(green(run, "fill" + whole) for run in runs):
         raise Stop("there was no green fill of this page.json in the last 24 hours")
-    return any(run["display_title"].startswith("send" + whole) for run in runs)
+    return any(ours(run, "send" + whole) for run in runs)
 
 
 # ── What is there. Each look_at_... reads one part of the page and returns its lines ─────────────────────────
 
 # what: the point. found: one word for it. waits: what must not be done while the word is not one of the good ones.
-GOOD, UNREAD = ("SAME", "THERE", "NONE", "YES"), "COULD NOT BE READ"
+GOOD, UNREAD, NOT_READ = ("SAME", "THERE", "NONE", "YES"), "COULD NOT BE READ", "NOT READ"  # the last one holds up nothing
 Line = collections.namedtuple("Line", "what found detail waits filled_in good", defaults=("", (), False, GOOD))
 
 
@@ -574,16 +594,28 @@ def same(yes):
     return "SAME" if yes else "DIFFERENT"
 
 
+def iphone_versions(apple):
+    """All versions of the iPhone app, the newest last."""
+    app = apple.call("GET", "apps/" + APP_ID)["data"]
+    if (app["id"], app["attributes"].get("bundleId")) != (APP_ID, BUNDLE_ID):
+        raise Stop("this is not our app")
+    rows = [v for v in apple.listed("apps/%s/appStoreVersions" % APP_ID)[0] if v["attributes"].get("platform") == PLATFORM]
+    return sorted(rows, key=lambda v: [int(n) for n in re.findall(r"\d+", v["attributes"].get("versionString") or "")])
+
+
+def slow_release(apple, id):
+    """The slow release of a version, the word for its state, and Apple's two numbers for it, by Apple's names."""
+    phased = apple.one("appStoreVersions/%s/appStoreVersionPhasedRelease" % id)
+    said = phased["attributes"] if phased else {}
+    numbers = ["%s %s" % (name, number(str(said[name]))) for name in ("currentDayNumber", "totalPauseDuration") if said.get(name) is not None]
+    return phased, word(said.get("phasedReleaseState")) if phased else "NONE", ", ".join(numbers) or "no day named"
+
+
 class Page:
     """The iPhone version that is looked at, and its one language."""
 
     def __init__(self, apple, wanted):
-        app = apple.call("GET", "apps/" + APP_ID)["data"]
-        if (app["id"], app["attributes"].get("bundleId")) != (APP_ID, BUNDLE_ID):
-            raise Stop("this is not our app")
-        rows, _ = apple.listed("apps/%s/appStoreVersions" % APP_ID)
-        rows = [v for v in rows if v["attributes"].get("platform") == PLATFORM]
-        rows.sort(key=lambda v: [int(n) for n in re.findall(r"\d+", v["attributes"].get("versionString") or "")])
+        rows = iphone_versions(apple)
         ours = [v for v in rows if v["attributes"].get("versionString") == wanted.version]
         self.versions, self.others = rows, [v for v in rows if v not in ours]
         if len(ours) > 1 or not rows:
@@ -601,7 +633,7 @@ class Page:
         self.subtitle_id = None  # look_at_name() finds it
 
     def on_sale(self):
-        return [v for v in self.versions if state_of(v) == "READY_FOR_DISTRIBUTION"]
+        return [v for v in self.versions if state_of(v) == ON_SALE]
 
 
 def look_at_version(_, wanted, page):
@@ -768,6 +800,17 @@ def look_at_release(apple, wanted, page):
             Line("release over 7 days", same(slow == "INACTIVE") if slow else "MISSING", slow, ALL if slow else (HAND_IN, RELEASE), not slow)]
 
 
+def look_at_slow_release(apple, _, page):
+    """How far the version on sale has come in its 7 days. This line holds up nothing, not even if it cannot be read."""
+    def line(version):
+        try:
+            found = slow_release(apple, apple.part(version)["id"])[1:]
+        except Exception as e:
+            found = NOT_READ, why(e)
+        return Line("slow release of %s, on sale" % number(version["attributes"].get("versionString")), *found)
+    return [line(version) for version in page.on_sale()[-1:]]
+
+
 def our_build(apple, wanted):
     """iPhone and Mac share build numbers, and Apple's filter is not trusted, so the platform is looked at here."""
     rows, included = apple.listed("builds", **{"filter[version]": wanted.build})
@@ -857,7 +900,8 @@ def look_at_countries(apple, *_):
     # Without a clear "no" a country counts as switched on.
     on = {code for code, a in codes.items() if a.get("available") is not False}
     selling = {code for code, a in codes.items() if {"AVAILABLE", "PROCESSING_TO_NOT_AVAILABLE"} & set(a.get("contentStatuses") or [])}
-    lines = [Line("countries", same(on == SOLD_IN), "switched on in %d, wanted are %d" % (len(on), len(SOLD_IN)))]
+    more = "" if on == SOLD_IN else ". Only %s can hold up a hand-in or a release, the others do not" % " and ".join(NOT_SOLD_IN)
+    lines = [Line("countries", same(on == SOLD_IN), "switched on in %d, wanted are %d%s" % (len(on), len(SOLD_IN), more))]
     for what, some in (("wanted, but switched off", SOLD_IN - on), ("switched on, but not wanted", on - SOLD_IN),
                        ("switched on, but not on sale by Apple's own state", on - selling),
                        ("switched off, but still on sale by Apple's own state", selling - on)):
@@ -898,7 +942,7 @@ def look_at_subscriptions(apple, *_):
 
 
 LOOKS = (("Version", look_at_version), ("Texts", look_at_texts), ("Name", look_at_name), ("Pictures", look_at_pictures),
-         ("How it is released", look_at_release), ("Build", look_at_build), ("For App Review", look_at_note),
+         ("How it is released", look_at_release), ("The slow release now", look_at_slow_release), ("Build", look_at_build), ("For App Review", look_at_note),
          ("Submissions to App Review", look_at_submissions), ("Countries", look_at_countries), ("Subscriptions", look_at_subscriptions))
 
 
@@ -930,6 +974,14 @@ def to_fill_in(lines):
     return [line.what for line in lines if line.filled_in and line.found not in line.good]
 
 
+def look_again(apple, wanted, page, step):
+    """Once more, right before the write that counts: everything that can hold up this step, now."""
+    now = Page(apple, wanted)
+    lines = [line for look_at in (look_at_version, look_at_texts, look_at_name, look_at_build, look_at_note, look_at_countries, look_at_pictures,
+                                  look_at_release, look_at_submissions) for line in look_at(apple, wanted, now)]
+    return held_up(lines, step) + ([] if now.id == page.id else ["Apple has another version of this number now"])
+
+
 def stop_if(reasons, what):
     if reasons:
         raise Stop("%s: %s" % (what, "; ".join(reasons)))
@@ -938,7 +990,7 @@ def stop_if(reasons, what):
 def plan(apple, wanted):
     _, lines = look(apple, wanted)
     stop_if([line.what for line in lines if line.found == UNREAD], "could not be read")
-    print("plan: everything else was read, nothing was changed.")
+    print("plan: everything else was read%s, nothing was changed." % "".join(", but not the " + line.what.split(",")[0] for line in lines if line.found == NOT_READ))
 
 
 # ── Filling in ───────────────────────────────────────────────────────────────
@@ -1126,7 +1178,7 @@ def upload(apple, library, p):
 
 def wait_for(open_ones, what):
     """Asks again for up to 5 minutes, until open_ones() gives none any more."""
-    for pause in [5] * 60 + [None]:
+    for pause in FIVE_MINUTES:
         some = open_ones()
         if not some or pause is None:
             break
@@ -1180,11 +1232,7 @@ def hand_in(apple, wanted):
     if not ours.inside:
         ours = apple.write("version %s in it" % wanted.version, holds_it, "POST", "reviewSubmissionItems", None,
                            {"reviewSubmission": ("reviewSubmissions", ours.id), "appStoreVersion": ("appStoreVersions", page.id)})
-    # Once more, right before the step that counts: everything that can hold up a hand-in, and nothing else in the submission.
-    now = Page(apple, wanted)
-    lines = [line for look_at in (look_at_version, look_at_texts, look_at_name, look_at_build, look_at_note, look_at_countries, look_at_pictures,
-                                  look_at_release, look_at_submissions) for line in look_at(apple, wanted, now)]
-    stop_if(held_up(lines, HAND_IN) + ([] if now.id == page.id and holds_it() else ["the submission does not hold this version alone"]), "not handed in")
+    stop_if(look_again(apple, wanted, page, HAND_IN) + ([] if holds_it() else ["the submission does not hold this version alone"]), "not handed in")
 
     def handed_in():
         return next((one.state for one in open_submissions(apple) if one.id == ours.id and one.state in WITH_APPLE), None)
@@ -1200,35 +1248,111 @@ def hand_in(apple, wanted):
     print("send: handed in to App Review.")
 
 
+# ── Releasing, and the 7 days after it ───────────────────────────────────────
+
+def release(apple, wanted):
+    page, lines = look(apple, wanted)
+    stop_if(held_up(lines, RELEASE), "not released")
+    stop_if(look_again(apple, wanted, page, RELEASE), "not released")
+    apple.writes = writes_of("release")
+    print("\nReleasing")
+
+    def state():
+        return next((state_of(v) for v in iphone_versions(apple) if v["id"] == page.id), "MISSING")
+
+    def released():
+        now = state()
+        return now in RELEASED and now
+    # Apple keeps no list of these requests, so the state of the version has to show it, and that may take a while.
+    now = apple.write("release of %s" % wanted.version, released, "POST", "appStoreVersionReleaseRequests", None,
+                      {"appStoreVersion": ("appStoreVersions", page.id)}, pauses=FIVE_MINUTES, tell=True)
+    for pause in FIVE_MINUTES:
+        _, slow, day = slow_release(apple, page.id)
+        if (now, slow) == (ON_SALE, "ACTIVE") or pause is None:
+            break
+        time.sleep(pause)
+        now = state()
+    print("\nApple's state now: version %s (%s) is %s, its slow release is %s, %s." % (wanted.version, wanted.build, now, slow, day))
+    if slow not in {ON_SALE: ("ACTIVE",), "PROCESSING_FOR_DISTRIBUTION": ("INACTIVE", "ACTIVE")}.get(now, ()):
+        raise Stop("the version is released, but not in its 7 days as wanted")
+    print("release: released. " + ("It is on sale, and its 7 days have begun." if now == ON_SALE else "It is not on sale yet, Apple is still at work. A plan later says when it is."))
+
+
+def change_slow_release(apple, mode, version, build):
+    """Pauses the slow release of the version on sale, or lets it go on. It has to be the version and the build that were named."""
+    def now():
+        rows = [v for v in iphone_versions(apple) if v["attributes"].get("versionString") == version]
+        if [state_of(v) for v in rows] != [ON_SALE]:
+            raise Stop("version %s is not the one on sale: %s" % (version, ", ".join(map(state_of, rows)) or "MISSING"))
+        built = apple.one("appStoreVersions/%s/build" % apple.part(rows[0])["id"])
+        if not built or built["attributes"].get("version") != build:
+            raise Stop("version %s is on sale with another build than %s" % (version, build))
+        return slow_release(apple, rows[0]["id"])
+
+    phased, state, day = now()
+    print("Slow release of %s (%s): %s, %s" % (version, build, state, day))
+    if state not in SLOW.values():
+        raise Stop("only a slow release that has begun and is not over can be paused or go on, and this one is %s" % state)
+    if state == SLOW[mode]:
+        print("%s: it is %s already. Nothing was sent." % (mode, state))
+        return
+    apple.writes = writes_of(mode)
+
+    def changed():
+        _, state, day = now()
+        return state == SLOW[mode] and day
+    day = apple.write("slow release " + SLOW[mode], changed, "PATCH", "appStoreVersionPhasedReleases/" + apple.mine(phased)["id"],
+                      {"phasedReleaseState": SLOW[mode]}, tell=True)
+    print("Slow release of %s (%s) now: %s, %s" % (version, build, SLOW[mode], day))
+    print("pause: the automatic updates are paused. Everybody can still load this version in the App Store." if mode == "pause" else "go-on: the automatic updates go on.")
+
+
 def run(args, sent):
     if not re.fullmatch(r"\d{1,3}\.\d{1,2}\.\d{1,2}", args.version) or not re.fullmatch(r"[1-9]\d{3,6}", args.build):
         raise Stop("--version must look like 1.4.42 and --build like 10443")
-    wanted = Wanted(WANTED, args.version, args.build)
-    print("page.json: %s (%s), sha256 %s" % (wanted.version, wanted.build, wanted.sum))
+    if args.mode == "pause":  # the brake: neither a file of this repository nor a run before it may hold it up
+        return change_slow_release(Apple(token_source(), sent), args.mode, args.version, args.build)
+    wanted = Wanted(WANTED)
+    # The version on sale can still be in its 7 days when page.json is for the next one already.
+    if args.mode != "go-on" and (wanted.version, wanted.build) != (args.version, args.build):
+        raise Stop("page.json is for %s (%s), not for the version and the build that were named" % (number(wanted.version), number(wanted.build)))
+    print("page.json: %s (%s), sha256 %s" % (number(wanted.version), number(wanted.build), wanted.sum))
     note = os.environ.pop("ASC_REVIEW_NOTE", "")  # out of the environment, which other programs would inherit
-    if args.mode in ("fill", "send"):
+    if args.mode in ("fill", "send", "release", "go-on"):
         if args.page != wanted.sum[:12]:
             raise Stop("--page has to be the first 12 characters of the sha256 of page.json")
         files = Files(wanted, note) if args.mode == "fill" else None
         sent_before = run_before(args.mode, wanted)
         apple = Apple(token_source(), sent)
-        fill(apple, wanted, files, sent_before) if args.mode == "fill" else hand_in(apple, wanted)
+        if args.mode == "fill":
+            fill(apple, wanted, files, sent_before)
+        elif args.mode == "send":
+            hand_in(apple, wanted)
+        elif args.mode == "release":
+            release(apple, wanted)
+        else:
+            change_slow_release(apple, args.mode, args.version, args.build)
     if args.mode == "plan":
         plan(Apple(token_source(), sent), wanted)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Compares the iPhone app's App Store page with our files, fills it in, and hands the version in.")
-    parser.add_argument("--mode", required=True, choices=["plan", "fill", "send", "checksum"])
+    parser = argparse.ArgumentParser(description="Compares the iPhone app's App Store page with our files, fills it in, hands the version in, and releases it.")
+    parser.add_argument("--mode", required=True, choices=["plan", "fill", "send", "release", "pause", "go-on", "checksum"])
     parser.add_argument("--version", required=True)
     parser.add_argument("--build", required=True)
-    parser.add_argument("--page", default="", help="fill and send: the first 12 characters of the sha256 of page.json")
-    sent = []
+    parser.add_argument("--page", default="", help="for all that write but pause: the first 12 characters of the sha256 of page.json")
+    args, sent = parser.parse_args(argv), []
     try:
-        run(parser.parse_args(argv), sent)
+        run(args, sent)
         return 0
     except Exception as e:  # a traceback could carry a line of the page into the public log
-        print("::error::%s. %s" % (why(e), "Writes sent before this: %d. Start plan next, nothing else" % len(sent) if sent else "Nothing was changed"))
+        after = "Writes sent before this: %d%s" % (len(sent), ", the request to release" if args.mode == "release" else "") if sent else "Nothing was changed"
+        if args.mode == "pause":
+            after += ". Start pause again, it reads first what is there. If that is red, too, pause by hand in App Store Connect"
+        elif sent:
+            after += ". Start plan next, nothing else"
+        print("::error::%s. %s" % (why(e), after))
         return 1
 
 
