@@ -225,7 +225,8 @@ final class KeptNumberTests: XCTestCase {
     }
 
     /// Both ways a 401 ends the session. The number is stored before the sign-out takes it, and
-    /// once more after it. A second 401 finds no session and changes nothing.
+    /// once more after it. A second 401 finds no session and changes nothing. A 401 that may come
+    /// from a lost answer of ours keeps it too, also during a deletion.
     func testA401AfterTheLastDayKeepsTheNumber() throws {
         let auth = try code("iosApp/ViewModels/AuthViewModel.swift")
         let first = try member("func logoutIfUnauthorized(_ error: Error) -> Bool {", in: auth)
@@ -235,8 +236,13 @@ final class KeptNumberTests: XCTestCase {
         XCTAssertEqual(count("keepingExpiredNumber {", in: auth), 2)
         let keeping = try member("private func keepingExpiredNumber(_ signOut: () -> Void) {", in: auth)
         assertInOrder(["let ranOut = !isDeleting && storedSignIn(at: Date().addingTimeInterval(86_400)) == .ranOut",
-                       "if ranOut { keptNumber = KeptNumber.keep(in: keychain) } signOut()",
-                       "if ranOut, let keptNumber { KeptNumber.put(keptNumber, in: keychain) } }"], in: keeping)
+                       "keepingNumber(if: ranOut || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut) }"],
+                      in: keeping)
+        let keeps = try member("private func keepingNumber(if stays: Bool, _ signOut: () -> Void) {", in: auth)
+        assertInOrder(["{ if stays { keptNumber = KeptNumber.keep(in: keychain) } signOut()",
+                       "if stays, let keptNumber { KeptNumber.put(keptNumber, in: keychain) } }"], in: keeps)
+        // And the sign-out after a deletion that may have gone through.
+        XCTAssertEqual(count("keepingNumber(if: true) { completeLocalLogout() }", in: auth), 1)
         let stored = try member("private func storedSignIn(at moment: Date = Date()) -> StoredSignIn {", in: auth)
         XCTAssertTrue(stored.contains("StoredSignIn.of(access: keychain.hostLookup(.accessToken), refresh: keychain.hostLookup(.refreshToken), refreshIsSpent: keychain.storedRefreshTokenIsSpent, now: moment)"))
     }

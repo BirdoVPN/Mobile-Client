@@ -132,8 +132,9 @@ final class AuthViewModel: ObservableObject {
     /// A-L24: the account was minted but its session could not be written to
     /// the keychain (even after one retry). The save-your-ID step shows a note.
     @Published private(set) var createdIdNotStored = false
-    /// The number of the last anonymous account, whose sign-in ran out. The
-    /// sheet offers it, and nothing makes a new account by itself meanwhile.
+    /// The number of the last anonymous account, whose sign-in ran out, or
+    /// ended while it is not known whether the account did. The sheet offers
+    /// it, and nothing makes a new account by itself meanwhile.
     @Published private(set) var keptNumber: String?
     /// "Use another number": the sheet shows the empty field instead.
     @Published var usesAnotherNumber = false
@@ -420,6 +421,9 @@ final class AuthViewModel: ObservableObject {
                 // path. Not `logoutIfUnauthorized`: signing out from inside
                 // this dialog would wipe an anonymous account's number without
                 // the sign-out confirmation's "save your number" warning.
+                // After a deletion that may have gone through it does sign out,
+                // and keeps the number.
+                if signsOutInDoubt(session) { return }
                 deleteHoldError = DeletionStepUpFailure.sessionEnded.userMessage
             } catch {
                 // Not `logoutIfUnauthorized`: a 401 here is the password check
@@ -427,7 +431,7 @@ final class AuthViewModel: ObservableObject {
                 if Self.httpStatus(of: error) == 401 {
                     deleteError = "Incorrect password"
                 } else {
-                    deleteHoldError = Self.mapHoldError(error)
+                    deleteHoldError = DeletionCopy.said(Self.mapHoldError(error), mayBeErased: session.mayBeErased)
                     // The answer may have been lost on the way: the banner tells.
                     await reloadPendingDeletion()
                 }
@@ -1576,13 +1580,19 @@ final class AuthViewModel: ObservableObject {
 
     /// A sign-out that a 401 asks for. The account number stays when the day of
     /// the refresh token is over, as at a start of the app; one day before it
-    /// counts too, because the server's clock decides.
+    /// counts too, because the server's clock decides. It stays as well when
+    /// the 401 may come from a lost answer (`APIClient.endedInDoubt`), also
+    /// during a deletion: once that is confirmed, the number goes.
     private func keepingExpiredNumber(_ signOut: () -> Void) {
         let ranOut = !isDeleting && storedSignIn(at: Date().addingTimeInterval(86_400)) == .ranOut
-        if ranOut { keptNumber = KeptNumber.keep(in: keychain) }
+        keepingNumber(if: ranOut || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut)
+    }
+
+    private func keepingNumber(if stays: Bool, _ signOut: () -> Void) {
+        if stays { keptNumber = KeptNumber.keep(in: keychain) }
         signOut()
         // Once more: what the keychain refused is gone with the sign-out.
-        if ranOut, let keptNumber { KeptNumber.put(keptNumber, in: keychain) }
+        if stays, let keptNumber { KeptNumber.put(keptNumber, in: keychain) }
     }
 
     /// MR-3300, MR-3357: what to say about the sign-out a 401 asks for. Read
@@ -1708,6 +1718,29 @@ final class AuthViewModel: ObservableObject {
         } else {
             // The server's own reason, if it named one, stays in front.
             signedOutNotice = [signedOutNotice, DeletionSessionCopy.notDeleted].compactMap { $0 }.joined(separator: " ")
+        }
+    }
+
+    /// The server has refused the sign-in of `session`. After a deletion that
+    /// may have gone through, that refusal can be its work: the app signs out,
+    /// as after any session the server has ended, and says that it does not know.
+    /// - Returns: false, and nothing is changed, when no deletion may have.
+    private func signsOutInDoubt(_ session: DeletionSession) -> Bool {
+        guard session.mayBeErased, session.turnedAway,
+              api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return false }
+        signOutInDoubt(session)
+        return true
+    }
+
+    /// Whether the account is gone is not known, and the session is over. The
+    /// account number stays: it is the only way back if the account is there.
+    private func signOutInDoubt(_ session: DeletionSession) {
+        guard session.nobodySignedInSince else { return }
+        if session.isCurrent { keepingNumber(if: true) { completeLocalLogout() } }
+        if isPresentingSignIn {
+            error = DeletionCopy.signedOutInDoubt
+        } else {
+            signedOutNotice = DeletionCopy.signedOutInDoubt
         }
     }
 
@@ -1876,8 +1909,9 @@ final class AuthViewModel: ObservableObject {
                     if let failure = error as? DeletionStepUpFailure, deletionApple.offerAppleAgain(after: failure) {
                         deleteNotice = nil
                         self.deleteError = DeletionAppleCopy.appleNeeded
-                    } else {
-                        self.deleteError = Self.mapDeleteError(error)
+                    } else if (error as? DeletionStepUpFailure) != .sessionEnded || !signsOutInDoubt(session) {
+                        self.deleteError = DeletionCopy.said(Self.mapDeleteError(error),
+                                                             mayBeErased: session.mayBeErased)
                     }
                 }
             }
@@ -1966,7 +2000,8 @@ final class AuthViewModel: ObservableObject {
             guard DeletionAppleFlow.mayFallBackWithoutNonce(after: error, enforced: enforced) else {
                 deletionApple.reset()
                 deleteNotice = nil
-                deleteError = Self.mapAppleNonceError(error)
+                if Self.refusesTheSession(error), signsOutInDoubt(session) { return false }
+                deleteError = DeletionCopy.said(Self.mapAppleNonceError(error), mayBeErased: session.mayBeErased)
                 return false
             }
             outcome = await DeletionAppleFlow.runWithoutNonce(
@@ -1996,6 +2031,13 @@ final class AuthViewModel: ObservableObject {
         if case APIError.unauthorized = error { return DeletionAppleNonceFailure.signInAgain.userMessage }
         if error is URLError { return "Unable to reach server. Check your connection. Nothing was deleted." }
         return DeletionAppleNonceFailure.unavailable.userMessage
+    }
+
+    /// Whether the nonce was refused with the session: the renewal was refused,
+    /// or the guard refused again after one.
+    private static func refusesTheSession(_ error: Error) -> Bool {
+        if case APIError.unauthorized = error { return true }
+        return (error as? DeletionAppleNonceFailure) == .signInAgain
     }
 
     /// The server confirmed the erasure: NOW the device identity is replaced
@@ -2051,14 +2093,17 @@ final class AuthViewModel: ObservableObject {
         // out to still exist, the user reconnects; the message says so.
         let tunnelWasUp = tearDownTunnel()
         let probe = await probeAccountAfterLostDeletionAnswer(in: session)
-        guard probe == .gone || session.isCurrent else { return }
+        guard probe == .gone || probe == .signedOutInDoubt || session.isCurrent else { return }
         switch probe {
         case .gone:
             // The answer carrying the still-billing list was lost; the
             // preflight the dialog fetched names the same subscriptions.
             finishConfirmedDeletion(of: session, stillBilling: deletionPreflight?.stillBilling ?? [],
                                     tearDownTunnel: { false })
+        case .signedOutInDoubt:
+            signOutInDoubt(session)
         case .stillExists:
+            session.accountStillExists()
             deleteError = tunnelWasUp
                 ? "Your account was not deleted: the connection dropped before Birdo answered. The VPN was disconnected so the app could check. Please try again."
                 : "Your account was not deleted: the connection dropped before Birdo answered. Please try again."
@@ -2069,32 +2114,30 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
-    private enum DeletionProbe { case gone, stillExists, unknown }
-
     /// Ask `GET /auth/me` whether the account survived. The erasure ends every
     /// session server-side, so a definitive 401 (after APIClient's refresh
-    /// attempt also fails) means deleted; a profile means it was not.
+    /// attempt also fails) means deleted; a profile means it was not. When to
+    /// ask, and what the answers mean together, is `DeletionCheck`.
     ///
     /// Another call can meet that 401 first and sign the app out. The question
     /// then finds no sign-in to renew, which is the same 401. After a sign-out
     /// that somebody tapped nothing is renewed (`RefreshCoordinator.beginSignOut`):
     /// that is no 401, and the outcome stays unknown. Not asked once somebody
     /// has signed in: a later session's profile says nothing here.
-    private func probeAccountAfterLostDeletionAnswer(in session: DeletionSession) async -> DeletionProbe {
-        for attempt in 0..<3 {
-            // Give the tunnel teardown time to land before asking.
-            try? await Task.sleep(for: .seconds(attempt == 0 ? 2 : 3))
-            guard session.nobodySignedInSince else { return .unknown }
-            do {
-                _ = try await api.fetchProfile()
-                return .stillExists
-            } catch APIError.unauthorized {
-                return .gone
-            } catch {
-                continue
+    private func probeAccountAfterLostDeletionAnswer(in session: DeletionSession) async -> DeletionCheck.Outcome {
+        await DeletionCheck.run(
+            pause: { try? await Task.sleep(for: .seconds($0)) },
+            mayAsk: { session.nobodySignedInSince },
+            ask: {
+                do {
+                    _ = try await self.api.fetchProfile()
+                    return .account
+                } catch APIError.unauthorized {
+                    let inDoubt = self.api.endedInDoubt(storedRefreshToken: self.keychain.refreshToken)
+                    return .signInRefused(inDoubt: inDoubt)
+                }
             }
-        }
-        return .unknown
+        )
     }
 
     // MARK: - Shared Completion

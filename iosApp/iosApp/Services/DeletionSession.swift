@@ -52,6 +52,11 @@ final class DeletionSession {
     /// may have done its work with the answer lost. Then it never says that
     /// nothing was deleted.
     private var mayHaveCounted: Bool
+    /// Whether the account may be gone: a deletion of this session went out,
+    /// what came back does not say what it did, and nothing has shown the
+    /// account since. (A hold that was filed deletes nothing yet.) Then nobody
+    /// says that nothing was deleted, and a refused sign-in can be its work.
+    private(set) var mayBeErased: Bool
 
     private enum LastRequest {
         /// None went out, or the server turned it away unread.
@@ -71,6 +76,7 @@ final class DeletionSession {
         self.now = now
         countWithoutSignIn = epoch
         mayHaveCounted = earlier.map { $0.epoch == epoch && $0.mayHaveCounted } ?? false
+        mayBeErased = earlier.map { $0.epoch == epoch && $0.mayBeErased } ?? false
     }
 
     // MARK: Whose the device is
@@ -117,6 +123,9 @@ final class DeletionSession {
             try check()
         } else if DeletionCopy.nothingWasDeleted(status: status) {
             lastRequest = .refused
+            // These come from behind the sign-in check, so there is an account.
+            // A 403, a 429 or a 503 can come from in front of it.
+            if [400, 401, 409, 422].contains(status) { mayBeErased = false }
         }
     }
 
@@ -153,10 +162,20 @@ final class DeletionSession {
             case .open where isCurrent && Self.neverLeft(error): break
             case .refused, .open: mayHaveCounted = true
             }
+            if isErasure, lastRequest == .open, !Self.neverLeft(error), !(error is DeletionHoldRefusal) {
+                mayBeErased = true
+            }
             try check()
             throw error
         }
     }
+
+    /// Nobody has read the last request, if there was one: a refused sign-in
+    /// is all that came back.
+    var turnedAway: Bool { lastRequest == .didNothing }
+
+    /// The account was looked for, and it is there.
+    func accountStillExists() { mayBeErased = false }
 
     /// An error of the transport that proves that nothing was sent.
     private static func neverLeft(_ error: any Error) -> Bool {

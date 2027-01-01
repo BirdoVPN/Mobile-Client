@@ -408,6 +408,10 @@ targets:
       # session's sign-in or none, and only there an answer counts.
       # Foundation-only, pinned by DeletionSessionTests.
       - path: iosApp/Services/DeletionSession.swift
+      # The check after a deletion whose answer was lost: when to ask for the
+      # account, and what the answers mean together. Foundation-only, pinned by
+      # DeletionCheckTests.
+      - path: iosApp/Services/DeletionCheck.swift
       # A-M38: the scaled typography tokens and their modifier. SwiftUI-only
       # (no app types), pinned by DynamicTypeTests at .large and at the
       # accessibility sizes.

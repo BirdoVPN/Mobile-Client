@@ -867,12 +867,11 @@ final class DeletionSessionTests: XCTestCase {
         let lost = member("private func resolveUnknownDeletionOutcome(in session: DeletionSession,", in: auth)
         XCTAssertTrue(lost.contains(
             "await probeAccountAfterLostDeletionAnswer(in: session) "
-                + "guard probe == .gone || session.isCurrent else { return } switch probe { "
+                + "guard probe == .gone || probe == .signedOutInDoubt || session.isCurrent else { return } switch probe { "
                 + "case .gone: finishConfirmedDeletion(of: session,"), lost)
         XCTAssertEqual(count("await ", in: lost), 1, "a new wait needs its own question after it")
         let probe = member("private func probeAccountAfterLostDeletionAnswer(in session: DeletionSession)", in: auth)
-        XCTAssertTrue(probe.contains(
-            "guard session.nobodySignedInSince else { return .unknown } do { _ = try await api.fetchProfile()"), probe)
+        XCTAssertTrue(probe.contains("mayAsk: { session.nobodySignedInSince }"), probe)
     }
 
     /// Where the sentence is shown: on the sign-in sheet when that is up, else
@@ -970,9 +969,10 @@ final class DeletionSessionTests: XCTestCase {
         let request = member("private func performRequestAnswer(", in: client)
         XCTAssertEqual(count("= try await accessToken(begunIn: begunIn) {", in: request), 2)
         XCTAssertFalse(request.contains("keychain.accessToken"), "a request reads the token past the session")
-        for (answer, next) in [("http", "let isStructuredRefusal"), ("retryHttp", "guard (200...299)")] {
+        for (answer, turnedAway, next) in [("http", "turnedAway", "let isStructuredRefusal"),
+                                           ("retryHttp", "turnedAwayAgain", "guard (200...299)")] {
             XCTAssertTrue(request.contains("try await begunIn?.answered(\(answer).statusCode, "
-                                             + "turnedAway: \(answer).statusCode == 401) \(next)"),
+                                             + "turnedAway: \(turnedAway)) \(next)"),
                           "a later session's sign-in is renewed for this request")
         }
         let token = member("private func accessToken(begunIn: DeletionSession?) async throws -> String? {", in: client)

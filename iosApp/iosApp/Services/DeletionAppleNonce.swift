@@ -407,6 +407,10 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
     /// Or (review of #695, L1) the renewal returned and the guard refused the
     /// resend again. The session has ended; no password was checked.
     case sessionEnded
+    /// The guard's 401 again, and the renewal it asks for got no answer. That
+    /// is the renewal's answer lost, not the deletion's: nothing is checked and
+    /// no tunnel is taken down for it (`AccountDeletion.route`).
+    case renewalUnanswered
 
     static func classify(_ answer: DeletionHTTPAnswer) -> DeletionStepUpFailure? {
         switch answer.status {
@@ -433,6 +437,8 @@ enum DeletionStepUpFailure: Error, Equatable, Sendable {
                 : "We could not confirm that it is you. Nothing was deleted."
         case .sessionEnded:
             return "Nothing was deleted: your session has ended. Sign out, sign in again, then delete your account."
+        case .renewalUnanswered:
+            return DeletionCopy.unreachable
         }
     }
 }
@@ -503,7 +509,8 @@ protocol DeletionTransport: Sendable {
     func sendDeletionRequest(_ request: URLRequest) async throws -> DeletionHTTPAnswer
     /// Renew the session's access token, as every other call does on a 401.
     /// Throws `DeletionStepUpFailure.sessionEnded` when the server refused
-    /// the renewal (review of #688, D4).
+    /// the renewal (review of #688, D4), and the transport's error when it got
+    /// no answer.
     func renewSessionForDeletion() async throws
 }
 
@@ -577,7 +584,11 @@ enum DeletionSend {
         guard mayResendAfterRenewal(body) else {
             throw DeletionStepUpFailure.sessionExpired
         }
-        try await transport.renewSessionForDeletion()
+        do {
+            try await transport.renewSessionForDeletion()
+        } catch is URLError {
+            throw DeletionStepUpFailure.renewalUnanswered
+        }
         // The renewal also returns normally when another session was stored
         // meanwhile: asked again here, with the reading of the token.
         let renewed = try await session.accessToken { transport.accessTokenStoredNow() }

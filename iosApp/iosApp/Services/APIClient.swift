@@ -588,6 +588,9 @@ final class APIClient: @unchecked Sendable {
                 body: body,
                 authenticated: true,
                 refreshOn401: true,
+                // Only the guard's 401 renews and sends again, as for the
+                // deletion (`DeletionSend`): a wrong password is checked once.
+                onlyOnTheGuards401: true,
                 // The proof refusals, a 409 naming the hold (an answer, not
                 // filed by this request: `DeletionHoldNamed`), then the hold's
                 // own 409 / 429 / 503. Pinned by HeldDeletionOriginTests.
@@ -1264,6 +1267,9 @@ final class APIClient: @unchecked Sendable {
             }
             await refreshActor.reset()
         case .dead:
+            // The renewal before this one got no verdict, so this token may be
+            // the one it used up.
+            let afterAnOpenRenewal = await refreshActor.holdOff.retryOwed
             await refreshActor.reset()
             // MR-2581 (I5 of the #653 review): a 401 ends only the session it
             // answered, as on Android. A sign-out may have landed while this
@@ -1278,7 +1284,7 @@ final class APIClient: @unchecked Sendable {
                   keychain.refreshToken == refresh else {
                 return
             }
-            deadRefreshToken.record(refresh)
+            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal)
             endedSessionReason.record(SignedOutReason.named(in: data))
             throw APIError.unauthorized
         case .refused:
@@ -1379,6 +1385,13 @@ final class APIClient: @unchecked Sendable {
     /// the refresh token that got the 401 (`DeadRefreshToken`).
     func mayEndStoredSession(storedRefreshToken: String?) -> Bool {
         deadRefreshToken.mayEndSession(stored: storedRefreshToken)
+    }
+
+    /// Whether the 401 that ended the session may come from a renewal whose
+    /// answer was lost, and so says nothing about the account
+    /// (`DeadRefreshToken`).
+    func endedInDoubt(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.endedInDoubt(stored: storedRefreshToken)
     }
 
     /// MR-3300: why the server ended the last session, once
@@ -1556,6 +1569,10 @@ final class APIClient: @unchecked Sendable {
         /// Refresh-and-retry there wastes a token rotation and replaces the
         /// backend's own explanation with a bogus "Session expired".
         refreshOn401: Bool = true,
+        /// With `refreshOn401`: renew for the JWT guard's own 401 only
+        /// (`DeletionWire.isGuardRefusal`). Any other 401 is the endpoint's
+        /// answer, and the same request again would be refused, and counted, again.
+        onlyOnTheGuards401: Bool = false,
         /// Opt IN to `APIError.serverRefusal`, which carries the backend's
         /// `details.code`/`details.reason` alongside the message.
         ///
@@ -1602,7 +1619,8 @@ final class APIClient: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
-        try await begunIn?.answered(http.statusCode, turnedAway: http.statusCode == 401)
+        let turnedAway = Self.asksForARenewal(http.statusCode, data, onlyOnTheGuards401: onlyOnTheGuards401)
+        try await begunIn?.answered(http.statusCode, turnedAway: turnedAway)
 
         // A 401 that carries a structured `details.code` is the ENDPOINT'S OWN
         // refusal, never an expired access token, and must not be laundered
@@ -1629,7 +1647,7 @@ final class APIClient: @unchecked Sendable {
 
         // Handle 401 — refresh once, then retry. Concurrent 401s coalesce
         // through `refreshActor` so we never refresh twice in parallel.
-        if http.statusCode == 401 && authenticated && refreshOn401 && !isStructuredRefusal {
+        if turnedAway && authenticated && refreshOn401 && !isStructuredRefusal {
             do {
                 try await refreshActor.refresh { [weak self] in
                     try await self?.refreshTokens()
@@ -1656,7 +1674,9 @@ final class APIClient: @unchecked Sendable {
             guard let retryHttp = retryResponse as? HTTPURLResponse else {
                 throw APIError.invalidResponse
             }
-            try await begunIn?.answered(retryHttp.statusCode, turnedAway: retryHttp.statusCode == 401)
+            let turnedAwayAgain = Self.asksForARenewal(retryHttp.statusCode, retryData,
+                                                       onlyOnTheGuards401: onlyOnTheGuards401)
+            try await begunIn?.answered(retryHttp.statusCode, turnedAway: turnedAwayAgain)
             guard (200...299).contains(retryHttp.statusCode) else {
                 if let refused = refusal?(retryHttp.statusCode, retryData) { throw refused }
                 if let refused = refusalWithRetryAfter?(retryHttp.statusCode, retryData,
@@ -1686,6 +1706,14 @@ final class APIClient: @unchecked Sendable {
             throw Self.error(status: http.statusCode, body: data, structured: structuredErrors)
         }
         return (data, http.statusCode)
+    }
+
+    /// Whether an answer asks for a renewal of the session: a 401, and where the
+    /// endpoint has refusals of its own under that status, the guard's alone.
+    private static func asksForARenewal(_ status: Int, _ body: Data, onlyOnTheGuards401: Bool) -> Bool {
+        guard status == 401 else { return false }
+        return !onlyOnTheGuards401
+            || DeletionWire.isGuardRefusal(DeletionHTTPAnswer(status: status, body: body, retryAfter: nil))
     }
 
     /// The access token stored now. For a request of a deletion or of a hold
