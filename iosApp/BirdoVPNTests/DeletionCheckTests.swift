@@ -124,7 +124,7 @@ final class DeletionCheckTests: XCTestCase {
             }
             dead.record(token, afterAnOpenRenewal: hold.retryOwed)
             hold.reset()
-            return .signInRefused(inDoubt: dead.endedInDoubt(stored: token))
+            return .signInRefused(inDoubt: !dead.mayMeanErased(stored: token))
         }
     }
 
@@ -134,6 +134,118 @@ final class DeletionCheckTests: XCTestCase {
         let outcome = await DeletionCheck.run(pause: { _ in }, mayAsk: { true }, ask: { try signIn.ask() })
         XCTAssertEqual(outcome, .signedOutInDoubt)
         XCTAssertEqual(signIn.asked, 2)
+    }
+
+    // MARK: - Which 401 can be the erasure
+
+    /// The check after one 401. `stored` is the refresh token on file by then,
+    /// `before` what the renewals have left in the record.
+    private func check(stored: String?, after before: (DeadRefreshToken) -> Void) async -> DeletionCheck.Outcome {
+        let dead = DeadRefreshToken()
+        before(dead)
+        let inDoubt = !dead.mayMeanErased(stored: stored)
+        return await DeletionCheck.run(pause: { _ in }, mayAsk: { true }, ask: { .signInRefused(inDoubt: inDoubt) })
+    }
+
+    private func refusal(_ code: String) -> Data {
+        Data(#"{"statusCode":401,"error":"\#(code)","message":"Unauthorized"}"#.utf8)
+    }
+
+    /// The true case: the server refuses the token on file. It names nothing,
+    /// or that the account was deleted.
+    func testTheRefusalOfTheTokenOnFileIsTheErasure() async {
+        for body in [Data(), refusal("UNAUTHORIZED"), refusal("signed_out_account_deleted")] {
+            let outcome = await check(stored: "on file") {
+                $0.record("on file", namesAnotherReason: SignedOutReason.namesAnotherReason(in: body))
+            }
+            XCTAssertEqual(outcome, .gone, String(decoding: body, as: UTF8.self))
+        }
+    }
+
+    /// No token on file: nothing was presented, so the server has refused nothing.
+    func testNoTokenOnFileIsNotTheErasure() async {
+        let outcome = await check(stored: nil) { _ in }
+        XCTAssertEqual(outcome, .signedOutInDoubt)
+    }
+
+    /// A renewal that worked, and its pair could not be stored: nothing is on
+    /// file. The record can still hold the token of an earlier session.
+    func testAPairThatCouldNotBeStoredIsNotTheErasure() async {
+        let outcome = await check(stored: nil) { $0.record("an earlier session's") }
+        XCTAssertEqual(outcome, .signedOutInDoubt)
+    }
+
+    /// The renewal worked, and the question was refused all the same.
+    func testA401AfterARenewalThatWorkedIsNotTheErasure() async {
+        let forgotten = await check(stored: "renewed") { dead in
+            dead.record("on file")
+            dead.forget()
+        }
+        XCTAssertEqual(forgotten, .signedOutInDoubt)
+        let another = await check(stored: "renewed") { $0.record("on file") }
+        XCTAssertEqual(another, .signedOutInDoubt)
+    }
+
+    /// The 401 says why the session ended, and the account is still there. That
+    /// holds for a reason this build does not know, and only for that token.
+    func testAnotherReasonIsNotTheErasure() async {
+        let codes = SignedOutReason.allCases.map(\.rawValue)
+            + ["signed_out_removed", "signed_out_account_suspended", "signed_out_by_moon_phase"]
+        for code in codes {
+            let outcome = await check(stored: "on file") {
+                $0.record("on file", namesAnotherReason: SignedOutReason.namesAnotherReason(in: self.refusal(code)))
+            }
+            XCTAssertEqual(outcome, .signedOutInDoubt, code)
+        }
+        let again = await check(stored: "on file") { dead in
+            dead.record("on file", namesAnotherReason: true)
+            dead.record("on file")
+        }
+        XCTAssertEqual(again, .signedOutInDoubt)
+        let next = await check(stored: "on file") { dead in
+            dead.record("before", namesAnotherReason: true)
+            dead.record("on file")
+        }
+        XCTAssertEqual(next, .gone)
+        for body in [nil, Data(), Data("{}".utf8), Data(#"{"error":401}"#.utf8)] {
+            XCTAssertFalse(SignedOutReason.namesAnotherReason(in: body))
+        }
+    }
+
+    /// `AuthViewModel.sessionEpoch`.
+    @MainActor
+    private final class Epoch {
+        var now: UInt64 = 1
+    }
+
+    /// Another call met the 401 first and signed the app out. The deletion's
+    /// session knows of it; a later session's 401 is not told to it.
+    func testA401ThatAnotherCallHasMetIsKept() {
+        let count = Epoch()
+        let session = DeletionSession(epoch: 1, now: { count.now })
+        XCTAssertFalse(session.signInWasRefused)
+        session.signInRefused()
+        count.now = 2
+        session.signedOut()
+        XCTAssertTrue(session.signInWasRefused && session.nobodySignedInSince)
+
+        let earlier = DeletionSession(epoch: 1, now: { count.now })
+        earlier.signInRefused()
+        XCTAssertFalse(earlier.signInWasRefused)
+    }
+
+    /// Where the 401 is recorded, and where a sign-out during a deletion asks.
+    func testTheReasonOfThe401IsRecorded() throws {
+        let client = try code("iosApp/Services/APIClient.swift")
+        let refresh = try member("private func refreshTokens() async throws {", in: client)
+        XCTAssertTrue(refresh.contains("deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal, "
+            + "namesAnotherReason: SignedOutReason.namesAnotherReason(in: data))"), refresh)
+        XCTAssertEqual(count("deadRefreshToken.record(", in: client), 1)
+        let asks = try member("func mayMeanErased(storedRefreshToken: String?) -> Bool {", in: client)
+        XCTAssertTrue(asks.contains("{ deadRefreshToken.mayMeanErased(stored: storedRefreshToken) }"), asks)
+        let auth = try code("iosApp/ViewModels/AuthViewModel.swift")
+        let keeping = try member("private func keepingExpiredNumber(_ signOut: () -> Void) {", in: auth)
+        XCTAssertTrue(keeping.contains("if isDeleting, !isNotErased { deletionSession?.signInRefused() } keepingNumber("), keeping)
     }
 
     // MARK: - The renewal inside the deletion
@@ -360,8 +472,9 @@ final class DeletionCheckTests: XCTestCase {
         XCTAssertTrue(probe.contains("await DeletionCheck.run( pause: { try? await Task.sleep(for: .seconds($0)) }, "
             + "mayAsk: { session.nobodySignedInSince }, "
             + "ask: { do { _ = try await self.api.fetchProfile() return .account } catch APIError.unauthorized { "
-            + "let inDoubt = self.api.endedInDoubt(storedRefreshToken: self.keychain.refreshToken) "
-            + "return .signInRefused(inDoubt: inDoubt) } } )"), probe)
+            + "let mayMeanErased = session.signInWasRefused "
+            + "|| self.api.mayMeanErased(storedRefreshToken: self.keychain.refreshToken) "
+            + "return .signInRefused(inDoubt: !mayMeanErased) } } )"), probe)
         let lost = try member("private func resolveUnknownDeletionOutcome(in session: DeletionSession,", in: auth)
         XCTAssertTrue(lost.contains("case .signedOutInDoubt: signOutInDoubt(session) "
             + "case .stillExists: session.accountStillExists() deleteError ="), lost)

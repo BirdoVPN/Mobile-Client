@@ -1581,11 +1581,14 @@ final class AuthViewModel: ObservableObject {
     /// A sign-out that a 401 asks for. The account number stays when the day of
     /// the refresh token is over, as at a start of the app; one day before it
     /// counts too, because the server's clock decides. It stays as well when
-    /// the 401 may come from a lost answer (`APIClient.endedInDoubt`), also
-    /// during a deletion: once that is confirmed, the number goes.
+    /// the 401 may come from a lost answer (`APIClient.endedInDoubt`), and
+    /// during a deletion at every 401 that cannot be its work
+    /// (`APIClient.mayMeanErased`): once that is confirmed, the number goes.
     private func keepingExpiredNumber(_ signOut: () -> Void) {
         let ranOut = !isDeleting && storedSignIn(at: Date().addingTimeInterval(86_400)) == .ranOut
-        keepingNumber(if: ranOut || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut)
+        let isNotErased = isDeleting && !api.mayMeanErased(storedRefreshToken: keychain.refreshToken)
+        if isDeleting, !isNotErased { deletionSession?.signInRefused() }
+        keepingNumber(if: ranOut || isNotErased || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut)
     }
 
     private func keepingNumber(if stays: Bool, _ signOut: () -> Void) {
@@ -2115,12 +2118,14 @@ final class AuthViewModel: ObservableObject {
     }
 
     /// Ask `GET /auth/me` whether the account survived. The erasure ends every
-    /// session server-side, so a definitive 401 (after APIClient's refresh
-    /// attempt also fails) means deleted; a profile means it was not. When to
-    /// ask, and what the answers mean together, is `DeletionCheck`.
+    /// session server-side, so it is gone when the server refuses the refresh
+    /// token on file and names no other reason (`APIClient.mayMeanErased`); a
+    /// profile means it is not. Any other 401 leaves it open, and the number
+    /// stays. When to ask, and what the answers mean together, is `DeletionCheck`.
     ///
     /// Another call can meet that 401 first and sign the app out. The question
-    /// then finds no sign-in to renew, which is the same 401. After a sign-out
+    /// then finds no sign-in to renew, and the deletion's session knows of the
+    /// 401 (`DeletionSession.signInWasRefused`). After a sign-out
     /// that somebody tapped nothing is renewed (`RefreshCoordinator.beginSignOut`):
     /// that is no 401, and the outcome stays unknown. Not asked once somebody
     /// has signed in: a later session's profile says nothing here.
@@ -2133,8 +2138,9 @@ final class AuthViewModel: ObservableObject {
                     _ = try await self.api.fetchProfile()
                     return .account
                 } catch APIError.unauthorized {
-                    let inDoubt = self.api.endedInDoubt(storedRefreshToken: self.keychain.refreshToken)
-                    return .signInRefused(inDoubt: inDoubt)
+                    let mayMeanErased = session.signInWasRefused
+                        || self.api.mayMeanErased(storedRefreshToken: self.keychain.refreshToken)
+                    return .signInRefused(inDoubt: !mayMeanErased)
                 }
             }
         )

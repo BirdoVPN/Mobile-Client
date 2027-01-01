@@ -1284,7 +1284,8 @@ final class APIClient: @unchecked Sendable {
                   keychain.refreshToken == refresh else {
                 return
             }
-            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal)
+            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal,
+                                    namesAnotherReason: SignedOutReason.namesAnotherReason(in: data))
             endedSessionReason.record(SignedOutReason.named(in: data))
             throw APIError.unauthorized
         case .refused:
@@ -1392,6 +1393,12 @@ final class APIClient: @unchecked Sendable {
     /// (`DeadRefreshToken`).
     func endedInDoubt(storedRefreshToken: String?) -> Bool {
         deadRefreshToken.endedInDoubt(stored: storedRefreshToken)
+    }
+
+    /// Whether the 401 that ended the session can be the work of an erasure
+    /// (`DeadRefreshToken`). Asked while the session's token is still on file.
+    func mayMeanErased(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayMeanErased(stored: storedRefreshToken)
     }
 
     /// MR-3300: why the server ended the last session, once

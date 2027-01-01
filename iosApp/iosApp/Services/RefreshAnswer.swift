@@ -131,8 +131,18 @@ enum SignedOutReason: String, CaseIterable, Sendable {
 
     /// The reason in the body of a refresh's 401, or nil when it names none.
     static func named(in body: Data?) -> SignedOutReason? {
-        guard let body, let refusal = try? JSONDecoder().decode(Refusal.self, from: body) else { return nil }
-        return refusal.error.flatMap(SignedOutReason.init(rawValue:))
+        errorCode(in: body).flatMap(SignedOutReason.init(rawValue:))
+    }
+
+    /// Whether a refresh's 401 names a reason that is not the end of the
+    /// account. A reason that this build does not know is one too.
+    static func namesAnotherReason(in body: Data?) -> Bool {
+        guard let code = errorCode(in: body), code.hasPrefix("signed_out_") else { return false }
+        return code != "signed_out_account_deleted"
+    }
+
+    private static func errorCode(in body: Data?) -> String? {
+        body.flatMap { try? JSONDecoder().decode(Refusal.self, from: $0) }?.error
     }
 
     /// The one field of the refusal it needs.

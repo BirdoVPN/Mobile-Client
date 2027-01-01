@@ -57,6 +57,10 @@ final class DeletionSession {
     /// account since. (A hold that was filed deletes nothing yet.) Then nobody
     /// says that nothing was deleted, and a refused sign-in can be its work.
     private(set) var mayBeErased: Bool
+    /// Another call has met the 401 that ended this session, and that 401 can
+    /// be the work of the erasure (`DeadRefreshToken.mayMeanErased`). The
+    /// sign-out it asked for has taken the token away, so it is kept here.
+    private(set) var signInWasRefused = false
 
     private enum LastRequest {
         /// None went out, or the server turned it away unread.
@@ -93,6 +97,11 @@ final class DeletionSession {
     func signedOut() {
         let next = countWithoutSignIn &+ 1
         if now() == next { countWithoutSignIn = next }
+    }
+
+    /// Told before the sign-out.
+    func signInRefused() {
+        if isCurrent { signInWasRefused = true }
     }
 
     func check() throws {

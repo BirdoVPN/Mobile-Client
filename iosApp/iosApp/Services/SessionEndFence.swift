@@ -20,15 +20,20 @@ final class DeadRefreshToken: @unchecked Sendable {
     private let lock = NSLock()
     private var token: String?
     private var mayBeUsedUp = false
+    private var hasAnotherReason = false
 
     /// The server answered 401 to `refreshToken` while it was the stored one.
     /// - Parameter afterAnOpenRenewal: the renewal before this one got no
     ///   verdict. The server may have used the token up in it and the answer
     ///   been lost, and it refuses a used-up token like that of an ended
     ///   session. What is open about a token stays open when it is refused again.
-    func record(_ refreshToken: String, afterAnOpenRenewal: Bool = false) {
+    /// - Parameter namesAnotherReason: the 401 says why the session ended, and
+    ///   it is not the end of the account (`SignedOutReason.namesAnotherReason`).
+    ///   Named once, it holds for that token.
+    func record(_ refreshToken: String, afterAnOpenRenewal: Bool = false, namesAnotherReason: Bool = false) {
         lock.withLock {
             mayBeUsedUp = afterAnOpenRenewal || (mayBeUsedUp && token == refreshToken)
+            hasAnotherReason = namesAnotherReason || (hasAnotherReason && token == refreshToken)
             token = refreshToken
         }
     }
@@ -39,6 +44,7 @@ final class DeadRefreshToken: @unchecked Sendable {
         lock.withLock {
             token = nil
             mayBeUsedUp = false
+            hasAnotherReason = false
         }
     }
 
@@ -47,6 +53,15 @@ final class DeadRefreshToken: @unchecked Sendable {
     /// `stored` is the refresh token on file; none is what that 401 leaves.
     func endedInDoubt(stored: String?) -> Bool {
         lock.withLock { mayBeUsedUp && Self.mayEnd(stored: stored, dead: token) }
+    }
+
+    /// Whether the end of the session can be the work of an erasure: the server
+    /// has refused the very token that is on file, not one that may be used up,
+    /// and has named no other reason. Every other end (no token on file, a pair
+    /// that could not be stored, a 401 after a renewal that worked) says nothing
+    /// about the account.
+    func mayMeanErased(stored: String?) -> Bool {
+        lock.withLock { stored != nil && stored == token && !mayBeUsedUp && !hasAnotherReason }
     }
 
     /// Whether a sign-out for `.unauthorized` may wipe what is stored now.
