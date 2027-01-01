@@ -174,7 +174,11 @@ final class VPNManager: @unchecked Sendable {
 
     // MARK: - Public
 
-    func connect(config: VPNConnectionConfig) async throws {
+    /// - Parameter standing: whether the dial is still wanted. Asked after each
+    ///   wait: before anything is written, and before the start.
+    /// - Throws: `CancellationError` when it is not; nothing was started then.
+    func connect(config: VPNConnectionConfig,
+                 standing: @escaping @MainActor @Sendable () -> DialStanding) async throws {
         // SEC: validate the server response BEFORE any keychain write or
         // VPN preferences mutation. A malformed response must never reach
         // the system VPN configuration store.
@@ -198,6 +202,8 @@ final class VPNManager: @unchecked Sendable {
         }
 
         let mgr = try await ensureManager()
+        // Ended while the manager was loaded: no key is written.
+        guard await standing() == .wanted else { throw CancellationError() }
 
         // The PSK decision is shared with the in-place rebuild (`swapConfig`),
         // so the two paths can never drift — see `resolveEffectivePsk`.
@@ -318,8 +324,14 @@ final class VPNManager: @unchecked Sendable {
                 }
             }
 
+            // Ended while the profile was saved. `disconnect()` had no tunnel to
+            // stop then, so the start itself must not happen.
+            guard await standing() == .wanted else { throw CancellationError() }
             try mgr.connection.startVPNTunnel()
         } catch {
+            // The profile and the keys are the next dial's by now.
+            let now = await standing()
+            if now == .replaced { throw error }
             // Tunnel start failed. On-demand was never armed above, so there is
             // no live rule to disarm — but defensively clear it and wipe the
             // shared secrets so a half-built local state can never outlive the
@@ -331,6 +343,8 @@ final class VPNManager: @unchecked Sendable {
             deleteSharedSecret(account: "wg_private_key")
             deleteSharedSecret(account: "wg_preshared_key")
             deleteSharedSecret(account: Self.heartbeatTokenAccount)
+            // A sign-out scrubbed the profile (D-13) before the save above.
+            if now == .ended { scrubHeartbeatCredentials() }
             throw (error as NSError).domain.hasPrefix("NE") ? VPNManagerError.setupRefused : error
         }
     }

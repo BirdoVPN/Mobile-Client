@@ -308,7 +308,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
     func testTheProfileSaysWhetherTheSessionIsMultiHop() throws {
         let manager = try source("iosApp/Services/VPNManager.swift")
         let flag = "[TunnelHeartbeatPolicy.multiHopKey] = config.multiHop != nil ? \"1\" : \"0\""
-        let connect = slice(manager, from: "func connect(config: VPNConnectionConfig) async throws {", to: "\n    }\n")
+        let connect = slice(manager, from: "func connect(config: VPNConnectionConfig,", to: "\n    }\n")
         XCTAssertTrue(connect.contains("providerConfig" + flag), "connect() does not say whether it is a pair")
         let swap = slice(manager, from: "func swapConfig(config: VPNConnectionConfig) async throws {", to: "\n    }\n")
         XCTAssertTrue(swap.contains("providerConfiguration" + flag), "swapConfig() does not say whether it is a pair")

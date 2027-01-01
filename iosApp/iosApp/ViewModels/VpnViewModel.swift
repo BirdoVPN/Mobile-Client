@@ -304,6 +304,11 @@ final class VpnViewModel: ObservableObject {
     private let vpnManager: VPNManager
     private let keychain: KeychainService
 
+    /// One more with every sign-out (`resetForLogout`). A dial keeps the number
+    /// it began with, so its answer knows whether that account is still signed
+    /// in (`releaseUnused`).
+    private var accountGeneration: UInt64 = 0
+
     /// AuthViewModel's signed-in state (`isLoggedIn`), wired by the app root
     /// (ContentView) with the other hooks. Until it is wired: signed out, so
     /// nothing account-scoped goes out early. The root's launch load runs from
@@ -412,8 +417,11 @@ final class VpnViewModel: ObservableObject {
     /// Bumped by `disconnect()` and by a user-initiated `connect()`, so a
     /// retry or a probe waiting out its teardown (or its answer) stands down
     /// when the user acts in that window. Also by a sign-out, an account
-    /// deletion and (MR-2624) a live switch of the user's own.
+    /// deletion and (MR-2624) a live switch of the user's own. A dial
+    /// that is out asks it too (`standing(of:)`).
     private var relayRetryGeneration = 0
+    /// How many dials have begun.
+    private var dialsBegun = 0
     /// MR-2212: Home's "Trying another server…" / "Checking the connection…"
     /// (`RelayRecovery`). Never a reason to dial or not; only what is shown,
     /// and how long iOS is asked to let the app run (`isRedialling`).
@@ -733,6 +741,8 @@ final class VpnViewModel: ObservableObject {
         // single-hop session as Multi-Hop.
         activeMultiHop = nil
         lastDialRelayHost = nil
+        let dial = beginDial()
+        let bearer = api.storedAccessToken
 
         Task {
             do {
@@ -740,6 +750,11 @@ final class VpnViewModel: ObservableObject {
                 // MR-2374: this dial's PQ pair ends with the dial, however it ends
                 // (a no-op once connect() has decapsulated it).
                 defer { BirdoPQManager.shared.discardHandOff(publicKey: config.pqUploadedKey) }
+                // Signed out or disconnected while the request was out.
+                guard standing(of: dial) == .wanted else {
+                    releaseUnused(config.keyId, of: dial, dialledWith: bearer)
+                    return
+                }
                 // The server-side peer now EXISTS — remember its handle so both
                 // the disconnect path and the failure path below can release
                 // the connection slot (the free tier has exactly one).
@@ -747,7 +762,7 @@ final class VpnViewModel: ObservableObject {
                 // MR-2212: where the probe goes if this dial never handshakes.
                 lastDialRelayHost = config.serverAddress
                 do {
-                    try await vpnManager.connect(config: config)
+                    guard try await startTunnel(config, for: dial) else { return }
                 } catch {
                     // Local tunnel setup failed AFTER the server minted a peer:
                     // release it or the dead peer holds the user's slot until
@@ -768,6 +783,9 @@ final class VpnViewModel: ObservableObject {
                 // the stats timer are owned by handleStatusChange(.connected) so
                 // the UI never shows "Protected" before the tunnel actually is.
             } catch {
+                // Nobody waits for this dial. Its refusal is not shown, holds
+                // nothing off and signs nobody out.
+                guard standing(of: dial) == .wanted else { return }
                 // MR-1948: a retryable 503 is SHOWN, never auto-retried here —
                 // the same as every other failure of this path, and Android's
                 // A1-003 rule (a dial that never connected does not loop over
@@ -787,6 +805,51 @@ final class VpnViewModel: ObservableObject {
                 relayRecovery = nil
             }
         }
+    }
+
+    /// One dial as it began: its number and the counters it is held against.
+    private struct Dial {
+        let number: Int
+        let generation: Int
+        let account: UInt64
+    }
+
+    /// The caller has passed `TunnelDialGate`; `connect()` has also moved
+    /// `relayRetryGeneration` for a tap of the user's own. `connectMultiHop`
+    /// does not move it.
+    private func beginDial() -> Dial {
+        dialsBegun &+= 1
+        return Dial(number: dialsBegun, generation: relayRetryGeneration, account: accountGeneration)
+    }
+
+    private func standing(of dial: Dial) -> DialStanding {
+        .of(dial: dial.number, latest: dialsBegun, generation: dial.generation, current: relayRetryGeneration)
+    }
+
+    /// Both dials start their tunnel here.
+    /// - Returns: false when the dial had ended meanwhile (`DialStanding.start`).
+    private func startTunnel(_ config: VPNConnectionConfig, for dial: Dial) async throws -> Bool {
+        try await DialStanding.start(
+            standing: { standing(of: dial) },
+            begin: {
+                try await vpnManager.connect(config: config) { [weak self] in
+                    self?.standing(of: dial) ?? .ended
+                }
+            },
+            stop: { vpnManager.disconnect() })
+    }
+
+    /// Release the peer the server made for a dial that had ended before the
+    /// answer came. ONE DELETE and never a refresh, as at a sign-out
+    /// (`APIClient.releasePeerForSignOut`): with the token on file while nobody
+    /// has signed out since, else with the token the dial began with, never with
+    /// the next account's. After a sign-out the server has usually ended that
+    /// session already; its stale-connection sweep then frees the slot in about
+    /// 5-10 minutes.
+    private func releaseUnused(_ keyId: String?, of dial: Dial, dialledWith bearerThen: String?) {
+        guard let keyId, !keyId.isEmpty else { return }
+        let bearer = dial.account == accountGeneration ? api.storedAccessToken : bearerThen
+        Task { [api] in await api.releasePeerForSignOut(keyId: keyId, bearer: bearer) }
     }
 
     /// MR-1948: record the server's "not before" when a dial was refused with a
@@ -902,6 +965,8 @@ final class VpnViewModel: ObservableObject {
         // a settings blip rebuilding the pair the user chose), so it clears the
         // breaker unconditionally — same rule as `connect(userInitiated: true)`.
         clearCircuitBreaker()
+        let dial = beginDial()
+        let bearer = api.storedAccessToken
         if isConnected {
             // MULTI-HOP CHANGE-EXIT (#159 review item (d)) — the ONE live
             // rebuild that is deliberately NOT done in place. The Multi-Hop
@@ -935,6 +1000,8 @@ final class VpnViewModel: ObservableObject {
             // hands straight over to the flag the status handler maintains,
             // with no instant in between where a second dial reads "idle".
             isTearingDownForRedial = false
+            // Signed out or disconnected during the teardown.
+            guard standing(of: dial) == .wanted else { return false }
         }
         // MR-2371: the app's own dial, as in connect().
         updateReconnect { $0.stop() }
@@ -946,6 +1013,11 @@ final class VpnViewModel: ObservableObject {
             let config = try await api.getMultiHopConfig(entryId: entry.id, exitId: exit.id)
             // MR-2374: as in connect(): an unconfirmed route ends the dial early.
             defer { BirdoPQManager.shared.discardHandOff(publicKey: config.pqUploadedKey) }
+            // As in connect().
+            guard standing(of: dial) == .wanted else {
+                releaseUnused(config.keyId, of: dial, dialledWith: bearer)
+                return false
+            }
             // The server-side peer now EXISTS — remember its handle so every
             // failure below (route refusal included) can release the slot.
             setActiveKeyId(config.keyId)
@@ -961,7 +1033,7 @@ final class VpnViewModel: ObservableObject {
                     requestedEntryId: entry.id,
                     requestedExitId: exit.id
                 )
-                try await vpnManager.connect(config: config)
+                guard try await startTunnel(config, for: dial) else { return false }
                 // Record the CONFIRMED pair as session state so reapply /
                 // switch rebuild multi-hop (never a silent single-hop
                 // downgrade) and Home renders the route that actually exists.
@@ -980,6 +1052,8 @@ final class VpnViewModel: ObservableObject {
             // Connected-state ownership: see connect().
             return true
         } catch {
+            // As in connect(): not shown, and nobody is signed out.
+            guard standing(of: dial) == .wanted else { return false }
             // MR-1948: shown, not auto-retried — see connect().
             holdAutomaticDials(after: error)
             showUpdateRequired(after: error)
@@ -2824,6 +2898,7 @@ final class VpnViewModel: ObservableObject {
     /// wires this to AuthViewModel.onLogout so the next user never inherits the
     /// previous account's plan/servers.
     func resetForLogout() {
+        accountGeneration &+= 1
         disconnect()
         // The next account must not inherit a trip recorded against this one.
         clearCircuitBreaker()
