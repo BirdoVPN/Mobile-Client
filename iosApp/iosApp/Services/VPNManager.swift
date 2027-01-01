@@ -861,6 +861,13 @@ final class VPNManager: @unchecked Sendable {
         return status == .connected || status == .reasserting
     }
 
+    /// The system has no tunnel of ours, and none is starting or stopping. The
+    /// same without a profile: there is nothing to stop then.
+    var tunnelIsDown: Bool {
+        guard let status = manager?.connection.status else { return true }
+        return status == .disconnected || status == .invalid
+    }
+
     /// Ask the extension whether its tunnel answers (`TunnelQuestion`). No
     /// reply in time is a no.
     func tunnelAnswers() async -> Bool {

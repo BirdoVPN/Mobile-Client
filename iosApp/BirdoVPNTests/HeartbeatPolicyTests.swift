@@ -472,7 +472,8 @@ final class HeartbeatPolicyTests: XCTestCase {
     /// The fallback, only after the in-place attempt kept no new peer: the
     /// pre-MR-2525 path, disconnect-first behind the teardown gate, never the
     /// user's own connect (so neither refills the MR-2212 retry nor clears the
-    /// breaker on a single-hop session). A user who acted meanwhile wins.
+    /// breaker on a single-hop session), unless they picked a server during the
+    /// stop (LateDialTests). A user who acted meanwhile wins.
     func testTheFallbackIsTheOldDisconnectFirstPath() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let rebuild = slice(vm, from: "private func rebuildDisconnectFirst(", to: "\n    }\n")

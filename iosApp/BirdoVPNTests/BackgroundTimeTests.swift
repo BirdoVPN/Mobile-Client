@@ -92,13 +92,38 @@ final class BackgroundTimeTests: XCTestCase {
         XCTAssertEqual(phone.looks, 0)
     }
 
+    /// A source file of the app without its comments.
+    private func code(_ path: String) throws -> String {
+        let iosRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let text = try String(contentsOf: iosRoot.appendingPathComponent(path), encoding: .utf8)
+        return SwiftSourceScan.code(text.replacingOccurrences(of: "\r\n", with: "\n"))
+    }
+
+    /// Only the app dials again after a stop of its own. So each of those stops
+    /// asks for the time first, a new one too.
+    func testEveryStopForARedialAsksFirst() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        let stops = vm.components(separatedBy: "isTearingDownForRedial = true").dropFirst()
+        XCTAssertEqual(stops.count, 5)
+        for after in stops {
+            let ask = try XCTUnwrap(after.range(of: "keepRunningUntilRedialled()"))
+            let stop = try XCTUnwrap(after.range(of: "vpnManager.disconnect()"))
+            XCTAssertLessThan(ask.lowerBound, stop.lowerBound, "stopped without the time to dial again")
+        }
+    }
+
+    /// Every dial asks iOS for the time to finish, a first one too.
+    func testEveryDialAsksForTheTime() throws {
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        XCTAssertEqual(vm.components(separatedBy: "let dial = beginDial()").count - 1, 2, "Connect and Multi-Hop")
+        let begin = try XCTUnwrap(vm.components(separatedBy: "private func beginDial() -> Dial {").dropFirst().first)
+        let ask = try XCTUnwrap(begin.range(of: "keepRunningUntilRedialled()"))
+        let dial = try XCTUnwrap(begin.range(of: "return Dial("))
+        XCTAssertLessThan(ask.lowerBound, dial.lowerBound)
+    }
+
     /// The app's half: iOS's two calls, and what counts as under way.
     func testTheAppAsksIOSAndWaitsForTheWholeDial() throws {
-        let iosRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        func code(_ path: String) throws -> String {
-            let text = try String(contentsOf: iosRoot.appendingPathComponent(path), encoding: .utf8)
-            return SwiftSourceScan.code(text.replacingOccurrences(of: "\r\n", with: "\n"))
-        }
         let platform = try code("iosApp/Platform/PlatformCompat.swift")
         XCTAssertTrue(platform.contains("UIApplication.shared.beginBackgroundTask(withName: \"vpn-redial\") { expired() }"))
         XCTAssertTrue(platform.contains("return id == .invalid ? nil : id.rawValue"))
@@ -106,6 +131,8 @@ final class BackgroundTimeTests: XCTestCase {
         let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
         XCTAssertTrue(vm.contains("BackgroundTime(begin: SystemBackgroundTime.begin, end: SystemBackgroundTime.end)"))
         XCTAssertTrue(vm.contains("await time.hold(while: { [weak self] in self?.isRedialling ?? false },"))
-        XCTAssertTrue(vm.contains("isTearingDownForRedial || isConnecting || relayRecovery != nil"))
+        // Until the first bytes, not only until the system says connected.
+        XCTAssertTrue(vm.contains(
+            "isTearingDownForRedial || isConnecting || relayRecovery != nil || tunnelPhase == .connecting"))
     }
 }

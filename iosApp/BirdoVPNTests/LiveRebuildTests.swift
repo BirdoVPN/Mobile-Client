@@ -712,6 +712,19 @@ final class LiveRebuildTests: XCTestCase {
                        "branch code had two states; the teardown window was the missing third")
     }
 
+    /// The system's statuses during a swap and during a stop raise `isConnecting` as well. A
+    /// tap on another server then still meets the switch or the stop, not a dial to end.
+    func testASwitchOrAStopIsNamedBeforeTheTunnelsOwnMoves() {
+        for connecting in [false, true] {
+            XCTAssertEqual(TunnelDialGate.block(isConnecting: connecting, isRebuildingLive: true,
+                                                isTearingDownForRedial: false), .liveRebuildInFlight)
+            XCTAssertEqual(TunnelDialGate.block(isConnecting: connecting, isRebuildingLive: false,
+                                                isTearingDownForRedial: true), .tearingDownForRedial)
+        }
+        XCTAssertEqual(TunnelDialGate.block(isConnecting: true, isRebuildingLive: false,
+                                            isTearingDownForRedial: false), .dialInFlight)
+    }
+
     func testTheDialEntryPointsAndTeardownSitesAreEnumerated() {
         // #336's remedy 2, applied to this policy: a list a sixth path cannot be
         // added to without editing a test, which is the moment to ask whether it
