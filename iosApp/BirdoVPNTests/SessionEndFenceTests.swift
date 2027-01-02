@@ -174,7 +174,7 @@ final class SessionEndFenceTests: XCTestCase {
                       "the 401 branch does not check that no sign-out landed meanwhile")
         XCTAssertTrue(branch.contains("keychain.refreshToken == refresh"),
                       "the 401 branch does not check that the token that died is still the stored one")
-        guard let record = branch.range(of: "deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal)"),
+        guard let record = branch.range(of: "deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal,"),
               let thrown = branch.range(of: "throw APIError.unauthorized") else {
             return XCTFail("the 401 branch does not record which token died")
         }

@@ -226,7 +226,7 @@ final class KeptNumberTests: XCTestCase {
 
     /// Both ways a 401 ends the session. The number is stored before the sign-out takes it, and
     /// once more after it. A second 401 finds no session and changes nothing. A 401 that may come
-    /// from a lost answer of ours keeps it too, also during a deletion.
+    /// from a lost answer of ours keeps it too, and during a deletion every 401 that cannot be its work.
     func testA401AfterTheLastDayKeepsTheNumber() throws {
         let auth = try code("iosApp/ViewModels/AuthViewModel.swift")
         let first = try member("func logoutIfUnauthorized(_ error: Error) -> Bool {", in: auth)
@@ -236,7 +236,8 @@ final class KeptNumberTests: XCTestCase {
         XCTAssertEqual(count("keepingExpiredNumber {", in: auth), 2)
         let keeping = try member("private func keepingExpiredNumber(_ signOut: () -> Void) {", in: auth)
         assertInOrder(["let ranOut = !isDeleting && storedSignIn(at: Date().addingTimeInterval(86_400)) == .ranOut",
-                       "keepingNumber(if: ranOut || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut) }"],
+                       "let isNotErased = isDeleting && !api.mayMeanErased(storedRefreshToken: keychain.refreshToken)",
+                       "keepingNumber(if: ranOut || isNotErased || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut) }"],
                       in: keeping)
         let keeps = try member("private func keepingNumber(if stays: Bool, _ signOut: () -> Void) {", in: auth)
         assertInOrder(["{ if stays { keptNumber = KeptNumber.keep(in: keychain) } signOut()",

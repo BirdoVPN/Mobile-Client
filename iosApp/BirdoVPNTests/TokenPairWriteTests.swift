@@ -42,8 +42,10 @@ final class TokenPairWriteTests: XCTestCase {
         }
     }
 
-    /// The app holds no background task, so it can be killed after any keychain
-    /// change. Every state the keychain passes through is one a kill can leave.
+    /// The time iOS lends a refresh (`BackgroundTime`) only keeps the app from
+    /// being suspended, and a sign-in has none, so the app can be killed after
+    /// any keychain change. Every state the keychain passes through is one a
+    /// kill can leave.
     func testNoKillPointPairsTheNewAccessTokenWithAnotherRefreshToken() {
         for replacing in everyWrite {
             for keychain in [signedIn(), MemoryKeychain(access: nil, refresh: nil)] {

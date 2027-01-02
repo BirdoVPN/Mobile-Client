@@ -32,7 +32,10 @@ import Foundation
 // error surfaces as a transient 503, never as a 403: an auth failure is not a
 // server refusing a relay (lead, 2026-11-19; Android does the same).
 //
-// No timer retries a held refresh: the next request does, or the app coming
+// A refresh without any answer asks again by itself, once or twice; its last
+// request goes out within 25 seconds of the first (RenewalTries.swift). All of
+// that is one refresh here.
+// No timer retries a held one: the next request does, or the app coming
 // to the foreground (`RefreshCoordinator.retryIsDue`, ContentView).
 //
 // Foundation-only by design so RefreshAnswerTests can pin it: APIClient.swift
@@ -131,8 +134,18 @@ enum SignedOutReason: String, CaseIterable, Sendable {
 
     /// The reason in the body of a refresh's 401, or nil when it names none.
     static func named(in body: Data?) -> SignedOutReason? {
-        guard let body, let refusal = try? JSONDecoder().decode(Refusal.self, from: body) else { return nil }
-        return refusal.error.flatMap(SignedOutReason.init(rawValue:))
+        errorCode(in: body).flatMap(SignedOutReason.init(rawValue:))
+    }
+
+    /// Whether a refresh's 401 names a reason that is not the end of the
+    /// account. A reason that this build does not know is one too.
+    static func namesAnotherReason(in body: Data?) -> Bool {
+        guard let code = errorCode(in: body), code.hasPrefix("signed_out_") else { return false }
+        return code != "signed_out_account_deleted"
+    }
+
+    private static func errorCode(in body: Data?) -> String? {
+        body.flatMap { try? JSONDecoder().decode(Refusal.self, from: $0) }?.error
     }
 
     /// The one field of the refusal it needs.
@@ -283,8 +296,9 @@ struct RefreshHoldOff: Equatable, Sendable {
     }
 
     /// Whether the app coming to the foreground should retry the refresh at
-    /// `now`: one is owed and its wait is over. Never sooner, and nothing
-    /// retries on a timer.
+    /// `now`: one is owed and its wait is over. Never sooner, and no timer
+    /// does it: only a refresh without an answer asks again by itself, while
+    /// it is still in flight (`RenewalTries`).
     func retryIsDue(now: Date) -> Bool {
         retryOwed && !isHeld(now: now)
     }
@@ -324,9 +338,15 @@ actor RefreshCoordinator {
     /// (`beginSignOut`), and no sign-in since (`endSignOut`). While it is set
     /// no refresh is sent, joined or owed.
     private(set) var signingOut = false
+    /// Runs a refresh that is sent, in the time iOS lends the app for it
+    /// (`BackgroundTime.during`), from before its request until the new pair is
+    /// stored or it has failed.
+    typealias Lent = @Sendable (_ work: @escaping @Sendable () async throws -> Void) async throws -> Void
+    private let lent: Lent
 
-    init(heldError: @escaping @Sendable (Int) -> any Error) {
+    init(heldError: @escaping @Sendable (Int) -> any Error, lent: @escaping Lent = { try await $0() }) {
         self.heldError = heldError
+        self.lent = lent
     }
 
     func refresh(_ work: @escaping @Sendable () async throws -> Void) async throws {
@@ -349,7 +369,10 @@ actor RefreshCoordinator {
             throw heldError(holdOff.heldStatus)
         }
         inFlightSession = session
-        let task = Task<Void, any Error> { try await work() }
+        // Every refresh is started here and only here, so each one that is sent
+        // asks for the time once, and a held or a joined one asks for none.
+        let lent = self.lent
+        let task = Task<Void, any Error> { try await lent(work) }
         inFlight = task
         defer { inFlight = nil }
         try await task.value
@@ -495,9 +518,25 @@ enum SignOutRevocation {
     /// MR-2532, owner decision 2026-11-24: the sign-out's peer release is
     /// sent only with an access token that is still usable, never through a
     /// refresh. Otherwise the server's stale-connection sweep frees the slot.
+    /// The same for an ordinary Disconnect (`releaseBeside`).
     static func releasesPeer(bearer: String?, now: Date) -> Bool {
         guard let bearer else { return false }
         return accessTokenUsable(bearer, now: now)
+    }
+
+    /// The release of a key whose tunnel is taken down in the same moment, by
+    /// an ordinary Disconnect too (`VpnViewModel.releaseServerSlot`). `send`
+    /// runs beside the caller, who goes on at once: the VPN and its block never
+    /// wait for the server. Without a usable access token nothing is sent, and
+    /// no refresh is started for it. The key goes later then: the server takes
+    /// it out at the next connect of this device, or its stale-connection
+    /// sweep does.
+    /// - Returns: the request under way, or nil when none is sent.
+    @discardableResult
+    static func releaseBeside(bearer: String?, now: Date,
+                              send: @escaping @Sendable (_ bearer: String) async -> Void) -> Task<Void, Never>? {
+        guard let bearer, releasesPeer(bearer: bearer, now: now) else { return nil }
+        return Task { await send(bearer) }
     }
 
     /// The sign-out's peer release never holds the sign-out longer than this

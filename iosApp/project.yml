@@ -484,6 +484,14 @@ targets:
       # ConnectRetryAfter (the file above). APIClient.swift (its caller)
       # cannot be compiled into this bundle.
       - path: iosApp/Services/RefreshAnswer.swift
+      # The total time one request of a session renewal may take.
+      # Foundation-only, run by RenewalLimitTests; APIClient (its caller)
+      # cannot be compiled into this bundle.
+      - path: iosApp/Services/RenewalLimit.swift
+      # A session renewal without an answer asks again by itself: how often,
+      # until when, and after which errors. Foundation-only, run by
+      # RenewalTriesTests; APIClient (its caller) cannot be compiled here.
+      - path: iosApp/Services/RenewalTries.swift
       # MR-2581: which session a 401 ended (DeadRefreshToken). Foundation-only,
       # pinned by SessionEndFenceTests; APIClient and AuthViewModel (its
       # callers) cannot be compiled into this bundle.
@@ -551,7 +559,8 @@ targets:
       # Foundation-only, pinned by OnDemandMarkTests.
       - path: iosApp/Services/OnDemandMark.swift
       - path: iosApp/Services/TunnelEndNotice.swift
-      # The time iOS lends the app while it stops the tunnel and dials again.
+      # The time iOS lends the app while it stops the tunnel and dials again,
+      # and while it renews the session.
       # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
       # in PlatformCompat.swift (above).
       - path: iosApp/Services/BackgroundTime.swift

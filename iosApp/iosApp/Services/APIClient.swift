@@ -62,8 +62,10 @@ final class APIClient: @unchecked Sendable {
     /// Single in-flight refresh task. Concurrent 401s await the same task
     /// instead of racing each other or retrying with the stale token. While
     /// the server's wait or a backoff runs (MR-1771, MR-2500), a refresh is
-    /// not sent and fails with the status that started the wait.
-    private let refreshActor = RefreshCoordinator(heldError: { APIError.httpError($0) })
+    /// not sent and fails with the status that started the wait. One that is
+    /// sent has the time iOS lends it until its pair is stored.
+    private let refreshActor = RefreshCoordinator(heldError: { APIError.httpError($0) },
+                                                  lent: { try await SystemBackgroundTime.during($0) })
 
     /// Monotonic session generation. `invalidateSession()` (called by
     /// AuthViewModel.completeLocalLogout) bumps it; an in-flight refresh
@@ -946,7 +948,8 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// The access token on file, for a sign-out that must read it before the
-    /// keychain wipe (MR-2532, `releasePeerForSignOut`).
+    /// keychain wipe, and for an ordinary Disconnect (MR-2532,
+    /// `releasePeerForSignOut`).
     var storedAccessToken: String? { keychain.accessToken }
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
@@ -961,6 +964,10 @@ final class APIClient: @unchecked Sendable {
     /// replay a token a lost refresh already consumed, which the server reads
     /// as theft and answers by revoking every session and every WireGuard
     /// peer of the account. Never throws.
+    ///
+    /// Every other release beside a tunnel that is taken down, an ordinary
+    /// Disconnect's too, is this one as well (`VpnViewModel.releaseServerSlot`).
+    /// A renewal already on its way is not touched by it.
     func releasePeerForSignOut(keyId: String, bearer: String?) async {
         guard SignOutRevocation.releasesPeer(bearer: bearer, now: Date()), let bearer else { return }
         let encoded = keyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? keyId
@@ -980,6 +987,9 @@ final class APIClient: @unchecked Sendable {
     /// Release the server-side WireGuard peer for a connection. The backend keeps
     /// the peer (and the user's connection slot) alive until this is called —
     /// tearing down only the local tunnel leaks the slot until it is evicted.
+    /// It renews the session on a 401: for a key this device does not ride, of a
+    /// rebuild in place (`VpnViewModel.release`). The key of a tunnel that is
+    /// taken down goes with `releasePeerForSignOut`.
     func disconnect(keyId: String) async throws {
         _ = try await performRequest(
             method: "DELETE",
@@ -1239,11 +1249,27 @@ final class APIClient: @unchecked Sendable {
         // over (MR-1771, MR-2500; RefreshAnswer.swift).
         let answer: (Data, HTTPURLResponse)
         do {
-            answer = try await rawRefreshRequest(body: body)
+            // Without an answer the same token is presented again, once or
+            // twice, while the server does not take a spent one for a theft
+            // yet (RenewalTries). An answer of any status ends that. Every
+            // request has the whole RenewalLimit.
+            answer = try await RenewalTries.startingNow().answer(
+                ask: { try await rawRefreshRequest(body: body) },
+                lost: {
+                    // Noted before the next try goes out: a 401 to that one may
+                    // come from the token this one spent (`endedInDoubt`).
+                    await refreshActor.backOff(serverWait: nil)
+                    startOnANewConnection()
+                },
+                mayAskAgain: {
+                    let signingOut = await refreshActor.signingOut
+                    let generation = await sessionGeneration.current
+                    return !signingOut && generation == generationAtStart && keychain.refreshToken == refresh
+                })
         } catch {
             // MR-2500: no answer at all (a timeout, no network, a TLS or pin
-            // failure). The token may well be good: keep it, and back off
-            // before it is presented again.
+            // failure), not to the further tries either. The token may well be
+            // good: keep it, and back off before it is presented again.
             await refreshActor.backOff(serverWait: nil)
             throw error
         }
@@ -1284,7 +1310,8 @@ final class APIClient: @unchecked Sendable {
                   keychain.refreshToken == refresh else {
                 return
             }
-            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal)
+            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal,
+                                    namesAnotherReason: SignedOutReason.namesAnotherReason(in: data))
             endedSessionReason.record(SignedOutReason.named(in: data))
             throw APIError.unauthorized
         case .refused:
@@ -1394,6 +1421,12 @@ final class APIClient: @unchecked Sendable {
         deadRefreshToken.endedInDoubt(stored: storedRefreshToken)
     }
 
+    /// Whether the 401 that ended the session can be the work of an erasure
+    /// (`DeadRefreshToken`). Asked while the session's token is still on file.
+    func mayMeanErased(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayMeanErased(stored: storedRefreshToken)
+    }
+
     /// MR-3300: why the server ended the last session, once
     /// (`EndedSessionReason`). `AuthViewModel` asks right before the sign-out.
     func takeSignedOutReason() -> SignedOutReason? {
@@ -1405,7 +1438,9 @@ final class APIClient: @unchecked Sendable {
     /// HTTP status precisely (definitive 401/403 vs transient 5xx). No auth
     /// header (the refresh token travels in the body) and no 401-refresh
     /// recursion. A thrown error here is a transport failure (URLError,
-    /// pin-cancel) and propagates unchanged — a TRANSIENT signal.
+    /// pin-cancel) and propagates unchanged — a TRANSIENT signal. It has
+    /// `RenewalLimit.seconds` in all, and past that `RenewalLimit.timedOut` is
+    /// thrown, a URLError like any other.
     private func rawRefreshRequest(body: Data) async throws -> (Data, HTTPURLResponse) {
         guard let url = URL(string: "/auth/refresh", relativeTo: baseURL),
               url.scheme?.lowercased() == "https" else {
@@ -1415,11 +1450,23 @@ final class APIClient: @unchecked Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let renewal = request
+        let session = self.session
+        let (data, response) = try await RenewalLimit.within(RenewalLimit.seconds, ask: {
+            try await session.data(for: renewal)
+        })
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
         return (data, http)
+    }
+
+    /// The next request goes out on a new connection. The one an answer was
+    /// lost on may have been the tunnel's, or of a network the phone has left.
+    /// Apple's page of `URLSession.flush(completionHandler:)`: it "ensures that
+    /// future requests occur on a new TCP connection". Nobody waits for it.
+    private func startOnANewConnection() {
+        session.flush(completionHandler: {})
     }
 
     // MARK: - Device Identity

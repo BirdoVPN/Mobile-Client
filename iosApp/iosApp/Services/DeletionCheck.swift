@@ -15,8 +15,8 @@ enum DeletionCheck {
         /// The account answered.
         case account
         /// The sign-in is over, and it could not be renewed.
-        /// - inDoubt: an earlier renewal got no answer and may have used the
-        ///   sign-in up (`APIClient.endedInDoubt`).
+        /// - inDoubt: that can have another cause than the erasure
+        ///   (`APIClient.mayMeanErased`).
         case signInRefused(inDoubt: Bool)
     }
 

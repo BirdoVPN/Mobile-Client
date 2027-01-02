@@ -2020,6 +2020,7 @@ final class VpnViewModel: ObservableObject {
         // MR-2524 review F1: the session's route first, as in `sendHeartbeat`.
         // A rebuild or a move waits while a host started cold matches the
         // route it kept, and without one it ends: never a guessed route.
+        keptRoute?.trust(for: handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil))
         let route = heartbeatRouteKnowledge(for: handOff.keyId)
         let routed = HeartbeatRouting.carry(
             handOff.verdict.hostOutcome(multiHop: activeMultiHop != nil), knowing: route)
@@ -3475,6 +3476,7 @@ final class VpnViewModel: ObservableObject {
     }
 
     private var keptServer: ServerInfo? {
+        guard keptRoute?.namesItsServer == true else { return nil }
         guard let route = keptRoute, route.keyId == activeKeyId,
               case .single(let server) = route.match(in: servers) else { return nil }
         return server
@@ -3545,6 +3547,7 @@ final class VpnViewModel: ObservableObject {
     private func heartbeatRouteKnowledge(for keyId: String) -> HeartbeatRouteKnowledge {
         if routeKeyId == keyId { return .known }
         guard let route = keptRoute, route.keyId == keyId else { return .unknown }
+        guard route.namesItsServer == true else { return .unknown }
         guard !servers.isEmpty else {
             // Review D1: ask for the list once, and stop waiting for it when
             // its load fails or it has not come within `listWait`: through a
@@ -3591,20 +3594,23 @@ final class VpnViewModel: ObservableObject {
         BirdoShieldGate.SessionGateRecord.save(gate: gate, keyId: keyId)
     }
 
-    /// Fire-and-forget `DELETE /vpn/connections/{keyId}`. Best effort: if the
-    /// request fails, the next connect from this deviceId reclaims the slot
-    /// server-side and eviction covers the rest. NEVER routed through the
-    /// unauthorized hook — this can legitimately run mid-logout.
+    /// Fire-and-forget `DELETE /vpn/connections/{keyId}`: ONE request with the
+    /// access token on file and never a renewal of the session, as at a
+    /// sign-out (`APIClient.releasePeerForSignOut`). The tunnel is taken down
+    /// beside it, and a renewal belongs on a path that stays. It holds nobody
+    /// up (`SignOutRevocation.releaseBeside`). Best effort: with no usable
+    /// access token nothing is sent, and nobody is told when the request fails.
+    /// The next connect from this deviceId reclaims the slot server-side, and
+    /// the server's stale-connection sweep covers the rest.
+    /// NEVER routed through the unauthorized hook — this can legitimately run
+    /// mid-logout.
     private func releaseServerSlot() {
         guard let keyId = activeKeyId else { return }
         setActiveKeyId(nil)
-        Task { [api] in
-            do {
-                try await api.disconnect(keyId: keyId)
-            } catch {
-                debugLog("[VpnViewModel] connection slot release failed: %@",
-                         error.localizedDescription)
-            }
+        // Read now: a sign-out that follows wipes the keychain.
+        let bearer = api.storedAccessToken
+        SignOutRevocation.releaseBeside(bearer: bearer, now: Date()) { [api] in
+            await api.releasePeerForSignOut(keyId: keyId, bearer: $0)
         }
     }
 
@@ -3666,6 +3672,8 @@ final class VpnViewModel: ObservableObject {
         // matches the kept one), then a rebuild or a move only on that route:
         // it waits while the route is being matched, and is never dialled on a
         // guessed one. A keep or an ending is unaffected.
+        keptRoute?.trust(for: HeartbeatPolicy.outcome(of: result, sinceLastOk: sinceLastOk,
+                                                      multiHop: activeMultiHop != nil, now: now))
         let route = heartbeatRouteKnowledge(for: keyId)
         guard let routed = HeartbeatRouting.carry(
             HeartbeatPolicy.outcome(of: result, sinceLastOk: sinceLastOk,

@@ -3,9 +3,10 @@ import Foundation
 /// MR-2580 (L1 of the #665 review): how a new pair of session tokens is stored.
 ///
 /// The access and the refresh token are two keychain items, and the app can be
-/// killed between any two keychain calls: it holds no background task, and
-/// jetsam does not wait. So the ORDER of the two writes decides what a kill
-/// leaves behind.
+/// killed between any two keychain calls: the time iOS lends a refresh
+/// (`BackgroundTime`) only keeps the app from being suspended, a sign-in has
+/// none, and jetsam does not wait. So the ORDER of the two writes decides what
+/// a kill leaves behind.
 ///   - Refresh token first (this): after a refresh rotation, a kill in between
 ///     leaves the PRIOR access token with the NEW refresh token; its next 401
 ///     refreshes with the new one, and nothing is lost. A sign-in removes the
