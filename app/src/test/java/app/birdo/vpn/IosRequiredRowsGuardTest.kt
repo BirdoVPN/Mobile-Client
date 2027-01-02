@@ -154,6 +154,7 @@ class IosRequiredRowsGuardTest {
         val sites = listOf(
             Triple("$ios/Views/ProfileView.swift", "Text(shownAccountNumber(number))", textCover),
             Triple("$ios/Views/LoginView.swift", "Text(id)", textCover),
+            Triple("$ios/Views/Components/KeptNumberCard.swift", "Text(shownNumber)", textCover),
             Triple("$ios/Views/HomeView.swift", "Text(identity)", textCover),
             Triple("$ios/Views/LoginView.swift", "BirdoTextField(\"Account number\",", fieldCover),
         )

@@ -219,12 +219,19 @@ enum RelayRecovery: Equatable, Sendable {
     /// MR-2343: the heartbeat's one quiet rebuild of the same route after a
     /// reap is under way (`HeartbeatOutcome.rebuild`).
     case reconnecting
+    /// Nothing is under way any more: the server gives the running VPN no new
+    /// key, and the app waits for the user to choose another one (`RedialPause`).
+    case serverNotAvailable
+
+    /// Whether the app is doing something, which Home shows by turning arrows.
+    var isUnderWay: Bool { self != .serverNotAvailable }
 
     var label: String {
         switch self {
         case .tryingAnotherServer: return "Trying another server…"
         case .checkingNetwork: return "Checking the connection…"
         case .reconnecting: return ConnectionPhase.reconnectingLabel
+        case .serverNotAvailable: return ConnectionPhase.serverNotAvailableLabel
         }
     }
 }

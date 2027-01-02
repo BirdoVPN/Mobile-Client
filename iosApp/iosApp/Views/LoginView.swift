@@ -43,6 +43,8 @@ struct LoginView: View {
     /// Copy feedback on the minted-ID block (checkmark for ~2s).
     @State private var copiedId = false
     @State private var copyResetTask: Task<Void, Never>?
+    /// A number is kept, and somebody asked for a new account.
+    @State private var asksBeforeNewAccount = false
 
     @FocusState private var focusedField: Field?
     @Environment(\.openURL) private var openURL
@@ -209,7 +211,7 @@ struct LoginView: View {
         // On the sheet the headline names the action that asked for sign-in
         // ("Sign in to connect"), so the prompt reads as an answer to what the
         // user just tapped rather than a generic wall.
-        if isSheet && !authVM.requiresTwoFactor { return authVM.signInReason.title }
+        if isSheet && !authVM.requiresTwoFactor && authVM.keptNumber == nil { return authVM.signInReason.title }
         return "Welcome Back"
     }
 
@@ -269,6 +271,8 @@ struct LoginView: View {
                                   selection: tabSelection)
                         .loginEntrance(entered, delay: 0.235)
 
+                    keptNumberNote
+
                     tabWell
                         .padding(.top, 20)
 
@@ -296,6 +300,21 @@ struct LoginView: View {
             ErrorBanner(error)
                 .accessibilityIdentifier("login_error")
                 .padding(.bottom, 16)
+        }
+    }
+
+    /// On every tab: a sign-in to another account takes the kept number away.
+    @ViewBuilder
+    private var keptNumberNote: some View {
+        if authVM.keptNumber != nil {
+            Text(KeptNumber.note)
+                .font(BirdoTheme.Fonts.bodySmall)
+                .foregroundStyle(BirdoTheme.white60)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity)
+                .padding(.top, 16)
+                .accessibilityIdentifier("login_kept_number_note")
         }
     }
 
@@ -414,17 +433,41 @@ struct LoginView: View {
         }
     }
 
+    @ViewBuilder
     private var anonymousTab: some View {
+        if let number = authVM.keptNumber, !authVM.usesAnotherNumber {
+            // The way back into the last account comes first.
+            VStack(spacing: 0) {
+                KeptNumberCard(number: number,
+                               password: $anonymousPassword,
+                               isLoading: authVM.isLoading,
+                               signIn: { signInAnonymously(number) },
+                               useAnotherNumber: { authVM.usesAnotherNumber = true })
+                newAnonymousAccount
+                    .padding(.top, 24)
+            }
+        } else {
+            anonymousForms
+        }
+    }
+
+    /// A new account takes the kept number's place, so that is asked first.
+    private func createAnonymousAccount() {
+        guard authVM.keptNumber == nil else {
+            asksBeforeNewAccount = true
+            return
+        }
+        authVM.createAnonymousAccount()
+    }
+
+    private var newAnonymousAccount: some View {
         VStack(spacing: 0) {
             PrimaryButton("Create a new anonymous account",
                           loadingTitle: "Creating…",
                           variant: .brand,
                           isLoading: authVM.isLoading,
                           isEnabled: !authVM.isLoading,
-                          action: {
-                              authVM.error = nil
-                              authVM.createAnonymousAccount()
-                          })
+                          action: createAnonymousAccount)
                 .accessibilityIdentifier("login_anonymous_create")
                 .loginEntrance(entered, delay: 0.25)
 
@@ -444,9 +487,7 @@ struct LoginView: View {
             // which is how a reviewer concludes the app is broken.
             if authVM.error != nil, authVM.anonymousCreateFailureStatus != nil,
                authVM.canRetryAnonymousCreate {
-                Button {
-                    authVM.createAnonymousAccount()
-                } label: {
+                Button(action: createAnonymousAccount) {
                     Text("Try again")
                         .birdoFont(13, weight: .medium)
                         .underline()
@@ -458,6 +499,18 @@ struct LoginView: View {
                 .padding(.top, 4)
                 .accessibilityIdentifier("login_anonymous_retry")
             }
+        }
+        .alert(KeptNumber.question, isPresented: $asksBeforeNewAccount) {
+            Button("Create new account") { authVM.createAnonymousAccount(replacingKeptNumber: true) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(KeptNumber.warning)
+        }
+    }
+
+    private var anonymousForms: some View {
+        VStack(spacing: 0) {
+            newAnonymousAccount
 
             anonymousDivider
                 .padding(.top, 20)
@@ -526,7 +579,11 @@ struct LoginView: View {
 
     private func submitAnonymousLogin() {
         guard anonymousId.count == 24, !authVM.isLoading else { return }
-        authVM.loginAnonymous(anonymousId: anonymousId,
+        signInAnonymously(anonymousId)
+    }
+
+    private func signInAnonymously(_ number: String) {
+        authVM.loginAnonymous(anonymousId: number,
                               password: anonymousPassword.isEmpty ? nil : anonymousPassword)
     }
 

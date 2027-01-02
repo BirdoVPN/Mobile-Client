@@ -35,9 +35,10 @@ struct MultiHopView: View {
         vpnVM.servers.filter { $0.isOnline && $0.accessible }
     }
 
-    private var sameServerWarning: Bool {
-        guard let e = selectedEntry, let x = selectedExit else { return false }
-        return e.id == x.id
+    /// The chosen pair is one our server refuses, said before anything is asked.
+    private var pairFault: MultiHopPick.Fault? {
+        guard let e = selectedEntry, let x = selectedExit else { return nil }
+        return MultiHopPick.fault(entry: e, exit: x)
     }
 
     /// MR-1517: the plan table's answer; false while the plan is not loaded.
@@ -47,7 +48,7 @@ struct MultiHopView: View {
 
     private var canConnect: Bool {
         multiHopUnlocked && selectedEntry != nil && selectedExit != nil
-            && !sameServerWarning && !vpnVM.isConnecting && !isSubmitting
+            && pairFault == nil && !vpnVM.isConnecting && !isSubmitting
     }
 
     var body: some View {
@@ -137,9 +138,8 @@ struct MultiHopView: View {
             onSelect: { selectedExit = $0 }
         )
 
-        if sameServerWarning {
-            // Android copy, verbatim (spec-home-servers-consent §3.7).
-            Text("Entry and exit must be different servers.")
+        if let fault = pairFault {
+            Text(fault.message)
                 .font(BirdoTheme.Fonts.bodySmall)
                 .foregroundColor(BirdoTheme.red)
                 .frame(maxWidth: .infinity)
@@ -163,7 +163,7 @@ struct MultiHopView: View {
             connectError = nil
             isSubmitting = true
             Task { @MainActor in
-                let ok = await vpnVM.connectMultiHop(entry: entry, exit: exit)
+                let ok = await vpnVM.switchToMultiHop(entry: entry, exit: exit)
                 isSubmitting = false
                 if ok {
                     dismiss()
@@ -177,7 +177,8 @@ struct MultiHopView: View {
         if let message = connectError {
             // Backend refusals and the route-mismatch check arrive verbatim —
             // render the exact words, never rephrase (error-surface contract).
-            ErrorBanner(message, icon: "exclamationmark.circle")
+            // Whether the VPN is off now is said beside them.
+            ErrorBanner(vpnVM.wordsAfterPair(message), icon: "exclamationmark.circle")
         }
     }
 

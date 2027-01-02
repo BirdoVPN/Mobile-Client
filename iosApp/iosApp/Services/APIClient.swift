@@ -62,8 +62,10 @@ final class APIClient: @unchecked Sendable {
     /// Single in-flight refresh task. Concurrent 401s await the same task
     /// instead of racing each other or retrying with the stale token. While
     /// the server's wait or a backoff runs (MR-1771, MR-2500), a refresh is
-    /// not sent and fails with the status that started the wait.
-    private let refreshActor = RefreshCoordinator(heldError: { APIError.httpError($0) })
+    /// not sent and fails with the status that started the wait. One that is
+    /// sent has the time iOS lends it until its pair is stored.
+    private let refreshActor = RefreshCoordinator(heldError: { APIError.httpError($0) },
+                                                  lent: { try await SystemBackgroundTime.during($0) })
 
     /// Monotonic session generation. `invalidateSession()` (called by
     /// AuthViewModel.completeLocalLogout) bumps it; an in-flight refresh
@@ -451,8 +453,13 @@ final class APIClient: @unchecked Sendable {
     /// - Parameter appleAuthorizationCode: owner item 97 — a fresh Sign in with
     ///   Apple code, so the backend can revoke the app's Apple tokens.
     /// - Parameter appleIdentityToken: MR-179 / MR-2627 — with `appleNonce`,
-    ///   the nonce the server issued (`deletionAppleNonce()`). Sent together or
-    ///   not at all (`DeleteAccountBody`), and sent ONCE (`DeletionSend`).
+    ///   the nonce the server issued (`deletionAppleNonce(begunIn:)`). Sent
+    ///   together or not at all (`DeleteAccountBody`), and sent ONCE
+    ///   (`DeletionSend`).
+    /// - Parameter begunIn: the session of the tap. The deletion goes out with
+    ///   that session's sign-in or not at all. Whether its answer may change
+    ///   anything on the device is the caller's to ask
+    ///   (`DeletionSession.answer(to:)`).
     /// - Returns: the App Store / Google Play subscriptions the server reports
     ///   as STILL BILLING after the erasure (audit 2026-09-29, A-8 / C-9):
     ///   deleting the account cannot cancel them, so the caller tells the user
@@ -460,7 +467,8 @@ final class APIClient: @unchecked Sendable {
     /// - Throws: `DeletionRefusal` for the server's proof and two-factor
     ///   refusals; `DeletionStepUpFailure` for a 429 (with its wait), a 503
     ///   `step_up_unavailable` and a stale token on a deletion that carried the
-    ///   Apple proof; every other failure as before.
+    ///   Apple proof; `DeletionSessionOver` in place of a request once the
+    ///   session of the tap is over; every other failure as before.
     @discardableResult
     func deleteAccount(password: String?,
                        twoFactorCode: String? = nil,
@@ -468,7 +476,8 @@ final class APIClient: @unchecked Sendable {
                        accountNumber: String? = nil,
                        emailCode: String? = nil,
                        appleIdentityToken: String? = nil,
-                       appleNonce: String? = nil) async throws -> [StoreSubscriptionStillBilling] {
+                       appleNonce: String? = nil,
+                       begunIn: DeletionSession) async throws -> [StoreSubscriptionStillBilling] {
         // AUDIT-M-DRIFT: there is no `/auth/account` route. Erasure lives on the
         // GDPR controller at `@Controller('api/v1/gdpr')` + `@Delete('delete')`.
         // api.birdo.app proxies to Nest verbatim (no `uri strip_prefix /api` in
@@ -499,7 +508,7 @@ final class APIClient: @unchecked Sendable {
         // 401s (the password check, "Unable to verify identity") are never
         // resent, with or without a proof (review of #688, M1). `DeletionSend`
         // holds these rules, and reads the access token stored when each
-        // request is sent, never an older copy.
+        // request is sent, never an older copy and never another session's.
         let deletion = DeleteAccountBody(password: password,
                                          twoFactorCode: twoFactorCode,
                                          appleAuthorizationCode: appleAuthorizationCode,
@@ -520,6 +529,7 @@ final class APIClient: @unchecked Sendable {
             deletion,
             encoded: body,
             url: url,
+            in: begunIn,
             over: self,
             otherError: { failed, afterRenewal -> Error in
                 // As every other call: a 401 after the renewal is `.unauthorized`.
@@ -538,12 +548,10 @@ final class APIClient: @unchecked Sendable {
         case .held(let pending): throw DeletionHoldRefusal.alreadyPending(pending)
         case .unreadableHold: throw DeletionHoldRefusal.alreadyPending(nil)
         }
-        // PRIVACY: only after the erasure actually succeeded (performRequest
-        // throws otherwise, so a failed delete leaves the identity alone and the
-        // account stays usable). The deviceId would otherwise survive and link
-        // the NEXT account registered on this handset to the one just erased.
-        // Android does the same in `BirdoRepository`'s deletion path.
-        resetDeviceIdentity()
+        // Nothing on the device changes here: the caller finishes a confirmed
+        // erasure (`AuthViewModel.finishConfirmedDeletion`), the new device
+        // identity included, and never once somebody else is signed in.
+        //
         // Tolerant by design: the erasure has ALREADY happened, so an absent
         // field, an unexpected shape or an undecodable body must never turn
         // it into a thrown error. It simply means "nothing to report".
@@ -567,8 +575,10 @@ final class APIClient: @unchecked Sendable {
     /// - Throws: `DeletionRefusal` (2FA), `DeletionHoldRefusal` (409
     ///   `hold_unavailable`, 429 `too_many_attempts`, 503
     ///   `step_up_unavailable`, an already-pending hold the body does not
-    ///   name, an unexpected 2xx), or the generic errors.
-    func requestDeletionHold(password: String?, twoFactorCode: String?) async throws -> DeletionHoldAnswer {
+    ///   name, an unexpected 2xx), `DeletionSessionOver` in place of a request
+    ///   once the session of the tap (`begunIn`) is over, or the generic errors.
+    func requestDeletionHold(password: String?, twoFactorCode: String?,
+                             begunIn: DeletionSession) async throws -> DeletionHoldAnswer {
         let body = try encoder.encode(
             DeleteAccountBody(password: password, twoFactorCode: twoFactorCode, stepUpMethod: DeletionHold.method)
         )
@@ -580,10 +590,14 @@ final class APIClient: @unchecked Sendable {
                 body: body,
                 authenticated: true,
                 refreshOn401: true,
+                // Only the guard's 401 renews and sends again, as for the
+                // deletion (`DeletionSend`): a wrong password is checked once.
+                onlyOnTheGuards401: true,
                 // The proof refusals, a 409 naming the hold (an answer, not
                 // filed by this request: `DeletionHoldNamed`), then the hold's
                 // own 409 / 429 / 503. Pinned by HeldDeletionOriginTests.
-                refusal: DeletionHold.holdRequestRefusal
+                refusal: DeletionHold.holdRequestRefusal,
+                begunIn: begunIn
             )
         } catch let named as DeletionHoldNamed {
             return named.answer
@@ -714,7 +728,9 @@ final class APIClient: @unchecked Sendable {
     /// any call (issuing again only replaces the session's pending nonce).
     /// Every other failure throws a `DeletionAppleNonceFailure` (or the
     /// transport's error): there is never a nonce made on the device instead.
-    func deletionAppleNonce() async throws -> DeletionAppleNonce {
+    /// Asked for in the session the deletion was begun in (`begunIn`) or not at
+    /// all: `DeletionSessionOver`.
+    func deletionAppleNonce(begunIn: DeletionSession) async throws -> DeletionAppleNonce {
         let answer = try await performRequestAnswer(
             method: "POST",
             path: DeletionAppleNonce.path,
@@ -723,7 +739,8 @@ final class APIClient: @unchecked Sendable {
             refusalWithRetryAfter: { status, data, retryAfter -> Error? in
                 // 429 carries its wait in Retry-After (RateLimitGuard).
                 return DeletionAppleNonceFailure.classify(status: status, retryAfterHeader: retryAfter, body: data)
-            }
+            },
+            begunIn: begunIn
         )
         guard let issued = DeletionAppleNonce.decode(answer.data) else {
             throw DeletionAppleNonceFailure.unreadable
@@ -931,7 +948,8 @@ final class APIClient: @unchecked Sendable {
     }
 
     /// The access token on file, for a sign-out that must read it before the
-    /// keychain wipe (MR-2532, `releasePeerForSignOut`).
+    /// keychain wipe, and for an ordinary Disconnect (MR-2532,
+    /// `releasePeerForSignOut`).
     var storedAccessToken: String? { keychain.accessToken }
 
     /// MR-2532, owner decision 2026-11-24 ("never refresh at sign-out"): the
@@ -946,6 +964,10 @@ final class APIClient: @unchecked Sendable {
     /// replay a token a lost refresh already consumed, which the server reads
     /// as theft and answers by revoking every session and every WireGuard
     /// peer of the account. Never throws.
+    ///
+    /// Every other release beside a tunnel that is taken down, an ordinary
+    /// Disconnect's too, is this one as well (`VpnViewModel.releaseServerSlot`).
+    /// A renewal already on its way is not touched by it.
     func releasePeerForSignOut(keyId: String, bearer: String?) async {
         guard SignOutRevocation.releasesPeer(bearer: bearer, now: Date()), let bearer else { return }
         let encoded = keyId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? keyId
@@ -965,6 +987,9 @@ final class APIClient: @unchecked Sendable {
     /// Release the server-side WireGuard peer for a connection. The backend keeps
     /// the peer (and the user's connection slot) alive until this is called —
     /// tearing down only the local tunnel leaks the slot until it is evicted.
+    /// It renews the session on a 401: for a key this device does not ride, of a
+    /// rebuild in place (`VpnViewModel.release`). The key of a tunnel that is
+    /// taken down goes with `releasePeerForSignOut`.
     func disconnect(keyId: String) async throws {
         _ = try await performRequest(
             method: "DELETE",
@@ -1224,11 +1249,27 @@ final class APIClient: @unchecked Sendable {
         // over (MR-1771, MR-2500; RefreshAnswer.swift).
         let answer: (Data, HTTPURLResponse)
         do {
-            answer = try await rawRefreshRequest(body: body)
+            // Without an answer the same token is presented again, once or
+            // twice, while the server does not take a spent one for a theft
+            // yet (RenewalTries). An answer of any status ends that. Every
+            // request has the whole RenewalLimit.
+            answer = try await RenewalTries.startingNow().answer(
+                ask: { try await rawRefreshRequest(body: body) },
+                lost: {
+                    // Noted before the next try goes out: a 401 to that one may
+                    // come from the token this one spent (`endedInDoubt`).
+                    await refreshActor.backOff(serverWait: nil)
+                    startOnANewConnection()
+                },
+                mayAskAgain: {
+                    let signingOut = await refreshActor.signingOut
+                    let generation = await sessionGeneration.current
+                    return !signingOut && generation == generationAtStart && keychain.refreshToken == refresh
+                })
         } catch {
             // MR-2500: no answer at all (a timeout, no network, a TLS or pin
-            // failure). The token may well be good: keep it, and back off
-            // before it is presented again.
+            // failure), not to the further tries either. The token may well be
+            // good: keep it, and back off before it is presented again.
             await refreshActor.backOff(serverWait: nil)
             throw error
         }
@@ -1252,6 +1293,9 @@ final class APIClient: @unchecked Sendable {
             }
             await refreshActor.reset()
         case .dead:
+            // The renewal before this one got no verdict, so this token may be
+            // the one it used up.
+            let afterAnOpenRenewal = await refreshActor.holdOff.retryOwed
             await refreshActor.reset()
             // MR-2581 (I5 of the #653 review): a 401 ends only the session it
             // answered, as on Android. A sign-out may have landed while this
@@ -1266,7 +1310,8 @@ final class APIClient: @unchecked Sendable {
                   keychain.refreshToken == refresh else {
                 return
             }
-            deadRefreshToken.record(refresh)
+            deadRefreshToken.record(refresh, afterAnOpenRenewal: afterAnOpenRenewal,
+                                    namesAnotherReason: SignedOutReason.namesAnotherReason(in: data))
             endedSessionReason.record(SignedOutReason.named(in: data))
             throw APIError.unauthorized
         case .refused:
@@ -1369,6 +1414,19 @@ final class APIClient: @unchecked Sendable {
         deadRefreshToken.mayEndSession(stored: storedRefreshToken)
     }
 
+    /// Whether the 401 that ended the session may come from a renewal whose
+    /// answer was lost, and so says nothing about the account
+    /// (`DeadRefreshToken`).
+    func endedInDoubt(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.endedInDoubt(stored: storedRefreshToken)
+    }
+
+    /// Whether the 401 that ended the session can be the work of an erasure
+    /// (`DeadRefreshToken`). Asked while the session's token is still on file.
+    func mayMeanErased(storedRefreshToken: String?) -> Bool {
+        deadRefreshToken.mayMeanErased(stored: storedRefreshToken)
+    }
+
     /// MR-3300: why the server ended the last session, once
     /// (`EndedSessionReason`). `AuthViewModel` asks right before the sign-out.
     func takeSignedOutReason() -> SignedOutReason? {
@@ -1380,7 +1438,9 @@ final class APIClient: @unchecked Sendable {
     /// HTTP status precisely (definitive 401/403 vs transient 5xx). No auth
     /// header (the refresh token travels in the body) and no 401-refresh
     /// recursion. A thrown error here is a transport failure (URLError,
-    /// pin-cancel) and propagates unchanged — a TRANSIENT signal.
+    /// pin-cancel) and propagates unchanged — a TRANSIENT signal. It has
+    /// `RenewalLimit.seconds` in all, and past that `RenewalLimit.timedOut` is
+    /// thrown, a URLError like any other.
     private func rawRefreshRequest(body: Data) async throws -> (Data, HTTPURLResponse) {
         guard let url = URL(string: "/auth/refresh", relativeTo: baseURL),
               url.scheme?.lowercased() == "https" else {
@@ -1390,11 +1450,23 @@ final class APIClient: @unchecked Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        let (data, response) = try await session.data(for: request)
+        let renewal = request
+        let session = self.session
+        let (data, response) = try await RenewalLimit.within(RenewalLimit.seconds, ask: {
+            try await session.data(for: renewal)
+        })
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
         return (data, http)
+    }
+
+    /// The next request goes out on a new connection. The one an answer was
+    /// lost on may have been the tunnel's, or of a network the phone has left.
+    /// Apple's page of `URLSession.flush(completionHandler:)`: it "ensures that
+    /// future requests occur on a new TCP connection". Nobody waits for it.
+    private func startOnANewConnection() {
+        session.flush(completionHandler: {})
     }
 
     // MARK: - Device Identity
@@ -1470,9 +1542,10 @@ final class APIClient: @unchecked Sendable {
 
     /// PRIVACY: throw this install's device identity away and mint a new one.
     ///
-    /// Called on successful account deletion (GDPR Art. 17) so the identity dies
-    /// with the account it identified, and the next account registered on this
-    /// handset cannot be joined to the erased one. Android has done this since
+    /// Called on successful account deletion (GDPR Art. 17) by
+    /// `AuthViewModel.finishConfirmedDeletion`, so the identity dies with the
+    /// account it identified, and the next account registered on this handset
+    /// cannot be joined to the erased one. Android has done this since
     /// the SSAID work (`BirdoRepository` calls `resetDeviceIdentity()` in the
     /// deletion path); iOS had no equivalent, so an erased account's device
     /// fingerprint outlived the erasure.
@@ -1543,6 +1616,10 @@ final class APIClient: @unchecked Sendable {
         /// Refresh-and-retry there wastes a token rotation and replaces the
         /// backend's own explanation with a bogus "Session expired".
         refreshOn401: Bool = true,
+        /// With `refreshOn401`: renew for the JWT guard's own 401 only
+        /// (`DeletionWire.isGuardRefusal`). Any other 401 is the endpoint's
+        /// answer, and the same request again would be refused, and counted, again.
+        onlyOnTheGuards401: Bool = false,
         /// Opt IN to `APIError.serverRefusal`, which carries the backend's
         /// `details.code`/`details.reason` alongside the message.
         ///
@@ -1561,7 +1638,11 @@ final class APIClient: @unchecked Sendable {
         refusal: ((Int, Data) -> Error?)? = nil,
         /// As `refusal` (checked after it), with the answer's `Retry-After`
         /// header too: MR-2627's deletion nonce shows a 429's wait.
-        refusalWithRetryAfter: ((Int, Data, String?) -> Error?)? = nil
+        refusalWithRetryAfter: ((Int, Data, String?) -> Error?)? = nil,
+        /// A request of a deletion or of a hold: the session it was begun in.
+        /// It then goes out with that session's sign-in, first time and again,
+        /// or `DeletionSessionOver` is thrown in its place. Nil for any other.
+        begunIn: DeletionSession? = nil
     ) async throws -> (data: Data, status: Int) {
         guard let url = URL(string: path, relativeTo: baseURL) else {
             throw APIError.invalidURL
@@ -1576,7 +1657,7 @@ final class APIClient: @unchecked Sendable {
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
-        if authenticated, let token = keychain.accessToken {
+        if authenticated, let token = try await accessToken(begunIn: begunIn) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -1585,6 +1666,8 @@ final class APIClient: @unchecked Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw APIError.invalidResponse
         }
+        let turnedAway = Self.asksForARenewal(http.statusCode, data, onlyOnTheGuards401: onlyOnTheGuards401)
+        try await begunIn?.answered(http.statusCode, turnedAway: turnedAway)
 
         // A 401 that carries a structured `details.code` is the ENDPOINT'S OWN
         // refusal, never an expired access token, and must not be laundered
@@ -1611,7 +1694,7 @@ final class APIClient: @unchecked Sendable {
 
         // Handle 401 — refresh once, then retry. Concurrent 401s coalesce
         // through `refreshActor` so we never refresh twice in parallel.
-        if http.statusCode == 401 && authenticated && refreshOn401 && !isStructuredRefusal {
+        if turnedAway && authenticated && refreshOn401 && !isStructuredRefusal {
             do {
                 try await refreshActor.refresh { [weak self] in
                     try await self?.refreshTokens()
@@ -1631,13 +1714,16 @@ final class APIClient: @unchecked Sendable {
             retry.httpMethod = method
             retry.setValue(contentType, forHTTPHeaderField: "Content-Type")
             retry.httpBody = body
-            if let newToken = keychain.accessToken {
+            if let newToken = try await accessToken(begunIn: begunIn) {
                 retry.setValue("Bearer \(newToken)", forHTTPHeaderField: "Authorization")
             }
             let (retryData, retryResponse) = try await session.data(for: retry)
             guard let retryHttp = retryResponse as? HTTPURLResponse else {
                 throw APIError.invalidResponse
             }
+            let turnedAwayAgain = Self.asksForARenewal(retryHttp.statusCode, retryData,
+                                                       onlyOnTheGuards401: onlyOnTheGuards401)
+            try await begunIn?.answered(retryHttp.statusCode, turnedAway: turnedAwayAgain)
             guard (200...299).contains(retryHttp.statusCode) else {
                 if let refused = refusal?(retryHttp.statusCode, retryData) { throw refused }
                 if let refused = refusalWithRetryAfter?(retryHttp.statusCode, retryData,
@@ -1667,6 +1753,22 @@ final class APIClient: @unchecked Sendable {
             throw Self.error(status: http.statusCode, body: data, structured: structuredErrors)
         }
         return (data, http.statusCode)
+    }
+
+    /// Whether an answer asks for a renewal of the session: a 401, and where the
+    /// endpoint has refusals of its own under that status, the guard's alone.
+    private static func asksForARenewal(_ status: Int, _ body: Data, onlyOnTheGuards401: Bool) -> Bool {
+        guard status == 401 else { return false }
+        return !onlyOnTheGuards401
+            || DeletionWire.isGuardRefusal(DeletionHTTPAnswer(status: status, body: body, retryAfter: nil))
+    }
+
+    /// The access token stored now. For a request of a deletion or of a hold
+    /// the comparison of the session and the reading are one step
+    /// (`DeletionSession.accessToken`).
+    private func accessToken(begunIn: DeletionSession?) async throws -> String? {
+        guard let begunIn else { return keychain.accessToken }
+        return try await begunIn.accessToken { keychain.accessToken }
     }
 
     /// Surface the backend's own refusal text ("Port forwarding requires a
@@ -1745,6 +1847,7 @@ final class APIClient: @unchecked Sendable {
 extension APIClient: DeletionTransport {
     /// Read when each request is built, never kept: the DELETE carries the
     /// access token stored THEN, never a copy from when the nonce was fetched.
+    /// `DeletionSend` reads it through the deletion's `DeletionSession`.
     func accessTokenStoredNow() -> String? {
         keychain.accessToken
     }
@@ -2270,19 +2373,6 @@ struct RebuildRefusedError: Error, LocalizedError {
 }
 
 // MARK: - Apple in-app-purchase wire models
-
-/// The account is paying for the same service on two rails at once. Returned
-/// by /link rather than emailed, because an anonymous account has no email —
-/// and that is exactly the kind of account this happens to.
-struct AppleDuplicateBilling: Decodable, Sendable, Equatable {
-    /// "WEB" | "APPLE_APP_STORE" | ... — the OTHER rail, not this one.
-    let otherSource: String
-    let otherPlan: String
-    let otherPeriodEnd: String?
-    /// Server-authored, and the only string to show: it already names the
-    /// plan, the renewal date and where to cancel.
-    let message: String
-}
 
 /// `POST /payments/store/apple/link` success body.
 struct AppleLinkResult: Decodable, Sendable, Equatable {

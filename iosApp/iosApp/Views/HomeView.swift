@@ -64,7 +64,7 @@ struct HomeView: View {
             // Windows and Android); the connect transition still plays out.
             WorldGlobeView(servers: vpnVM.servers,
                            selectedServerId: vpnVM.activeMultiHop?.entry.id
-                               ?? vpnVM.selectedServer?.id,
+                               ?? vpnVM.shownServer?.id,
                            exitServerId: vpnVM.activeMultiHop?.exit.id,
                            isConnected: vpnVM.isProtected,
                            autoRotate: !vpnVM.isProtected)
@@ -477,6 +477,7 @@ struct HomeView: View {
     }
 
     private var statusIcon: String? {
+        if vpnVM.relayRecovery?.isUnderWay == false { return "exclamationmark.circle" }
         if vpnVM.isSwitching || vpnVM.relayRecovery != nil || vpnVM.connectionPhase == .reconnecting {
             return "arrow.triangle.2.circlepath"
         }
@@ -533,6 +534,11 @@ struct HomeView: View {
                                         tone: .neutral,
                                         icon: "shield")
                             .accessibilityLabel("Kill switch will arm once connected")
+                    case .lost:
+                        StatusBadgePill("Kill switch off until you reconnect",
+                                        tone: .warning,
+                                        icon: "shield.slash")
+                            .accessibilityLabel("Kill switch off until you reconnect")
                     case .hidden:
                         EmptyView()
                     }
@@ -553,7 +559,8 @@ struct HomeView: View {
     private var killSwitchChip: KillSwitchChip {
         KillSwitchChip.resolve(system: vpnVM.killSwitchSystem,
                                tunnelUp: vpnVM.isConnected,
-                               preferenceOn: settingsVM.killSwitchEnabled)
+                               preferenceOn: settingsVM.killSwitchEnabled,
+                               isLost: vpnVM.killSwitchLoss.isLost)
     }
 
     // MARK: - Bottom Action Panel (Android §3.4)
@@ -570,7 +577,21 @@ struct HomeView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.95)))
             }
 
-            if let trip = vpnVM.breakerTrip {
+            // A changed setting the running VPN does not use yet.
+            if let note = vpnVM.settingsNote {
+                SettingsNoteBanner(note)
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            }
+
+            if let words = vpnVM.leftVPNWords {
+                // The sign-in is over, and the VPN ran on. Before anything
+                // else: signing in again is what helps.
+                ErrorBanner(words, icon: "exclamationmark.circle")
+                PrimaryButton("Sign in", variant: .secondary, height: 44) {
+                    authVM.requestSignIn(.generic, saying: SignedOutNotice.expired)
+                }
+                .accessibilityIdentifier("home_expired_sign_in")
+            } else if let trip = vpnVM.breakerTrip {
                 // P1-ios-redial-loop-blackhole. Takes priority over `error`: the
                 // fail-open provokes an OS `.disconnected` whose generic
                 // "Tunnel failed: …" would otherwise land in `error` a moment
@@ -681,7 +702,7 @@ struct HomeView: View {
 
             connectButton
 
-            if isGuest { guestNote }
+            if isGuest, vpnVM.leftVPNWords == nil, authVM.keptNumber == nil { guestNote }
         }
         .frame(maxWidth: 480) // AdaptiveContainer parity (Android §8)
         .padding(.horizontal, BirdoTheme.Spacing.screenH)
@@ -693,8 +714,10 @@ struct HomeView: View {
                    value: vpnVM.isConnected)
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.error)
         .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.breakerTrip)
+        .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.leftVPNWords)
         .animation(anim(BirdoTheme.Motion.easeStandard()),
                    value: vpnVM.isReapplyingSettings)
+        .animation(anim(BirdoTheme.Motion.easeStandard()), value: vpnVM.settingsNote)
     }
 
     /// The standing promise, on the screen a guest lands on: an account buys
@@ -887,7 +910,7 @@ struct HomeView: View {
                                          style: .continuous)
                             .strokeBorder(BirdoTheme.hairlineSoft, lineWidth: 1)
                         Text(vpnVM.activeMultiHop?.entry.flag
-                            ?? vpnVM.selectedServer?.flag ?? "🌐")
+                            ?? vpnVM.shownServer?.flag ?? "🌐")
                             .birdoFont(22, max: 28)
                     }
                     .frame(width: 44, height: 44)
@@ -914,10 +937,13 @@ struct HomeView: View {
                                 .font(BirdoTheme.Fonts.bodySmall)
                                 .foregroundStyle(BirdoTheme.white60)
                         } else {
-                            WholeWordText(vpnVM.selectedServer?.name ?? "Select Server", lines: 1)
+                            // Never the app's own pick for the next connect as
+                            // the server of the running VPN.
+                            WholeWordText(vpnVM.shownServer?.name ?? RunningRoute.cardWord(vpnVM.tunnelPhase),
+                                          lines: 1)
                                 .birdoFont(15, weight: .semibold)
                                 .foregroundStyle(BirdoTheme.onSurface)
-                            if let server = vpnVM.selectedServer {
+                            if let server = vpnVM.shownServer {
                                 // Server load is never shown to users — it
                                 // still drives selection, so the subtitle is
                                 // the city alone, without a dangling separator.

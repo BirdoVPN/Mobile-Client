@@ -472,7 +472,8 @@ final class HeartbeatPolicyTests: XCTestCase {
     /// The fallback, only after the in-place attempt kept no new peer: the
     /// pre-MR-2525 path, disconnect-first behind the teardown gate, never the
     /// user's own connect (so neither refills the MR-2212 retry nor clears the
-    /// breaker on a single-hop session). A user who acted meanwhile wins.
+    /// breaker on a single-hop session), unless they picked a server during the
+    /// stop (LateDialTests). A user who acted meanwhile wins.
     func testTheFallbackIsTheOldDisconnectFirstPath() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
         let rebuild = slice(vm, from: "private func rebuildDisconnectFirst(", to: "\n    }\n")
@@ -585,12 +586,13 @@ final class HeartbeatPolicyTests: XCTestCase {
             XCTAssertEqual(HeartbeatRedial.directive(after: step), .disconnectFirst(releaseNewKey: false), "\(step)")
         }
         XCTAssertEqual(Set(HeartbeatRedialStep.allCases.map { "\($0)" }),
-                       Set((afterTheMint + [.sessionNotUp, .mintFailed, .mintRefused, .userActed, .newPeerHandshaked])
+                       Set((afterTheMint + [.sessionNotUp, .mintFailed, .mintRefused, .mintPutOff, .userActed,
+                                            .newPeerHandshaked])
                            .map { "\($0)" }),
                        "a new step must be placed in this table on purpose")
     }
 
-    /// A server that ANSWERED the in-place request with a refusal or an error
+    /// A server whose answer to the in-place request stands (`RedialAnswer`)
     /// has given the outcome, as it would to the disconnect-first path's own
     /// dial: the session ends with its words and nothing is asked again. Only
     /// an unanswered request (a transport failure, the cap) earns that second
@@ -607,6 +609,14 @@ final class HeartbeatPolicyTests: XCTestCase {
         XCTAssertFalse(HeartbeatRedial.serverAnswered(URLError(.networkConnectionLost)))
         XCTAssertFalse(HeartbeatRedial.serverAnswered(URLError(.cancelled)), "a failed TLS pin check is no answer")
         XCTAssertFalse(HeartbeatRedial.serverAnswered(CancellationError()), "the cap is no answer")
+    }
+
+    /// An answer that passes ends nothing: no stop, no dial outside the tunnel,
+    /// and no key to give back. The request is made again (RedialPauseTests).
+    func testARequestThatWasPutOffIsMadeAgainAndNothingEnds() {
+        for step in HeartbeatRedialStep.allCases {
+            XCTAssertEqual(HeartbeatRedial.directive(after: step) == .askAgain, step == .mintPutOff, "\(step)")
+        }
     }
 
     /// The user acting meanwhile (a disconnect, a sign-out) wins: the attempt

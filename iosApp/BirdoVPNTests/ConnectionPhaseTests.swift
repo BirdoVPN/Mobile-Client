@@ -521,7 +521,7 @@ final class ConnectionPhaseTests: XCTestCase {
             XCTFail("noteHandshake no longer clears the drop's banner only after the recovery ended")
         }
         XCTAssertTrue(vm.contains("$0.systemChanged(redialsOnDrop: state?.redialsOnDrop ?? false)"))
-        XCTAssertTrue(vm.contains("awaitingRedial: isAwaitingRedial,"))
+        XCTAssertTrue(vm.contains("awaitingRedial: isAwaitingRedial || isRenewing,"))
 
         let home = try source("iosApp/Views/HomeView.swift")
         XCTAssertTrue(home.contains("ConnectAction.resolve(phase: vpnVM.connectionPhase,"))

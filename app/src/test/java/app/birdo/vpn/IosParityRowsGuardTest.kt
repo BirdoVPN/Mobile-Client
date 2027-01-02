@@ -166,17 +166,19 @@ class IosParityRowsGuardTest {
      * AuthViewModel — which the test bundle cannot compile — makes them.
      */
     @Test
-    fun `no anonymous account number outlives its session`() {
+    fun `an anonymous account number outlives only a sign-in that ran out`() {
         val auth = source("$ios/ViewModels/AuthViewModel.swift")
         val init = auth.substringAfter("init(api: APIClient = .shared").substringBefore("\n    }\n")
         assertTrue("AuthViewModel.init is gone", init.length < auth.length)
-        // The expired-session clean-up: clear() alone kept anonymous_id.
-        assertFalse("the expired-session clean-up keeps the account number", "keychain.clear()" in init)
-        assertTrue("the expired-session clean-up must be a full local wipe", "LocalSignOut.wipe(keychain)" in init)
-        // The one-time purge of what older builds left after a sign-out.
+        // A previous install's session goes with its account number: clear() alone keeps it.
+        assertFalse("the clean-up of a previous install keeps the account number", "keychain.clear()" in init)
+        assertTrue("the clean-up of a previous install must be a full local wipe", "LocalSignOut.wipe(keychain)" in init)
+        // A sign-in that ran out leaves its number, and no start removes a stored one.
+        assertFalse("a start removes a stored account number", "clearAnonymousId" in init || "AnonymousNumberRecord" in init)
+        val ended = auth.substringAfter("private func endStoredSignIn() {").substringBefore("\n    }\n")
         assertTrue(
-            "older builds' leftover numbers are never purged",
-            "AnonymousNumberRecord.purgeStaleOnLaunch(" in init && "signedIn: sessionLive" in init,
+            "only a sign-in that ran out may leave its account number",
+            "case .ranOut: break\n        case .ended: keychain.clearAnonymousId()\n" in ended,
         )
         // An anonymous sign-in without a number records none.
         val complete = auth.substringAfter("private func completeAuthentication(")

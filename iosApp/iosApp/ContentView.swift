@@ -187,6 +187,10 @@ struct ContentView: View {
             authVM.onLogout = { [weak vpnVM] in
                 vpnVM?.resetForLogout()
             }
+            // A sign-in while the VPN of an earlier one still runs.
+            authVM.onSignedIn = { [weak vpnVM] keepsVPN in
+                vpnVM?.signedIn(keepsVPN: keepsVPN)
+            }
 
             // App Store purchase rail (Guideline 3.1.1). Wired here for the
             // same reason as the hooks above: this is the one place that can
@@ -224,7 +228,10 @@ struct ContentView: View {
         // through the binding, leaving a pending continuation armed and an
         // in-flight mint running.
         .sheet(isPresented: $authVM.isPresentingSignIn,
-               onDismiss: { authVM.dismissSignIn() }) {
+               onDismiss: {
+                   authVM.dismissSignIn()
+                   authVM.signInSheetGone()
+               }) {
             Group {
                 if authVM.hasConsented {
                     LoginView(isSheet: true)
@@ -244,6 +251,7 @@ struct ContentView: View {
             // lose it. Every other step is freely dismissable.
             .interactiveDismissDisabled(authVM.createdAnonymousId != nil)
             .modifier(SignInSheetSizing())
+            .onAppear { authVM.signInSheetAppeared() }
         }
         // After an account deletion: store subscriptions the server says are
         // STILL BILLING. Deleting a Birdo account cannot cancel an App Store or
@@ -252,9 +260,10 @@ struct ContentView: View {
         // send the list.
         .alert("Store subscription still active",
                isPresented: Binding(
-                   get: { !authVM.storeSubscriptionsStillBilling.isEmpty },
+                   get: { authVM.showsStoreBillingNotice },
                    set: { presented in
-                       if !presented { authVM.storeSubscriptionsStillBilling = [] }
+                       // Not when it only makes room for the sign-in sheet.
+                       if !presented, authVM.showsStoreBillingNotice { authVM.storeSubscriptionsStillBilling = [] }
                    }),
                actions: {
                    if authVM.storeSubscriptionsStillBilling.contains(where: { $0.isAppStore }) {
@@ -332,12 +341,22 @@ struct ContentView: View {
             if loggedIn { authVM.isPresentingSignIn = false }
             // Signing OUT abandons any purchase intent. Keeping it would charge
             // whoever signs in next on this device.
-            if !loggedIn { storeVM.cancelPendingPurchase() }
+            if !loggedIn {
+                storeVM.cancelPendingPurchase()
+                // Nor may the next account see the last one's purchase banners,
+                // or inherit its refusals.
+                storeVM.forgetAccount()
+            }
             // Either direction lands on Connect: a fresh session starts there
             // (Android's navigate-Home-clearing-backstack), and a sign-out
             // should not leave the user staring at a tab that just turned into
             // a sign-in prompt.
             selectedTab = .home
+        }
+        // Said here and not by the banner: Home and the settings screens stay
+        // mounted, and each would say it.
+        .onChange(of: vpnVM.settingsNote) { _, note in
+            if let note { AccessibilityAnnouncer.post(note) }
         }
         .onChange(of: scenePhase) { _, phase in
             // P1-ios-redial-loop-blackhole: the recovery hook the user actually
@@ -353,7 +372,8 @@ struct ContentView: View {
             vpnVM.checkCircuitBreaker()
             // MR-1771 / MR-2500: a token refresh the server held or that is
             // backing off is retried on coming back, once its wait is over.
-            // No timer: a backgrounded app sends nothing.
+            // No timer for a held one: in the background only a renewal that
+            // is still under way asks again by itself (RenewalTries).
             Task { @MainActor in await authVM.retryHeldRefresh() }
         }
         .onOpenURL { url in

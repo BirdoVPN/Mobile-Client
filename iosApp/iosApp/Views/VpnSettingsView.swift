@@ -96,6 +96,7 @@ struct VpnSettingsView: View {
                     .padding(.vertical, 8)
                     .adaptiveColumn()
                 }
+                .settingsNote(vpnVM.settingsNote)
             }
         }
         .overlay(alignment: .bottom) { reapplyToast }

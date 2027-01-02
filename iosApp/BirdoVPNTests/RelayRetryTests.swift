@@ -526,9 +526,10 @@ final class RelayRetryTests: XCTestCase {
         XCTAssertTrue(refill.contains("relayRetryBudget.refill()"))
         // MR-2624: a live switch of the user's own is a new start too, and a
         // rebuild's new peer that answered is a proven handshake too
-        // (LiveSwitchRetryTests pins where).
-        XCTAssertEqual(vm.components(separatedBy: "relayRetryBudget.refill()").count - 1, 4,
-                       "refilled by a user's connect or live switch and by a proven handshake, nowhere else")
+        // (LiveSwitchRetryTests pins where). So is a pair the user picks
+        // (MultiHopPickTests).
+        XCTAssertEqual(vm.components(separatedBy: "relayRetryBudget.refill()").count - 1, 5,
+                       "refilled by a user's connect, live switch or pair and by a proven handshake, nowhere else")
     }
 
     /// Owner decision, 2026-11-19: the retry hands `next` the list the failed

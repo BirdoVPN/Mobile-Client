@@ -81,4 +81,73 @@ final class KillSwitchChipTests: XCTestCase {
         XCTAssertEqual(chip(nil, up: false, toggle: true), .armsOnConnect)
         XCTAssertEqual(chip(nil, up: false, toggle: false), .hidden)
     }
+
+    // MARK: - A session that has lost its rule
+
+    /// Said only while it is so: a session up, the toggle on, and no rule.
+    func testALostRuleIsSaidWhileTheToggleIsOn() {
+        func lost(_ system: KillSwitchSystemState?, up: Bool, toggle: Bool) -> KillSwitchChip {
+            KillSwitchChip.resolve(system: system, tunnelUp: up, preferenceOn: toggle, isLost: true)
+        }
+        XCTAssertEqual(lost(disarmed, up: true, toggle: true), .lost)
+        XCTAssertEqual(lost(disarmed, up: true, toggle: false), .hidden, "switched off in the app")
+        XCTAssertEqual(lost(disarmed, up: false, toggle: true), .armsOnConnect)
+        XCTAssertEqual(lost(armed, up: true, toggle: true), .active, "the system has the rule")
+        XCTAssertEqual(lost(armed, up: false, toggle: true), .blocking)
+    }
+
+    /// `KillSwitchLoss` over one session, as (what was read, is a session up).
+    private func isLost(after readings: [(KillSwitchSystemState?, Bool)]) -> Bool {
+        var loss = KillSwitchLoss()
+        for (system, up) in readings { loss.reads(system, sessionUp: up) }
+        return loss.isLost
+    }
+
+    func testARuleThatIsGoneIsLost() {
+        XCTAssertTrue(isLost(after: [(armed, true), (disarmed, true)]))
+        // Only "Connect On Demand" switched off: the rule itself is still there.
+        let switchedOff = KillSwitchSystemState(configurationEnabled: true, onDemandEnabled: false,
+                                                hasConnectRule: true, includeAllNetworks: true)
+        XCTAssertTrue(isLost(after: [(armed, true), (switchedOff, true)]))
+        // It stays lost over readings that say nothing or the same again.
+        XCTAssertTrue(isLost(after: [(armed, true), (disarmed, true), (nil, true)]))
+        XCTAssertTrue(isLost(after: [(armed, true), (disarmed, true), (disarmed, true)]))
+        XCTAssertFalse(isLost(after: [(armed, true), (nil, true)]), "nobody has seen that it is gone")
+    }
+
+    /// Each session begins without the rule: nothing is lost then.
+    func testBeforeTheRuleWasOnNothingIsLost() {
+        XCTAssertFalse(isLost(after: [(disarmed, true), (disarmed, true)]))
+        XCTAssertFalse(isLost(after: [(disarmed, true), (armed, true)]))
+        XCTAssertFalse(isLost(after: []))
+    }
+
+    func testARuleThatIsBackIsNotLost() {
+        XCTAssertFalse(isLost(after: [(armed, true), (disarmed, true), (armed, true)]))
+    }
+
+    /// The end of a session, or the app's own stop, takes the rule off. That is
+    /// no loss, and the next session starts anew.
+    func testTheAppsOwnStopIsNoLoss() {
+        XCTAssertFalse(isLost(after: [(armed, true), (disarmed, false)]))
+        XCTAssertFalse(isLost(after: [(armed, true), (disarmed, true), (disarmed, false), (disarmed, true)]))
+    }
+
+    /// Every state that Home shows goes through the loss, and Home shows it.
+    func testHomeShowsTheLoss() throws {
+        let iosRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        func code(_ path: String) throws -> String {
+            let text = try String(contentsOf: iosRoot.appendingPathComponent(path), encoding: .utf8)
+            return SwiftSourceScan.code(text.replacingOccurrences(of: "\r\n", with: "\n"))
+                .components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        let vm = try code("iosApp/ViewModels/VpnViewModel.swift")
+        XCTAssertTrue(vm.contains("@Published private(set) var killSwitchSystem: KillSwitchSystemState? { didSet { "
+            + "var loss = killSwitchLoss loss.reads(killSwitchSystem, sessionUp: isConnected && !isTearingDownForRedial) "
+            + "if loss != killSwitchLoss { killSwitchLoss = loss } } }"))
+        let home = try code("iosApp/Views/HomeView.swift")
+        XCTAssertTrue(home.contains("isLost: vpnVM.killSwitchLoss.isLost)"))
+        XCTAssertTrue(home.contains(
+            "case .lost: StatusBadgePill(\"Kill switch off until you reconnect\", tone: .warning, icon: \"shield.slash\")"))
+    }
 }

@@ -180,6 +180,9 @@ enum HostKeychainItem: String, CaseIterable, Sendable {
     case userEmail = "user_email"
     case deviceId = "device_id"
     case anonymousId = "anonymous_id"
+    /// The number of an anonymous account whose sign-in ran out (`KeptNumber`).
+    /// No session item: neither a sign-in's write nor a sign-out touches it.
+    case keptAnonymousId = "kept_anonymous_id"
     case signInMethod = "sign_in_method"
     /// MR-179 (hold origin): the id of the deletion hold this session filed.
     /// Session-scoped like the sign-in method.
@@ -193,8 +196,8 @@ enum HostKeychainItem: String, CaseIterable, Sendable {
     /// cannot touch the session (BirdoPQManager).
     var service: String {
         switch self {
-        case .accessToken, .refreshToken, .userEmail, .deviceId, .anonymousId, .signInMethod,
-             .heldDeletionFiledHere:
+        case .accessToken, .refreshToken, .userEmail, .deviceId, .anonymousId, .keptAnonymousId,
+             .signInMethod, .heldDeletionFiledHere:
             return "app.birdo.vpn"
         case .pqKeypair:
             return "app.birdo.vpn.pq"

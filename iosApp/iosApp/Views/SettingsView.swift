@@ -114,6 +114,7 @@ struct SettingsView: View {
                 .padding(.vertical, BirdoTheme.Spacing.screenV)
                 .adaptiveColumn()
             }
+            .settingsNote(vpnVM.settingsNote)
         }
         .modifier(HideNavigationBar())
         .navigationDestination(isPresented: $showSubscription) { SubscriptionView() }

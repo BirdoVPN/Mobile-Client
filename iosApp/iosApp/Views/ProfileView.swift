@@ -398,6 +398,8 @@ struct ProfileView: View {
                     .birdoFont(11)
                     .foregroundStyle(BirdoTheme.onSurfaceMuted)
                     .lineLimit(1)
+                    // VoiceOver would read the arrow of a pair as a symbol.
+                    .accessibilityLabel(connectionDetail.replacingOccurrences(of: " → ", with: " to "))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             Image(systemName: "shield")
@@ -956,14 +958,16 @@ struct ProfileView: View {
 
     /// Android shows "Public IP · {ip}" here, polled from the running VPN
     /// service — iOS has no public-IP plumbing, so the connected state names
-    /// the selected server instead of showing a stale prompt.
+    /// the server of the running VPN instead of showing a stale prompt: both
+    /// servers of a Multi-Hop pair, and none while its route is not known.
     private var connectionDetail: String {
         switch vpnVM.tunnelPhase {
         case .protected:
-            if let server = vpnVM.selectedServer { return "Connected · \(server.name)" }
+            if let mh = vpnVM.activeMultiHop { return "Connected · \(mh.entry.name) → \(mh.exit.name)" }
+            if let server = vpnVM.shownServer { return "Connected · \(server.name)" }
             return "Connected"
         case .connecting:
-            return vpnVM.selectedServer?.name ?? "Setting up the tunnel"
+            return vpnVM.shownServer?.name ?? "Setting up the tunnel"
         case .disconnected:
             return "Tap Connect to start"
         }

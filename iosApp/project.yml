@@ -231,6 +231,10 @@ targets:
     sources:
       - path: BirdoVPNTests
       - path: iosApp/Services/MultiHopRoute.swift
+      # A pair picked over a running VPN: which pairs are offered, and the order
+      # of asking, swapping, stopping and going back. Foundation-only, run by
+      # MultiHopPickTests; VpnViewModel and MultiHopView cannot be compiled here.
+      - path: iosApp/Services/MultiHopPick.swift
       # P1-ios-redial-loop-blackhole. Foundation-only by design (the keychain
       # half lives in TunnelBreakerStore.swift, which is deliberately NOT here)
       # so the re-dial budget, the trip and every reset condition are unit
@@ -249,6 +253,11 @@ targets:
       # functions precisely so they can be asserted here, with no StoreKit, no
       # sandbox Apple ID, no app host and no network.
       - path: iosApp/Services/StoreCatalog.swift
+      # Whether the App Store's payment sheet may open, from the server's
+      # answers about the subscriptions this Apple Account already has.
+      # Foundation-only, pinned by PurchaseCheckTests; it builds on
+      # StoreCatalog above, StoreKitService (StoreKit) asks it.
+      - path: iosApp/Services/PurchaseCheck.swift
       # Mobile-Client #159 live rebuild. Foundation-only by design: the "server
       # does not know `rebuild`" classification, the deferredKeyId check and
       # the decision table that decides whether a live, kill-switched session
@@ -300,6 +309,17 @@ targets:
       # started cold, and when a rebuild or a move may use it. Foundation-only,
       # pinned by HeartbeatRouteTests; VpnViewModel cannot be compiled here.
       - path: iosApp/Services/HeartbeatRoute.swift
+      # What the app knows of the route of a VPN that runs already, and what a
+      # changed setting and the screens may do with it. Foundation-only, pinned
+      # by RunningRouteTests.
+      - path: iosApp/Services/RunningRoute.swift
+      # What becomes of the VPN and of the account number when a sign-in is
+      # over, and of a VPN whose key is gone. Foundation and CryptoKit only,
+      # pinned by SessionExpiryTests.
+      - path: iosApp/Services/SessionExpiry.swift
+      # The account number that stays when a sign-in ran out. Foundation only,
+      # pinned by KeptNumberTests.
+      - path: iosApp/Services/KeptNumber.swift
       # MR-2524 review: the heartbeat records (hand-off, last good beat) over a
       # slots seam, run in memory by HeartbeatRecordsTests; the keychain slots
       # (TunnelBreakerStore, Security) cannot be reached from this bundle.
@@ -389,6 +409,14 @@ targets:
       # by DeletionAppleNonceTests; APIClient, AuthViewModel and
       # AppleSignInService cannot be compiled into this bundle.
       - path: iosApp/Services/DeletionAppleNonce.swift
+      # The session a deletion or a hold was begun in: its requests carry that
+      # session's sign-in or none, and only there an answer counts.
+      # Foundation-only, pinned by DeletionSessionTests.
+      - path: iosApp/Services/DeletionSession.swift
+      # The check after a deletion whose answer was lost: when to ask for the
+      # account, and what the answers mean together. Foundation-only, pinned by
+      # DeletionCheckTests.
+      - path: iosApp/Services/DeletionCheck.swift
       # A-M38: the scaled typography tokens and their modifier. SwiftUI-only
       # (no app types), pinned by DynamicTypeTests at .large and at the
       # accessibility sizes.
@@ -461,6 +489,14 @@ targets:
       # ConnectRetryAfter (the file above). APIClient.swift (its caller)
       # cannot be compiled into this bundle.
       - path: iosApp/Services/RefreshAnswer.swift
+      # The total time one request of a session renewal may take.
+      # Foundation-only, run by RenewalLimitTests; APIClient (its caller)
+      # cannot be compiled into this bundle.
+      - path: iosApp/Services/RenewalLimit.swift
+      # A session renewal without an answer asks again by itself: how often,
+      # until when, and after which errors. Foundation-only, run by
+      # RenewalTriesTests; APIClient (its caller) cannot be compiled here.
+      - path: iosApp/Services/RenewalTries.swift
       # MR-2581: which session a 401 ended (DeadRefreshToken). Foundation-only,
       # pinned by SessionEndFenceTests; APIClient and AuthViewModel (its
       # callers) cannot be compiled into this bundle.
@@ -496,6 +532,9 @@ targets:
       # Foundation-only by design, pinned by KillSwitchChipTests; VPNManager
       # (NetworkExtension) and HomeView cannot be compiled into this bundle.
       - path: iosApp/Services/KillSwitchChip.swift
+      # The second try to save the kill switch's rule on the system's own copy
+      # of the VPN profile. Foundation-only, pinned by ProfileSaveTests.
+      - path: iosApp/Services/ProfileSave.swift
       # MR-1094: the App Lock's decisions (turn on only with a passcode, a
       # removed passcode switches it off with a notice, no fail-open, only the
       # background re-locks, the account number asks whenever a passcode
@@ -521,11 +560,20 @@ targets:
       # Asking a silent server again when nothing else would, and the
       # notification when the VPN ends all the same. Foundation-only.
       - path: iosApp/Services/TunnelRetry.swift
+      # Whether iOS dials the tunnel again, as far as anybody knows.
+      # Foundation-only, pinned by OnDemandMarkTests.
+      - path: iosApp/Services/OnDemandMark.swift
       - path: iosApp/Services/TunnelEndNotice.swift
-      # The time iOS lends the app while it stops the tunnel and dials again.
+      # The time iOS lends the app while it stops the tunnel and dials again,
+      # and while it renews the session.
       # Foundation-only, pinned by BackgroundTimeTests; iOS's own two calls are
       # in PlatformCompat.swift (above).
       - path: iosApp/Services/BackgroundTime.swift
+      # How long the app waits before it asks the server again for a new key
+      # while the VPN stays up, and which answers are worth it. Foundation-only,
+      # pinned by RedialPauseTests; VpnViewModel (its caller) cannot be compiled
+      # into this bundle.
+      - path: iosApp/Services/RedialPause.swift
       # MR-1728: the kill switch's protocol flags, APNs and device-communication
       # exemptions included. Foundation-only by design, pinned by
       # KillSwitchProfileTests; VPNManager (NetworkExtension) cannot be compiled
@@ -658,6 +706,9 @@ targets:
       # What it does about a dead tunnel that nothing would dial again, and what
       # the user is told when that tunnel ends. Foundation-only.
       - path: iosApp/Services/TunnelRetry.swift
+      # Whether iOS would dial again: the app writes it, this extension goes by
+      # it and takes it back to "unsure" after a stop from outside.
+      - path: iosApp/Services/OnDemandMark.swift
       - path: iosApp/Services/TunnelEndNotice.swift
       # Owner item 96: the heartbeat sends the SAME User-Agent and
       # X-Desktop-Client as the host APIClient, so a Mac names itself macOS on

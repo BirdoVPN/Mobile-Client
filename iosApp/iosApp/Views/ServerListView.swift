@@ -63,8 +63,10 @@ struct ServerListView: View {
     private var isGuest: Bool { authVM.isGuest }
 
     /// A tap on another server was refused because a Multi-Hop session is up.
+    /// Also when the app only knows that it is a pair.
     private var switchRefused: Bool {
         MultiHopSwitchRefusal.belongsInServerList(error: vpnVM.error, multiHopUp: vpnVM.activeMultiHop != nil)
+            || MultiHopSwitchRefusal.belongsInServerList(error: vpnVM.error, multiHopUp: vpnVM.runsKeptPair)
     }
 
     private var filteredLocations: [PublicLocation] {
@@ -393,7 +395,7 @@ struct ServerListView: View {
                     ForEach(filtered) { server in
                         ServerRow(
                             server: server,
-                            isSelected: server.id == vpnVM.selectedServer?.id,
+                            isSelected: server.id == vpnVM.shownServer?.id,
                             // Connected / Switching bind to the node the tunnel
                             // is ACTUALLY on (captured at connect), never to
                             // selectedServer — otherwise tapping a new server

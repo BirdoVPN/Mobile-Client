@@ -250,9 +250,12 @@ final class DeletionAppleNonceTests: XCTestCase {
         DeletionHTTPAnswer(status: status, body: Data(json.utf8), retryAfter: retryAfter)
     }
 
+    /// Sent in the session it was begun in, which nothing here ends
+    /// (DeletionSessionTests ends it).
     private func send(_ body: DeleteAccountBody, over wire: Wire) async throws -> DeletionHTTPAnswer {
         let encoded = try JSONEncoder().encode(body)
-        return try await DeletionSend.send(body, encoded: encoded, url: url, over: wire,
+        let session = await DeletionSession(epoch: 1, now: { 1 })
+        return try await DeletionSend.send(body, encoded: encoded, url: url, in: session, over: wire,
                                            otherError: { answer, afterRenewal -> Error in
                                                Generic(status: answer.status, afterRenewal: afterRenewal)
                                            })
@@ -779,13 +782,12 @@ final class DeletionAppleNonceTests: XCTestCase {
         XCTAssertLessThan(named.lowerBound, unauthorized.lowerBound)
     }
 
-    /// Review of #695, L1: the renewal returned normally (a sign-out landed
-    /// meanwhile, so nothing is stored; or the renewed session was ended on
-    /// the server), and the JWT guard refused the resend again. No password
-    /// was checked: the session has ended. APIClient maps a 401 after the
-    /// renewal to `.unauthorized`, shown as "Incorrect password", so the guard
-    /// refusal is named here first. The password check's own 401 after a
-    /// renewal is still the generic answer, shown as before.
+    /// Review of #695, L1: the renewal returned normally, the renewed session
+    /// was then ended on the server, and the JWT guard refused the resend
+    /// again. No password was checked: the session has ended. APIClient maps a
+    /// 401 after the renewal to `.unauthorized`, shown as "Incorrect password",
+    /// so the guard refusal is named here first. The password check's own 401
+    /// after a renewal is still the generic answer, shown as before.
     func testAGuardRefusalAfterARenewalThatWorkedIsTheSessionEnding() async {
         let guardRefusal = #"{"statusCode":401,"message":"Unauthorized"}"#
         let passwordRefusal = #"{"statusCode":401,"error":"Unauthorized","message":"Incorrect password","details":{"stepUp":["password"]}}"#
@@ -932,7 +934,7 @@ final class DeletionAppleNonceTests: XCTestCase {
     func testTheNonceIsRequestedAsTheContractSays() throws {
         XCTAssertEqual(DeletionAppleNonce.path, "/api/v1/gdpr/delete/apple-nonce")
         let client = try source("iosApp/Services/APIClient.swift")
-        let fetch = slice(client, from: "func deletionAppleNonce() async throws -> DeletionAppleNonce {", to: "\n    }\n")
+        let fetch = slice(client, from: "func deletionAppleNonce(begunIn: DeletionSession) async throws -> DeletionAppleNonce {", to: "\n    }\n")
         XCTAssertTrue(fetch.contains("method: \"POST\""))
         XCTAssertTrue(fetch.contains("path: DeletionAppleNonce.path"))
         XCTAssertTrue(fetch.contains("body: nil"))
@@ -958,9 +960,9 @@ final class DeletionAppleNonceTests: XCTestCase {
     /// after a failed nonce request, and sends each proof once.
     func testTheViewModelFetchesTheNonceFirstAndSendsTheProofOnce() throws {
         let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
-        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded() async -> Bool {", to: "\n    }\n")
+        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded(in session: DeletionSession) async -> Bool {", to: "\n    }\n")
         XCTAssertTrue(step.contains("DeletionAppleFlow.run("))
-        XCTAssertTrue(step.contains("api.deletionAppleNonce()"))
+        XCTAssertTrue(step.contains("api.deletionAppleNonce(begunIn: session)"))
         XCTAssertTrue(step.contains("credentialForAccountDeletion(hashedNonce:"))
         XCTAssertTrue(step.contains("deletionApple.reset()"), "a failed nonce request is not asked again on the next tap")
         XCTAssertFalse(step.contains("proofForAccountDeletion("))
@@ -974,9 +976,9 @@ final class DeletionAppleNonceTests: XCTestCase {
     /// nonce path; closing the dialog forgets it.
     func testTheViewModelFetchesANonceOnlyForTheIdentityTokenPath() throws {
         let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
-        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded() async -> Bool {", to: "\n    }\n")
+        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded(in session: DeletionSession) async -> Bool {", to: "\n    }\n")
         let gate = try XCTUnwrap(step.range(of: "if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {"))
-        let nonce = try XCTUnwrap(step.range(of: "api.deletionAppleNonce()"))
+        let nonce = try XCTUnwrap(step.range(of: "api.deletionAppleNonce(begunIn: session)"))
         let otherwise = try XCTUnwrap(step.range(of: "} else {"))
         let codeOnly = try XCTUnwrap(step.range(of: "apple.authorizationCodeForAccountDeletion()"))
         XCTAssertTrue(gate.lowerBound < nonce.lowerBound && nonce.lowerBound < otherwise.lowerBound
@@ -1003,7 +1005,7 @@ final class DeletionAppleNonceTests: XCTestCase {
                       "the preflight's two_factor is not asked up front")
         let delete = slice(vm, from: "func deleteAccount(password: String?,", to: "\n    }\n")
         let codeCheck = try XCTUnwrap(delete.range(of: "if deleteRequiresTwoFactor {"))
-        let appleStep = try XCTUnwrap(delete.range(of: "await runAppleReauthStepIfNeeded()"))
+        let appleStep = try XCTUnwrap(delete.range(of: "await runAppleReauthStepIfNeeded(in: session)"))
         XCTAssertTrue(codeCheck.lowerBound < appleStep.lowerBound)
     }
 
@@ -1023,7 +1025,7 @@ final class DeletionAppleNonceTests: XCTestCase {
     /// server's refusal), D2 (the fallback only when not enforced).
     func testTheViewModelOffersTheSheetAgainAndFallsBackOnlyWhenNotEnforced() throws {
         let vm = try source("iosApp/ViewModels/AuthViewModel.swift")
-        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded() async -> Bool {", to: "\n    }\n")
+        let step = slice(vm, from: "private func runAppleReauthStepIfNeeded(in session: DeletionSession) async -> Bool {", to: "\n    }\n")
         XCTAssertTrue(step.contains("|| deletionApple.identityTokenRequired"),
                       "a server's apple_reauth_* answer does not bring the sheet")
         XCTAssertTrue(step.contains("deletionApple.record(outcome, appleRequired: appleRequired)"))

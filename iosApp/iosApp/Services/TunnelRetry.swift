@@ -54,6 +54,20 @@ enum TunnelRetry {
         }
     }
 
+    /// Ask in place, and never cancel? While nobody knows whether iOS would dial
+    /// the tunnel again (`OnDemandMark.unsure`), a cancel can be the end of the
+    /// VPN and of its block. So a dead tunnel stays, also one that was never
+    /// answered, and the server is asked as `TunnelPatience` says.
+    static func neverCancels(mark: OnDemandMark, decision: DeadTunnelProbe.Decision) -> Bool {
+        guard mark == .unsure else { return false }
+        switch decision {
+        case .redialOnly, .charge:
+            return true
+        case .keepWatching, .done:
+            return false
+        }
+    }
+
     /// The attempts.
     ///
     /// - Parameters:
@@ -100,6 +114,8 @@ struct TunnelRetryBudget: Equatable, Sendable {
     private var answeredAt: TimeInterval?
     /// The received bytes of the first reading `provenAfter` later.
     private var receivedThen: Int64?
+    /// The attempts that nobody waits for (`TunnelRetry.neverCancels`).
+    private(set) var patience = TunnelPatience()
 
     init() {}
 
@@ -127,11 +143,20 @@ struct TunnelRetryBudget: Equatable, Sendable {
         }
     }
 
+    /// An attempt of `patience` was made. A later reading shows its answer.
+    mutating func asked(now: TimeInterval) {
+        patience.asked(now: now)
+        answeredAt = nil
+        receivedThen = nil
+    }
+
     /// A reading of a live tunnel. All rounds are there again once bytes have
     /// arrived between two readings that both came `provenAfter` or more after
     /// the answer. An idle tunnel is read every 30 s only, so with one of them
     /// earlier the bytes could be those of the first seconds.
     mutating func read(received: Int64, now: TimeInterval) {
+        // The first one after an attempt of `patience`: the server has answered.
+        if patience.isAsking, answeredAt == nil { answeredAt = now }
         guard let answered = answeredAt, now - answered >= Self.provenAfter else { return }
         guard let earlier = receivedThen, received >= earlier else {
             // The first of the two, or WireGuard has started anew at zero.
@@ -142,5 +167,57 @@ struct TunnelRetryBudget: Equatable, Sendable {
         started = []
         answeredAt = nil
         receivedThen = nil
+        patience = TunnelPatience()
+    }
+}
+
+/// When a silent server is asked again while the tunnel is never cancelled
+/// (`TunnelRetry.neverCancels`). There is no last attempt, so the pauses grow:
+/// the rounds of `TunnelRetry.run` first, then one attempt a minute, and one
+/// every five minutes once ten have passed since the first. A change of the
+/// network is followed by an attempt at once.
+///
+/// Each attempt is made and left: the extension looks at the tunnel every 10 s,
+/// and those looks find the answer. An answer alone changes nothing here, since
+/// some servers shake hands and carry nothing. Data does, and then the pauses
+/// begin anew (`TunnelRetryBudget.read`).
+struct TunnelPatience: Equatable, Sendable {
+    /// Seconds after each of the first attempts.
+    static let rounds = Array(repeating: TunnelRetry.waits, count: TunnelRetryBudget.rounds).flatMap { $0 }
+    static let later: TimeInterval = 60
+    static let seldom: TimeInterval = 5 * 60
+    static let seldomAfter: TimeInterval = 10 * 60
+
+    /// The first and the last attempt, nil while none was needed.
+    private var firstAt: TimeInterval?
+    private var lastAt: TimeInterval?
+    private var count = 0
+
+    init() {}
+
+    var isAsking: Bool { lastAt != nil }
+
+    /// - Parameters:
+    ///   - now: wall-clock seconds, as in `TunnelRetryBudget.admit`.
+    ///   - pathStableFor: seconds since the network last changed, 0 when that is
+    ///     not known.
+    func isDue(now: TimeInterval, pathStableFor: TimeInterval) -> Bool {
+        guard let firstAt, let lastAt else { return true }
+        // The clock was set back: no pause can be measured with it.
+        guard now >= lastAt else { return true }
+        if pathStableFor > 0, now - pathStableFor > lastAt { return true }
+        let pause: TimeInterval
+        if count <= Self.rounds.count {
+            pause = Self.rounds[count - 1]
+        } else {
+            pause = now - firstAt < Self.seldomAfter ? Self.later : Self.seldom
+        }
+        return now - lastAt >= pause
+    }
+
+    mutating func asked(now: TimeInterval) {
+        firstAt = min(firstAt ?? now, now)
+        lastAt = now
+        count += 1
     }
 }

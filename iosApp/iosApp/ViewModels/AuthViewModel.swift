@@ -132,6 +132,12 @@ final class AuthViewModel: ObservableObject {
     /// A-L24: the account was minted but its session could not be written to
     /// the keychain (even after one retry). The save-your-ID step shows a note.
     @Published private(set) var createdIdNotStored = false
+    /// The number of the last anonymous account, whose sign-in ran out, or
+    /// ended while it is not known whether the account did. The sheet offers
+    /// it, and nothing makes a new account by itself meanwhile.
+    @Published private(set) var keptNumber: String?
+    /// "Use another number": the sheet shows the empty field instead.
+    @Published var usesAnotherNumber = false
     /// The minted session's tokens, held in memory only while
     /// `createdIdNotStored`; never persisted anywhere but the keychain retry.
     private var unstoredTokens: TokenPairData?
@@ -242,6 +248,20 @@ final class AuthViewModel: ObservableObject {
     /// shell shows these and says where to cancel. Cleared when dismissed.
     @Published var storeSubscriptionsStillBilling: [StoreSubscriptionStillBilling] = []
 
+    /// The alert about them, as ContentView asks for it. It waits behind the
+    /// sign-in sheet and comes once that is gone.
+    var showsStoreBillingNotice: Bool {
+        StoreBillingNotice.isShown(waiting: !storeSubscriptionsStillBilling.isEmpty,
+                                   sheetAskedFor: isPresentingSignIn, sheetOnScreen: signInSheetOnScreen)
+    }
+
+    /// The sign-in sheet is on the screen: longer than `isPresentingSignIn`,
+    /// which ends when it starts to close.
+    @Published private(set) var signInSheetOnScreen = false
+
+    func signInSheetAppeared() { signInSheetOnScreen = true }
+    func signInSheetGone() { signInSheetOnScreen = false }
+
     /// The notice for `storeSubscriptionsStillBilling`.
     var storeBillingNoticeMessage: String {
         var stores: [String] = []
@@ -339,16 +359,24 @@ final class AuthViewModel: ObservableObject {
             }
             twoFactorCode = deleteTwoFactorCode.trimmingCharacters(in: .whitespaces)
         }
-        isDeleting = true
+        let session = beginDeletion()
         deleteError = nil
         deleteHoldError = nil
         Task { [weak self, twoFactorCode] in
             guard let self else { return }
+            defer { self.endDeletion(session) }
             do {
                 // A 202 was filed by this session; a 409 names one filed
                 // earlier, maybe on the website or another device.
-                let answer = try await api.requestDeletionHold(password: password, twoFactorCode: twoFactorCode)
+                let answer = try await session.answer {
+                    try await self.api.requestDeletionHold(password: password, twoFactorCode: twoFactorCode,
+                                                           begunIn: session)
+                }
                 showDeletionHold(answer.pending, filedHere: answer.filedHere)
+            } catch is DeletionSessionOver {
+                // Whatever the answer was, it is not for the session that is
+                // here now.
+                sayNothingWasDeleted(in: session)
             } catch let refusal as DeletionRefusal {
                 // Nothing was deleted. The 2FA prompt works as for a deletion.
                 switch refusal {
@@ -366,6 +394,7 @@ final class AuthViewModel: ObservableObject {
             } catch DeletionHoldRefusal.alreadyPending, DeletionHoldRefusal.unexpectedAnswer {
                 // A hold may exist but the answer did not name it: read the list.
                 await reloadPendingDeletion()
+                guard session.isCurrent else { return }
                 if let pending = pendingDeletion {
                     // A list read never says which session filed it.
                     showDeletionHold(pending, filedHere: false)
@@ -392,6 +421,9 @@ final class AuthViewModel: ObservableObject {
                 // path. Not `logoutIfUnauthorized`: signing out from inside
                 // this dialog would wipe an anonymous account's number without
                 // the sign-out confirmation's "save your number" warning.
+                // After a deletion that may have gone through it does sign out,
+                // and keeps the number.
+                if signsOutInDoubt(session) { return }
                 deleteHoldError = DeletionStepUpFailure.sessionEnded.userMessage
             } catch {
                 // Not `logoutIfUnauthorized`: a 401 here is the password check
@@ -399,12 +431,11 @@ final class AuthViewModel: ObservableObject {
                 if Self.httpStatus(of: error) == 401 {
                     deleteError = "Incorrect password"
                 } else {
-                    deleteHoldError = Self.mapHoldError(error)
+                    deleteHoldError = DeletionCopy.said(Self.mapHoldError(error), mayBeErased: session.mayBeErased)
                     // The answer may have been lost on the way: the banner tells.
                     await reloadPendingDeletion()
                 }
             }
-            isDeleting = false
         }
     }
 
@@ -571,6 +602,11 @@ final class AuthViewModel: ObservableObject {
     /// signal that drives it). Idempotent; may be nil before the shell wires it.
     var onLogout: (() -> Void)?
 
+    /// Somebody has signed in, and a VPN of an earlier sign-in may still run.
+    /// ContentView hands it to VpnViewModel, before the new session is used.
+    /// - Parameter keepsVPN: that VPN belongs to the same account.
+    var onSignedIn: ((_ keepsVPN: Bool) -> Void)?
+
     // MARK: - Derived State
 
     /// No account on this device. The app is fully usable in this state —
@@ -673,6 +709,7 @@ final class AuthViewModel: ObservableObject {
         // may read back yet.
         let install = InstallIdentity.checkOnLaunch(defaults: .standard,
                                                     store: keychain,
+                                                    proof: .ofThisApp(),
                                                     protectedDataAvailable: Self.protectedDataAvailable,
                                                     mintDeviceId: InstallIdentity.mintDeviceId)
         if install == .discardedPreviousInstall {
@@ -724,23 +761,46 @@ final class AuthViewModel: ObservableObject {
                 // /auth/me and /vpn/stats wait until they leave it.
                 hydrationAwaitsConsentScreen = true
             }
+        } else if install.storedSessionUnusable {
+            // A previous install's session that a failed clean-up left behind.
+            // A local sign-out's wipe, the account number included, and the
+            // kept one, which is that install's too.
+            LocalSignOut.wipe(keychain)
+            keychain.clearKeptNumber()
         } else {
-            // Both tokens dead (or a previous install's session a failed
-            // clean-up left behind): purge the leftovers so no half-expired
-            // session lingers in the keychain. A local sign-out's wipe, the
-            // account number included (#485 review): `clear()` alone kept
-            // `anonymous_id`, a signed-out device's copy of a previous
-            // account's number.
-            if keychain.accessToken != nil || keychain.refreshToken != nil || keychain.storedRefreshTokenIsSpent {
-                LocalSignOut.wipe(keychain)
-            }
+            endStoredSignIn()
         }
-        // #485 review: a device signed out on an older build still holds that
-        // account's number. Removed once, on a signed-out launch only.
-        AnonymousNumberRecord.purgeStaleOnLaunch(defaults: defaults,
-                                                 store: keychain,
-                                                 signedIn: sessionLive,
-                                                 protectedDataAvailable: Self.protectedDataAvailable)
+    }
+
+    /// The sign-in this start has found is over. Its tokens go, with what was
+    /// stored beside them. Two things stay:
+    /// - what a VPN needs that runs on. iOS reads its keys whenever it dials
+    ///   it again. `VpnViewModel` removes them once the VPN is off.
+    /// - the account number, when the sign-in ran out by itself. It is the only
+    ///   way back into an account without an e-mail address, and the sheet
+    ///   offers it (`keptNumber`), at every start until somebody signs in.
+    private func endStoredSignIn() {
+        let access = keychain.hostLookup(.accessToken)
+        let refresh = keychain.hostLookup(.refreshToken)
+        switch StoredSignIn.of(access: access, refresh: refresh,
+                               refreshIsSpent: keychain.storedRefreshTokenIsSpent, now: Date()) {
+        case .live, .unreadable: return
+        case .nothing:
+            keptNumber = KeptNumber.keep(in: keychain)
+            return
+        case .ranOut: break
+        case .ended: keychain.clearAnonymousId()
+        }
+        keptNumber = KeptNumber.keep(in: keychain)
+        // Whose VPN it is, before the tokens that say it are gone.
+        LeftVPN.keep(ownerOf: [refresh, access].map { $0.data.flatMap { String(data: $0, encoding: .utf8) } },
+                     in: .standard)
+        keychain.clearSignIn()
+    }
+
+    private func storedSignIn(at moment: Date = Date()) -> StoredSignIn {
+        StoredSignIn.of(access: keychain.hostLookup(.accessToken), refresh: keychain.hostLookup(.refreshToken),
+                        refreshIsSpent: keychain.storedRefreshTokenIsSpent, now: moment)
     }
 
     /// False before the first unlock after a boot (iOS only). The host app has
@@ -828,7 +888,12 @@ final class AuthViewModel: ObservableObject {
                        saying notice: String? = nil) {
         guard !isLoggedIn else { return }
         signInReason = reason
-        error = notice ?? signedOutNotice
+        usesAnotherNumber = false
+        if let keptNumber {
+            KeptNumber.put(keptNumber, in: keychain)
+            selectedTab = .anonymous
+        }
+        error = notice ?? signedOutNotice ?? (keptNumber == nil ? nil : SignedOutNotice.expired)
         signedOutNotice = nil
         anonymousCreateFailureStatus = nil
         isAutoProvisioning = false
@@ -894,6 +959,11 @@ final class AuthViewModel: ObservableObject {
         // second tap of a double-tap must not look like a dead button.
         guard !isLoading else {
             isPresentingSignIn = true
+            return
+        }
+        // The way back into the last account comes before a new one.
+        guard keptNumber == nil else {
+            requestSignIn(reason)
             return
         }
         // Consent first: creating a server-side account for someone who chose
@@ -1153,8 +1223,11 @@ final class AuthViewModel: ObservableObject {
     /// until `acknowledgeAnonymousId()` — the minted ID is the account's only
     /// credential and is shown exactly once here (it also lives on the
     /// Profile tab afterwards, derived from the synthetic /auth/me email).
-    func createAnonymousAccount() {
+    /// - Parameter replacingKeptNumber: the user was told that the new account
+    ///   takes the place of the kept number, and said yes.
+    func createAnonymousAccount(replacingKeptNumber: Bool = false) {
         guard !isLoading else { return }
+        guard replacingKeptNumber || mayCreateAccount() else { return }
         isLoading = true
         error = nil
         anonymousCreateFailureStatus = nil
@@ -1247,6 +1320,23 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
+    /// Without a yes of the user there is no new account while a number is
+    /// stored. The sheet then offers that number.
+    private func mayCreateAccount() -> Bool {
+        if keptNumber == nil {
+            switch KeptNumber.newAccount(after: storedSignIn(), in: keychain) {
+            case .allowed: return true
+            case .numberIsStored: keptNumber = KeptNumber.keep(in: keychain)
+            case .unreadable:
+                isAutoProvisioning = false
+                error = KeptNumber.unreadable
+                return false
+            }
+        }
+        requestSignIn(signInReason)
+        return false
+    }
+
     /// True when the last anonymous-create failure is worth a "Try again"
     /// button. A 429 inside the rate-limit hour is not: retrying burns another
     /// attempt and fails again.
@@ -1272,20 +1362,23 @@ final class AuthViewModel: ObservableObject {
             createdAnonymousId = nil
             isAutoProvisioning = false
             guard stored else {
+                // The number to use is the new one, and only the user has it.
+                usesAnotherNumber = true
                 error = "Your account was created, but this device could not store the session. Sign in with the account number you just saved."
                 return
             }
             sessionEpoch &+= 1
+            onSignedIn?(LeftVPN.staysOn(for: tokens.accessToken, in: .standard))
             AnonymousNumberRecord.recordSignIn(anonymous: true, number: minted, in: keychain)
+            KeptNumber.signedIn(isAnonymous: true, in: keychain)
+            keptNumber = nil
             keychain.setSignedInWithApple(false)
             isLoggedIn = true
             Task { [weak self] in
                 // L1: a new session owes nothing to the last one's refresh
                 // wait, before its first request.
                 await self?.api.beginSession()
-                if let profile = try? await self?.api.fetchProfile() {
-                    self?.applyProfile(profile)
-                }
+                try? await self?.loadProfile()
                 await self?.refreshStats()
             }
             return
@@ -1384,10 +1477,20 @@ final class AuthViewModel: ObservableObject {
     func refreshProfile() async {
         guard isLoggedIn else { return }
         do {
-            applyProfile(try await api.fetchProfile())
+            try await loadProfile()
         } catch {
             logoutIfUnauthorized(error)
         }
+    }
+
+    /// The profile of the session that asks. An answer that comes after a
+    /// sign-out, or after another sign-in, is dropped: with it the number of
+    /// the account before would be stored again.
+    private func loadProfile() async throws {
+        let asked = sessionEpoch
+        let profile = try await api.fetchProfile()
+        guard asked == sessionEpoch else { return }
+        applyProfile(profile)
     }
 
     /// Re-fetch `GET /vpn/stats` (plan gating, Limit tab "Refresh usage",
@@ -1461,7 +1564,7 @@ final class AuthViewModel: ObservableObject {
         guard api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return true }
         if isLoggedIn || createdAnonymousId != nil {
             let notice = signedOutSentence()
-            completeLocalLogout()
+            keepingExpiredNumber { completeLocalLogout() }
             if let notice { signedOutNotice = notice }
         }
         return true
@@ -1471,8 +1574,28 @@ final class AuthViewModel: ObservableObject {
     /// the 401 that ends the session. A sign-out, and what to say about it.
     func logoutAfterUnauthorized() {
         let notice = signedOutSentence()
-        logout()
+        keepingExpiredNumber { logout() }
         if let notice { signedOutNotice = notice }
+    }
+
+    /// A sign-out that a 401 asks for. The account number stays when the day of
+    /// the refresh token is over, as at a start of the app; one day before it
+    /// counts too, because the server's clock decides. It stays as well when
+    /// the 401 may come from a lost answer (`APIClient.endedInDoubt`), and
+    /// during a deletion at every 401 that cannot be its work
+    /// (`APIClient.mayMeanErased`): once that is confirmed, the number goes.
+    private func keepingExpiredNumber(_ signOut: () -> Void) {
+        let ranOut = !isDeleting && storedSignIn(at: Date().addingTimeInterval(86_400)) == .ranOut
+        let isNotErased = isDeleting && !api.mayMeanErased(storedRefreshToken: keychain.refreshToken)
+        if isDeleting, !isNotErased { deletionSession?.signInRefused() }
+        keepingNumber(if: ranOut || isNotErased || api.endedInDoubt(storedRefreshToken: keychain.refreshToken), signOut)
+    }
+
+    private func keepingNumber(if stays: Bool, _ signOut: () -> Void) {
+        if stays { keptNumber = KeptNumber.keep(in: keychain) }
+        signOut()
+        // Once more: what the keychain refused is gone with the sign-out.
+        if stays, let keptNumber { KeptNumber.put(keptNumber, in: keychain) }
     }
 
     /// MR-3300, MR-3357: what to say about the sign-out a 401 asks for. Read
@@ -1500,6 +1623,7 @@ final class AuthViewModel: ObservableObject {
 
     private func completeLocalLogout() {
         sessionEpoch &+= 1
+        deletionSession?.signedOut()
         // Keychain keeps `device_id` (stable device identity) — everything else
         // goes, the anonymous account number too, as on Android
         // (`TokenManager.clearAll()`): no signed-out screen reads it, and a
@@ -1564,6 +1688,65 @@ final class AuthViewModel: ObservableObject {
 
     // MARK: - Account Deletion (GDPR Art. 17)
 
+    /// The deletion or the hold begun last, with the session it was begun in
+    /// (`DeletionSession`). Its requests carry that session's sign-in or are
+    /// not sent, and what comes back changes nothing in any other session: it
+    /// is asked again after every wait. Kept when it is over: the next one of
+    /// the same session has to know how it went.
+    private var deletionSession: DeletionSession?
+
+    /// The tap: a deletion or a hold begins, in the session of this moment.
+    private func beginDeletion() -> DeletionSession {
+        let session = DeletionSession(epoch: sessionEpoch, now: { [weak self] in self?.sessionEpoch },
+                                      after: deletionSession)
+        deletionSession = session
+        isDeleting = true
+        return session
+    }
+
+    /// Its work is over. One begun since, in a later session, goes on.
+    private func endDeletion(_ session: DeletionSession) {
+        guard deletionSession === session else { return }
+        isDeleting = false
+    }
+
+    /// Signed out before the deletion was carried out, and nobody has signed in
+    /// since: the person is told, the way a sign-out's own reason is told (the
+    /// alert, or the sign-in sheet when that is up). Nothing is said in the
+    /// session itself, after a sign-in, or when a request may have done its work.
+    private func sayNothingWasDeleted(in session: DeletionSession) {
+        guard session.endedUnsent else { return }
+        if isPresentingSignIn {
+            error = DeletionSessionCopy.notDeleted
+        } else {
+            // The server's own reason, if it named one, stays in front.
+            signedOutNotice = [signedOutNotice, DeletionSessionCopy.notDeleted].compactMap { $0 }.joined(separator: " ")
+        }
+    }
+
+    /// The server has refused the sign-in of `session`. After a deletion that
+    /// may have gone through, that refusal can be its work: the app signs out,
+    /// as after any session the server has ended, and says that it does not know.
+    /// - Returns: false, and nothing is changed, when no deletion may have.
+    private func signsOutInDoubt(_ session: DeletionSession) -> Bool {
+        guard session.mayBeErased, session.turnedAway,
+              api.mayEndStoredSession(storedRefreshToken: keychain.refreshToken) else { return false }
+        signOutInDoubt(session)
+        return true
+    }
+
+    /// Whether the account is gone is not known, and the session is over. The
+    /// account number stays: it is the only way back if the account is there.
+    private func signOutInDoubt(_ session: DeletionSession) {
+        guard session.nobodySignedInSince else { return }
+        if session.isCurrent { keepingNumber(if: true) { completeLocalLogout() } }
+        if isPresentingSignIn {
+            error = DeletionCopy.signedOutInDoubt
+        } else {
+            signedOutNotice = DeletionCopy.signedOutInDoubt
+        }
+    }
+
     /// Erase the account.
     ///
     /// Owner item 43: the request goes FIRST, with the tunnel still up. Only a
@@ -1622,13 +1805,15 @@ final class AuthViewModel: ObservableObject {
                 emailCode = typed
             }
         }
-        isDeleting = true
+        let session = beginDeletion()
         deleteError = nil
         Task { [weak self, twoFactorCode, accountNumber, emailCode] in
             guard let self else { return }
+            defer { self.endDeletion(session) }
             // Owner item 97: Apple first, so the code is fresh when it is sent.
-            guard await runAppleReauthStepIfNeeded() else {
-                isDeleting = false
+            guard session.isCurrent, await runAppleReauthStepIfNeeded(in: session),
+                  session.isCurrent else {
+                sayNothingWasDeleted(in: session)
                 return
             }
             // MR-2627 (birdo-web #987): the proof goes out ONCE. The app cannot
@@ -1636,14 +1821,23 @@ final class AuthViewModel: ObservableObject {
             // attempt fetches a new nonce and asks Apple again.
             let apple = deletionApple.takeForSending()
             do {
-                let stillBilling = try await api.deleteAccount(password: password,
-                                                               twoFactorCode: twoFactorCode,
-                                                               appleAuthorizationCode: apple?.authorizationCode,
-                                                               accountNumber: accountNumber,
-                                                               emailCode: emailCode,
-                                                               appleIdentityToken: apple?.identityToken,
-                                                               appleNonce: apple?.nonce)
-                finishConfirmedDeletion(stillBilling: stillBilling, tearDownTunnel: tearDownTunnel)
+                let stillBilling = try await session.answer(isErasure: true) {
+                    try await self.api.deleteAccount(password: password,
+                                                     twoFactorCode: twoFactorCode,
+                                                     appleAuthorizationCode: apple?.authorizationCode,
+                                                     accountNumber: accountNumber,
+                                                     emailCode: emailCode,
+                                                     appleIdentityToken: apple?.identityToken,
+                                                     appleNonce: apple?.nonce,
+                                                     begunIn: session)
+                }
+                finishConfirmedDeletion(of: session, stillBilling: stillBilling, tearDownTunnel: tearDownTunnel)
+            } catch is DeletionSessionOver {
+                // The person has left that session. Refused, held or lost, or
+                // erased with somebody signed in since: there is nothing to
+                // finish on this device. Turned away unread, or never sent:
+                // that is said.
+                sayNothingWasDeleted(in: session)
             } catch {
                 // Review of #616: one pinned routing (AccountDeletion.route),
                 // a hold before the lost-answer check.
@@ -1701,6 +1895,7 @@ final class AuthViewModel: ObservableObject {
                         showDeletionHold(pending, filedHere: false)
                     } else {
                         await reloadPendingDeletion()
+                        guard session.isCurrent else { return }
                         if let listed = pendingDeletion {
                             showDeletionHold(listed, filedHere: false)
                         } else {
@@ -1709,7 +1904,7 @@ final class AuthViewModel: ObservableObject {
                         }
                     }
                 case .outcomeUnknown:
-                    await resolveUnknownDeletionOutcome(tearDownTunnel: tearDownTunnel)
+                    await resolveUnknownDeletionOutcome(in: session, tearDownTunnel: tearDownTunnel)
                 case .failed:
                     // Review of #688, D1: after a declined sheet, a server that
                     // cannot confirm the account without Apple gets the sheet
@@ -1717,12 +1912,12 @@ final class AuthViewModel: ObservableObject {
                     if let failure = error as? DeletionStepUpFailure, deletionApple.offerAppleAgain(after: failure) {
                         deleteNotice = nil
                         self.deleteError = DeletionAppleCopy.appleNeeded
-                    } else {
-                        self.deleteError = Self.mapDeleteError(error)
+                    } else if (error as? DeletionStepUpFailure) != .sessionEnded || !signsOutInDoubt(session) {
+                        self.deleteError = DeletionCopy.said(Self.mapDeleteError(error),
+                                                             mayBeErased: session.mayBeErased)
                     }
                 }
             }
-            self.isDeleting = false
         }
     }
 
@@ -1767,8 +1962,8 @@ final class AuthViewModel: ObservableObject {
     ///   or an Apple failure the NEXT tap offers the sheet again for an
     ///   account the server asks Apple of, and goes without it for any other
     ///   (D1). Proceeding straight after a cancel would turn "cancel" into
-    ///   "delete".
-    private func runAppleReauthStepIfNeeded() async -> Bool {
+    ///   "delete". False too, with no sheet and no word, once `session` is over.
+    private func runAppleReauthStepIfNeeded(in session: DeletionSession) async -> Bool {
         // MR-179: also when the preflight says `apple_reauth`, so a refusal
         // cannot loop on an account the device-side heuristic does not know.
         // Review of #688, D3: and when the server asked for Apple
@@ -1786,9 +1981,10 @@ final class AuthViewModel: ObservableObject {
             if deletionApple.usesServerNonce(preflightNeedsAppleReauth: preflightNeedsAppleReauth) {
                 // The identity-token path: the server's nonce, then the sheet.
                 outcome = try await DeletionAppleFlow.run(
-                    fetchNonce: { try await api.deletionAppleNonce() },
+                    fetchNonce: { try await api.deletionAppleNonce(begunIn: session) },
                     presentApple: { hashedNonce in
-                        try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
+                        try await session.check()
+                        return try await apple.credentialForAccountDeletion(hashedNonce: hashedNonce)
                     }
                 )
             } else {
@@ -1798,6 +1994,7 @@ final class AuthViewModel: ObservableObject {
                 )
             }
         } catch {
+            guard session.isCurrent else { return false }
             // Review of #688, D2: the step-up is not enforced and the nonce
             // route could not answer (no #987, or a 5xx): the code path, as
             // iOS 1.4.40 deletes. Otherwise no server nonce means no sheet,
@@ -1806,13 +2003,16 @@ final class AuthViewModel: ObservableObject {
             guard DeletionAppleFlow.mayFallBackWithoutNonce(after: error, enforced: enforced) else {
                 deletionApple.reset()
                 deleteNotice = nil
-                deleteError = Self.mapAppleNonceError(error)
+                if Self.refusesTheSession(error), signsOutInDoubt(session) { return false }
+                deleteError = DeletionCopy.said(Self.mapAppleNonceError(error), mayBeErased: session.mayBeErased)
                 return false
             }
             outcome = await DeletionAppleFlow.runWithoutNonce(
                 presentApple: { try await apple.authorizationCodeForAccountDeletion() }
             )
         }
+        // What Apple answered is for the session that asked.
+        guard session.isCurrent else { return false }
         deletionApple.record(outcome, appleRequired: appleRequired)
         switch outcome {
         case .proof:
@@ -1836,40 +2036,77 @@ final class AuthViewModel: ObservableObject {
         return DeletionAppleNonceFailure.unavailable.userMessage
     }
 
-    /// The server confirmed the erasure: NOW the tunnel goes down, then the
-    /// credentials, then the session.
-    private func finishConfirmedDeletion(stillBilling: [StoreSubscriptionStillBilling],
+    /// Whether the nonce was refused with the session: the renewal was refused,
+    /// or the guard refused again after one.
+    private static func refusesTheSession(_ error: Error) -> Bool {
+        if case APIError.unauthorized = error { return true }
+        return (error as? DeletionAppleNonceFailure) == .signInAgain
+    }
+
+    /// The server confirmed the erasure: NOW the device identity is replaced
+    /// and the tunnel goes down, then the credentials, then the session. What
+    /// of it is left to do once `session` has ended, and that nothing is once
+    /// somebody has signed in, is `DeletionSession.afterErasure`: asked here,
+    /// with no wait between the question and the work.
+    private func finishConfirmedDeletion(of session: DeletionSession,
+                                         stillBilling: [StoreSubscriptionStillBilling],
                                          tearDownTunnel: @MainActor () -> Bool) {
-        // Before the keychain wipe below: the extension reads its secrets there.
-        _ = tearDownTunnel()
-        // The account is gone — so is its recovery credential.
-        keychain.clearAnonymousId()
-        completeLocalLogout()
-        // After the local sign-out, so nothing in it can clear the notice
-        // before the shell has shown it.
-        storeSubscriptionsStillBilling = stillBilling
+        let signInUnderWay = isLoading || requiresTwoFactor || createdAnonymousId != nil
+        for step in session.afterErasure(signInUnderWay: signInUnderWay) {
+            switch step {
+            case .deviceIdentity:
+                // PRIVACY: only after the erasure actually succeeded, so a failed
+                // delete leaves the identity alone and the account stays usable.
+                // The deviceId would otherwise survive and link the NEXT account
+                // registered on this handset to the one just erased. Android does
+                // the same in `BirdoRepository`'s deletion path.
+                api.resetDeviceIdentity()
+            case .tunnel:
+                // Before the keychain wipe below: the extension reads its secrets there.
+                _ = tearDownTunnel()
+            case .numbers:
+                // The account is gone — so is its recovery credential.
+                keychain.clearAnonymousId()
+                keychain.clearKeptNumber()
+                keptNumber = nil
+            case .signOut:
+                completeLocalLogout()
+            case .billing:
+                // After the local sign-out, so nothing in it can clear the notice
+                // before the shell has shown it.
+                storeSubscriptionsStillBilling = stillBilling
+                // The sign-in sheet hides the alert. Its banner says the same
+                // meanwhile; the alert, with its button, waits until the sheet
+                // is gone (`showsStoreBillingNotice`).
+                if isPresentingSignIn, !stillBilling.isEmpty { error = storeBillingNoticeMessage }
+            }
+        }
     }
 
     /// The request went out and no answer came back — see
     /// `AccountDeletion.outcomeIsUnknown`. Usually that IS a deletion: the
     /// erasure revoked this device's own peer before the server answered, so
-    /// the answer died in the tunnel. Find out rather than guess.
-    private func resolveUnknownDeletionOutcome(tearDownTunnel: @MainActor () -> Bool) async {
+    /// the answer died in the tunnel. Find out rather than guess, for `session`
+    /// only: what the check says about a later one is not about this deletion.
+    private func resolveUnknownDeletionOutcome(in session: DeletionSession,
+                                               tearDownTunnel: @MainActor () -> Bool) async {
         // The tunnel has to go first or the check below cannot leave the
         // device: with the peer revoked it is a black hole, and with the kill
         // switch on it takes every other route with it. If the account turns
         // out to still exist, the user reconnects; the message says so.
         let tunnelWasUp = tearDownTunnel()
-        switch await probeAccountAfterLostDeletionAnswer() {
+        let probe = await probeAccountAfterLostDeletionAnswer(in: session)
+        guard probe == .gone || probe == .signedOutInDoubt || session.isCurrent else { return }
+        switch probe {
         case .gone:
-            // APIClient rotates the device identity only on an answered
-            // success; this success went unanswered.
-            api.resetDeviceIdentity()
             // The answer carrying the still-billing list was lost; the
             // preflight the dialog fetched names the same subscriptions.
-            finishConfirmedDeletion(stillBilling: deletionPreflight?.stillBilling ?? [],
+            finishConfirmedDeletion(of: session, stillBilling: deletionPreflight?.stillBilling ?? [],
                                     tearDownTunnel: { false })
+        case .signedOutInDoubt:
+            signOutInDoubt(session)
         case .stillExists:
+            session.accountStillExists()
             deleteError = tunnelWasUp
                 ? "Your account was not deleted: the connection dropped before Birdo answered. The VPN was disconnected so the app could check. Please try again."
                 : "Your account was not deleted: the connection dropped before Birdo answered. Please try again."
@@ -1880,25 +2117,33 @@ final class AuthViewModel: ObservableObject {
         }
     }
 
-    private enum DeletionProbe { case gone, stillExists, unknown }
-
     /// Ask `GET /auth/me` whether the account survived. The erasure ends every
-    /// session server-side, so a definitive 401 (after APIClient's refresh
-    /// attempt also fails) means deleted; a profile means it was not.
-    private func probeAccountAfterLostDeletionAnswer() async -> DeletionProbe {
-        for attempt in 0..<3 {
-            // Give the tunnel teardown time to land before asking.
-            try? await Task.sleep(for: .seconds(attempt == 0 ? 2 : 3))
-            do {
-                _ = try await api.fetchProfile()
-                return .stillExists
-            } catch APIError.unauthorized {
-                return .gone
-            } catch {
-                continue
+    /// session server-side, so it is gone when the server refuses the refresh
+    /// token on file and names no other reason (`APIClient.mayMeanErased`); a
+    /// profile means it is not. Any other 401 leaves it open, and the number
+    /// stays. When to ask, and what the answers mean together, is `DeletionCheck`.
+    ///
+    /// Another call can meet that 401 first and sign the app out. The question
+    /// then finds no sign-in to renew, and the deletion's session knows of the
+    /// 401 (`DeletionSession.signInWasRefused`). After a sign-out
+    /// that somebody tapped nothing is renewed (`RefreshCoordinator.beginSignOut`):
+    /// that is no 401, and the outcome stays unknown. Not asked once somebody
+    /// has signed in: a later session's profile says nothing here.
+    private func probeAccountAfterLostDeletionAnswer(in session: DeletionSession) async -> DeletionCheck.Outcome {
+        await DeletionCheck.run(
+            pause: { try? await Task.sleep(for: .seconds($0)) },
+            mayAsk: { session.nobodySignedInSince },
+            ask: {
+                do {
+                    _ = try await self.api.fetchProfile()
+                    return .account
+                } catch APIError.unauthorized {
+                    let mayMeanErased = session.signInWasRefused
+                        || self.api.mayMeanErased(storedRefreshToken: self.keychain.refreshToken)
+                    return .signInRefused(inDoubt: !mayMeanErased)
+                }
             }
-        }
-        return .unknown
+        )
     }
 
     // MARK: - Shared Completion
@@ -1924,6 +2169,8 @@ final class AuthViewModel: ObservableObject {
         }
         // MR-2581: a new session, synchronously, before the await below.
         sessionEpoch &+= 1
+        // A VPN that is not this account's ends before the session is used.
+        onSignedIn?(LeftVPN.staysOn(for: tokens.accessToken, in: .standard))
         // L1 (review of #653): a refresh wait, backoff or retry the previous
         // session earned is not this one's, with or without a sign-out first.
         await api.beginSession()
@@ -1938,6 +2185,8 @@ final class AuthViewModel: ObservableObject {
             // different identity on this device.
             AnonymousNumberRecord.recordSignIn(anonymous: false, number: nil, in: keychain)
         }
+        KeptNumber.signedIn(isAnonymous: context == .anonymousLogin || context == .anonymousCreate, in: keychain)
+        keptNumber = nil
         // Owner item 97: remember a Sign in with Apple session (and forget one
         // replaced by any other method), so deletion knows to re-authenticate
         // with Apple. /auth/me does not say whether an account is Apple-linked.
@@ -1970,11 +2219,12 @@ final class AuthViewModel: ObservableObject {
         AnonymousNumberRecord.recordProfile(isAnonymous: profile.isAnonymous,
                                             number: profile.anonymousAccountNumber,
                                             in: keychain)
+        KeptNumber.signedIn(isAnonymous: profile.isAnonymous, in: keychain)
     }
 
     private func hydrateOnColdStart() async {
         do {
-            applyProfile(try await api.fetchProfile())
+            try await loadProfile()
         } catch {
             // ONLY a definitive 401 (after APIClient's auto-refresh attempt)
             // ends the session; network errors / 5xx / timeouts keep the user
@@ -2063,23 +2313,8 @@ final class AuthViewModel: ObservableObject {
     /// True iff the token parses as a JWT whose `exp` claim is in the future.
     /// Unparseable = expired — fail-safe: never route to Home on garbage.
     private static func isTokenLive(_ token: String?) -> Bool {
-        guard let token, let expiry = jwtExpiry(token) else { return false }
+        guard let token, let expiry = TokenClaims.expiry(of: token) else { return false }
         return expiry > Date()
-    }
-
-    private static func jwtExpiry(_ token: String) -> Date? {
-        let segments = token.split(separator: ".")
-        guard segments.count >= 2 else { return nil }
-        var payload = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while payload.count % 4 != 0 { payload += "=" }
-        guard let data = Data(base64Encoded: payload),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let exp = object["exp"] as? TimeInterval else {
-            return nil
-        }
-        return Date(timeIntervalSince1970: exp)
     }
 
     // MARK: - Error Mapping (spec §8)

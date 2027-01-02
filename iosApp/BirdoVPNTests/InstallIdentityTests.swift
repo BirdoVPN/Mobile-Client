@@ -8,11 +8,13 @@ import XCTest
 /// previous install's session, `device_id` and `anonymous_id`. The store here
 /// is an in-memory stand-in for `KeychainService` (which conforms in the app)
 /// and the defaults are a throwaway suite, so nothing touches a real keychain.
+/// The files of `InstallProof` are real ones, in a folder of their own.
 final class InstallIdentityTests: XCTestCase {
 
     private final class MemoryStore: InstallIdentityStore {
         var deviceId: String?
         var anonymousId: String?
+        var keptNumber: String?
         var accessToken: String?
         var refreshToken: String?
         var failWrites = false
@@ -58,20 +60,29 @@ final class InstallIdentityTests: XCTestCase {
         func clearAnonymousId() {
             if !ignoreClears { anonymousId = nil }
         }
+
+        var hasKeptNumber: Bool { keptNumber != nil }
+
+        func clearKeptNumber() {
+            if !ignoreClears { keptNumber = nil }
+        }
     }
 
     private var suiteName = ""
     private var defaults: UserDefaults!
+    private var folder = URL(fileURLWithPath: NSTemporaryDirectory())
 
     override func setUp() {
         super.setUp()
         suiteName = "InstallIdentityTests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
     }
 
     override func tearDown() {
         defaults.removePersistentDomain(forName: suiteName)
         defaults = nil
+        try? FileManager.default.removeItem(at: folder)
         super.tearDown()
     }
 
@@ -88,7 +99,7 @@ final class InstallIdentityTests: XCTestCase {
     }
 
     private func check(_ store: MemoryStore, protectedData: Bool = true) -> InstallIdentity.Outcome {
-        InstallIdentity.checkOnLaunch(defaults: defaults, store: store,
+        InstallIdentity.checkOnLaunch(defaults: defaults, store: store, proof: proof,
                                       protectedDataAvailable: protectedData,
                                       mintDeviceId: { self.freshDevice })
     }
@@ -174,7 +185,7 @@ final class InstallIdentityTests: XCTestCase {
             defer { upgraded.removePersistentDomain(forName: suite) }
             upgraded.set(key == ConsentRecord.versionKey ? 2 : true, forKey: key)
             let store = signedInLeftovers()
-            let outcome = InstallIdentity.checkOnLaunch(defaults: upgraded, store: store,
+            let outcome = InstallIdentity.checkOnLaunch(defaults: upgraded, store: store, proof: proof,
                                                         protectedDataAvailable: true,
                                                         mintDeviceId: { self.freshDevice })
             XCTAssertEqual(outcome, .upgradeKeptIdentity, key)
@@ -232,6 +243,22 @@ final class InstallIdentityTests: XCTestCase {
         XCTAssertFalse(defaults.bool(forKey: InstallIdentity.sentinelKey))
     }
 
+    func testAPreviousInstallsKeptNumberGoesToo() {
+        let store = MemoryStore()
+        store.keptNumber = previousAnonymous
+        store.ignoreClears = true
+        XCTAssertEqual(check(store), .cleanupIncomplete)
+        XCTAssertFalse(defaults.bool(forKey: InstallIdentity.sentinelKey))
+        store.ignoreClears = false
+        XCTAssertEqual(check(store), .discardedPreviousInstall)
+        XCTAssertFalse(store.hasKeptNumber, "the previous install's account number survived a reinstall")
+        // This install's own stays, at every start and after a sign-out.
+        store.keptNumber = previousAnonymous
+        XCTAssertEqual(check(store), .alreadyChecked)
+        LocalSignOut.wipe(store)
+        XCTAssertTrue(store.hasKeptNumber)
+    }
+
     // MARK: - An unfinished clean-up survives the consent screen (review M1)
 
     func testAnUnfinishedCleanUpIsFinishedEvenAfterConsentIsGiven() {
@@ -286,6 +313,166 @@ final class InstallIdentityTests: XCTestCase {
         XCTAssertTrue(store.hasSession)
     }
 
+    // MARK: - Settings that say nothing (InstallProof)
+
+    private var proof: InstallProof {
+        InstallProof(mark: folder.appendingPathComponent("support/install-mark"),
+                     settings: folder.appendingPathComponent("app.plist"))
+    }
+
+    private var markIsThere: Bool {
+        proof.mark.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+    }
+
+    /// The settings answer with nothing, as those of a new install do.
+    private func emptyTheSettings() {
+        defaults.removePersistentDomain(forName: suiteName)
+    }
+
+    /// The app's settings as they lie on the disk.
+    private func writeSettingsFile(_ values: [String: Any],
+                                   format: PropertyListSerialization.PropertyListFormat = .binary) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: values, format: format, options: 0)
+        try data.write(to: XCTUnwrap(proof.settings))
+    }
+
+    private func assertNothingChanges(_ message: String, line: UInt = #line) {
+        let signedIn = signedInLeftovers()
+        XCTAssertEqual(check(signedIn), .retryNextLaunch, message, line: line)
+        XCTAssertEqual([signedIn.accessToken, signedIn.refreshToken, signedIn.deviceId, signedIn.anonymousId],
+                       [previousAccess, previousRefresh, previousDevice, previousAnonymous], message, line: line)
+        // Signed out, with the number of the last account.
+        let signedOut = MemoryStore(deviceId: previousDevice)
+        signedOut.keptNumber = previousAnonymous
+        XCTAssertEqual(check(signedOut), .retryNextLaunch, message, line: line)
+        XCTAssertEqual([signedOut.keptNumber, signedOut.deviceId], [previousAnonymous, previousDevice],
+                       message, line: line)
+        for key in [InstallIdentity.sentinelKey, InstallIdentity.pendingKey] {
+            XCTAssertNil(defaults.object(forKey: key), "\(message): \(key)", line: line)
+        }
+    }
+
+    func testWithTheMarkOnTheDiskEmptySettingsRemoveNothing() {
+        XCTAssertEqual(check(MemoryStore()), .freshInstall)
+        emptyTheSettings()
+        for start in 1...3 { assertNothingChanges("start \(start)") }
+        // The settings answer again.
+        defaults.set(true, forKey: InstallIdentity.sentinelKey)
+        XCTAssertEqual(check(signedInLeftovers()), .alreadyChecked)
+    }
+
+    /// The first start of the build that brings the mark has none yet.
+    func testWithoutAMarkTheContentOfTheSettingsFileDecides() throws {
+        for format in [PropertyListSerialization.PropertyListFormat.binary, .xml] {
+            try writeSettingsFile([InstallIdentity.sentinelKey: true, "other": 1], format: format)
+            assertNothingChanges("the check has run")
+            XCTAssertFalse(markIsThere)
+        }
+        for key in InstallIdentity.earlierLaunchKeys {
+            try writeSettingsFile([key: false])
+            assertNothingChanges(key)
+        }
+        // Its being there is no proof: other code writes settings too.
+        try writeSettingsFile(["AppleLanguages": ["en"], InstallIdentity.sentinelKey: false])
+        let store = signedInLeftovers()
+        XCTAssertEqual(check(store), .discardedPreviousInstall)
+        XCTAssertFalse(store.hasSession)
+    }
+
+    func testOnlyNoSuchFileCountsAsANo() throws {
+        let files = FileManager.default
+        let settings = try XCTUnwrap(proof.settings), mark = try XCTUnwrap(proof.mark)
+        // A folder in its place cannot be read as a file.
+        try files.createDirectory(at: settings, withIntermediateDirectories: true)
+        assertNothingChanges("settings that cannot be read")
+        try files.removeItem(at: settings)
+        try Data("no settings".utf8).write(to: settings)
+        assertNothingChanges("settings that make no sense")
+        try files.removeItem(at: settings)
+        try files.createDirectory(at: mark, withIntermediateDirectories: true)
+        assertNothingChanges("a mark that cannot be read")
+        try files.removeItem(at: mark)
+        XCTAssertTrue(InstallProof(mark: nil, settings: settings).ranBefore)
+        XCTAssertTrue(InstallProof(mark: mark, settings: nil).ranBefore)
+        XCTAssertFalse(proof.ranBefore)
+        XCTAssertEqual(check(signedInLeftovers()), .discardedPreviousInstall)
+    }
+
+    func testTheMarkIsLeftOnlyWhenTheCheckEndedWell() throws {
+        XCTAssertEqual(check(signedInLeftovers(), protectedData: false), .retryNextLaunch)
+        XCTAssertFalse(markIsThere)
+        let stuck = signedInLeftovers()
+        stuck.ignoreSessionClears = true
+        XCTAssertEqual(check(stuck), .cleanupIncomplete)
+        XCTAssertFalse(markIsThere, "a clean-up that is not finished left the mark")
+
+        let mark = try XCTUnwrap(proof.mark)
+        let ends: [(InstallIdentity.Outcome, () -> MemoryStore)] = [
+            (.discardedPreviousInstall, { self.signedInLeftovers() }),
+            (.freshInstall, { MemoryStore() }),
+            (.upgradeKeptIdentity, {
+                ConsentRecord.recordAcceptance(in: self.defaults)
+                return self.signedInLeftovers()
+            }),
+            (.alreadyChecked, {
+                self.defaults.set(true, forKey: InstallIdentity.sentinelKey)
+                return self.signedInLeftovers()
+            }),
+        ]
+        for (outcome, start) in ends {
+            emptyTheSettings()
+            try? FileManager.default.removeItem(at: mark)
+            XCTAssertEqual(check(start()), outcome)
+            XCTAssertEqual(try Data(contentsOf: mark), Data(), "\(outcome)")
+            let values = try URL(fileURLWithPath: mark.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+            XCTAssertEqual(values.isExcludedFromBackup, true, "\(outcome)")
+        }
+    }
+
+    /// Whatever the settings say at the next start, the previous install's session stays unused.
+    func testACleanUpThatStoppedHalfWayIsFinishedAtTheNextStart() throws {
+        for settingsAnswer in [true, false] {
+            emptyTheSettings()
+            let store = signedInLeftovers()
+            store.ignoreSessionClears = true
+            let first = check(store)
+            XCTAssertEqual(first, .cleanupIncomplete)
+            XCTAssertTrue(first.storedSessionUnusable)
+            XCTAssertFalse(markIsThere)
+            // The consent screen was answered in that launch.
+            ConsentRecord.recordAcceptance(in: defaults)
+            if !settingsAnswer {
+                try writeSettingsFile([InstallIdentity.pendingKey: true, ConsentRecord.acceptedKey: true,
+                                       ConsentRecord.versionKey: 2])
+                emptyTheSettings()
+            }
+            store.ignoreSessionClears = false
+            XCTAssertEqual(check(store), .discardedPreviousInstall, "settings answer: \(settingsAnswer)")
+            XCTAssertFalse(store.hasSession)
+            XCTAssertNil(store.anonymousId)
+            XCTAssertEqual(store.deviceId, freshDevice)
+            XCTAssertTrue(markIsThere)
+            try FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// Both lie in the app's own container, and the app asks for them.
+    func testTheAppAsksForItsOwnFiles() throws {
+        let own = InstallProof.ofThisApp()
+        let library = try XCTUnwrap(FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first).path
+        XCTAssertEqual(own.mark?.path, library + "/Application Support/BirdoVPN/install-mark")
+        XCTAssertEqual(own.settings?.path, Bundle.main.bundleIdentifier.map { library + "/Preferences/\($0).plist" })
+        #if os(iOS)
+        XCTAssertTrue(FileSpentRefreshFence.writeOptions.contains(.noFileProtection))
+        #endif
+        // .../iosApp/BirdoVPNTests/ThisFile.swift -> .../iosApp
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let auth = try String(contentsOf: root.appendingPathComponent("iosApp/ViewModels/AuthViewModel.swift"),
+                              encoding: .utf8)
+        XCTAssertEqual(auth.components(separatedBy: "proof: .ofThisApp(),").count, 2)
+    }
+
     // MARK: - Sign-out (LocalSignOut.wipe)
 
     func testSignOutDropsTheSessionAndTheAccountNumberAndKeepsTheDeviceId() {
@@ -303,12 +490,6 @@ final class InstallIdentityTests: XCTestCase {
     // MARK: - #485 review: no number outlives its account (AnonymousNumberRecord)
 
     private let newAnonymous = "000000000000000000000002"
-
-    private func purge(_ store: MemoryStore, signedIn: Bool,
-                       protectedDataAvailable: Bool = true) -> AnonymousNumberRecord.PurgeOutcome {
-        AnonymousNumberRecord.purgeStaleOnLaunch(defaults: defaults, store: store, signedIn: signedIn,
-                                                 protectedDataAvailable: protectedDataAvailable)
-    }
 
     func testAnAnonymousSignInWithNoNumberKeepsNoOldNumber() {
         // A registration that did not return the new number: the old code
@@ -340,46 +521,6 @@ final class InstallIdentityTests: XCTestCase {
         // A profile that is not anonymous keeps none.
         AnonymousNumberRecord.recordProfile(isAnonymous: false, number: nil, in: store)
         XCTAssertNil(store.anonymousId)
-    }
-
-    func testASignedOutLaunchPurgesAnOlderBuildsLeftoverOnce() {
-        // Signed out on a build that kept anonymous_id after a sign-out.
-        let store = MemoryStore(deviceId: previousDevice, anonymousId: previousAnonymous)
-        XCTAssertEqual(purge(store, signedIn: false), .purged)
-        XCTAssertNil(store.anonymousId, "a signed-out device still holds a previous account's number")
-        XCTAssertEqual(store.deviceId, previousDevice, "the purge touched the device id")
-        XCTAssertTrue(defaults.bool(forKey: AnonymousNumberRecord.stalePurgeDoneKey))
-        // One-time: a later launch does nothing at all.
-        store.anonymousId = newAnonymous
-        XCTAssertEqual(purge(store, signedIn: false), .alreadyDone)
-        XCTAssertEqual(store.anonymousId, newAnonymous)
-    }
-
-    func testASignedInLaunchKeepsTheSessionsNumberAndWaits() {
-        let store = signedInLeftovers()
-        XCTAssertEqual(purge(store, signedIn: true), .signedIn)
-        XCTAssertEqual(store.anonymousId, previousAnonymous, "the purge removed a signed-in session's number")
-        XCTAssertFalse(defaults.bool(forKey: AnonymousNumberRecord.stalePurgeDoneKey))
-        // The first signed-out launch then does it.
-        XCTAssertEqual(purge(store, signedIn: false), .purged)
-        XCTAssertNil(store.anonymousId)
-    }
-
-    func testThePurgeNeverMarksItselfDoneOnWhatItCouldNotRead() {
-        let store = MemoryStore(anonymousId: previousAnonymous)
-        XCTAssertEqual(purge(store, signedIn: false, protectedDataAvailable: false), .retryNextLaunch)
-        XCTAssertFalse(defaults.bool(forKey: AnonymousNumberRecord.stalePurgeDoneKey))
-        store.ignoreClears = true
-        XCTAssertEqual(purge(store, signedIn: false), .retryNextLaunch)
-        XCTAssertFalse(defaults.bool(forKey: AnonymousNumberRecord.stalePurgeDoneKey))
-        store.ignoreClears = false
-        XCTAssertEqual(purge(store, signedIn: false), .purged)
-    }
-
-    func testASignedOutLaunchWithNothingStoredIsDone() {
-        let store = MemoryStore(deviceId: previousDevice)
-        XCTAssertEqual(purge(store, signedIn: false), .nothingStored)
-        XCTAssertTrue(defaults.bool(forKey: AnonymousNumberRecord.stalePurgeDoneKey))
     }
 
     // MARK: - The minted id

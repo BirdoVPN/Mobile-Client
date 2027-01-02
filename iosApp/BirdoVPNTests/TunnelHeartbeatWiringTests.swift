@@ -146,10 +146,11 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
     /// never on QuickSelect's guess, in its own beat as for a hand-off.
     func testAColdHostNeverDialsAGuessedRoute() throws {
         let vm = try source("iosApp/ViewModels/VpnViewModel.swift")
-        XCTAssertTrue(vm.contains("keptRoute = UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)"),
+        XCTAssertTrue(vm.contains("keptRoute = activeKeyId.flatMap { storedRoute(for: $0) }"),
                       "a cold start does not load the kept route")
-        XCTAssertTrue(vm.contains("let restoredKeyId = activeKeyId")
-                      && vm.contains(".flatMap { $0.keyId == restoredKeyId ? $0 : nil }"),
+        let stored = slice(vm, from: "private func storedRoute(for keyId: String) -> HeartbeatRoute? {", to: "\n    }\n")
+        XCTAssertTrue(stored.contains("UserDefaults.standard.data(forKey: Self.lastRouteDefaultsKey)")
+                      && stored.contains("route.keyId == keyId else { return nil }"),
                       "another session's route is used")
         let setKey = slice(vm, from: "private func setActiveKeyId(_ keyId: String?) {", to: "\n    }\n")
         XCTAssertTrue(setKey.contains("routeKeyId = keyId"))
@@ -308,7 +309,7 @@ final class TunnelHeartbeatWiringTests: XCTestCase {
     func testTheProfileSaysWhetherTheSessionIsMultiHop() throws {
         let manager = try source("iosApp/Services/VPNManager.swift")
         let flag = "[TunnelHeartbeatPolicy.multiHopKey] = config.multiHop != nil ? \"1\" : \"0\""
-        let connect = slice(manager, from: "func connect(config: VPNConnectionConfig) async throws {", to: "\n    }\n")
+        let connect = slice(manager, from: "func connect(config: VPNConnectionConfig,", to: "\n    }\n")
         XCTAssertTrue(connect.contains("providerConfig" + flag), "connect() does not say whether it is a pair")
         let swap = slice(manager, from: "func swapConfig(config: VPNConnectionConfig) async throws {", to: "\n    }\n")
         XCTAssertTrue(swap.contains("providerConfiguration" + flag), "swapConfig() does not say whether it is a pair")
