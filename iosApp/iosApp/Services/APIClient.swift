@@ -2374,19 +2374,6 @@ struct RebuildRefusedError: Error, LocalizedError {
 
 // MARK: - Apple in-app-purchase wire models
 
-/// The account is paying for the same service on two rails at once. Returned
-/// by /link rather than emailed, because an anonymous account has no email —
-/// and that is exactly the kind of account this happens to.
-struct AppleDuplicateBilling: Decodable, Sendable, Equatable {
-    /// "WEB" | "APPLE_APP_STORE" | ... — the OTHER rail, not this one.
-    let otherSource: String
-    let otherPlan: String
-    let otherPeriodEnd: String?
-    /// Server-authored, and the only string to show: it already names the
-    /// plan, the renewal date and where to cancel.
-    let message: String
-}
-
 /// `POST /payments/store/apple/link` success body.
 struct AppleLinkResult: Decodable, Sendable, Equatable {
     let linked: Bool
