@@ -624,3 +624,24 @@ struct StoreAccountState: Equatable, Sendable {
         if announce { self.notice = notice }
     }
 }
+
+// MARK: - Which of the listener's transactions the server hears about
+
+/// Whether a transaction from `Transaction.updates` still gives something.
+///
+/// The listener also gets transactions that are over: a month that ended while
+/// the app was closed, the plan an upgrade replaced, a refund. Every one of
+/// them has the `originalID` of the subscription that runs now, so it must not
+/// be handed in as news about it.
+///
+/// Nothing is lost by leaving one out, also when the phone's clock is wrong or
+/// a renewal payment is being retried: what StoreKit still counts is in
+/// `Transaction.currentEntitlements`, finished or not, and the app sends that
+/// after each start and with Restore Purchases.
+enum StoreUpdateRule {
+    static func stillCounts(isUpgraded: Bool, expirationDate: Date?, revocationDate: Date?, now: Date) -> Bool {
+        if isUpgraded || revocationDate != nil { return false }
+        guard let expirationDate else { return true }
+        return expirationDate > now
+    }
+}

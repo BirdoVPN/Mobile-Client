@@ -24,7 +24,8 @@ import StoreKit
 /// approvals, Family Sharing changes, purchases made on another device and
 /// renewals that happen while the app is open all surface there, and a
 /// purchase completed outside our own `purchase()` call is otherwise never
-/// seen by this process at all.
+/// seen by this process at all. What is already over when it surfaces there is
+/// finished and not sent (`StoreUpdateRule`).
 @MainActor
 final class StoreKitService: ObservableObject {
     static let shared = StoreKitService()
@@ -140,12 +141,31 @@ final class StoreKitService: ObservableObject {
             updatesTask = Task { [weak self] in
                 for await update in Transaction.updates {
                     guard let self else { return }
-                    await self.ingest(update, announce: false)
+                    await self.receive(update)
                 }
             }
         }
         Task { await loadProducts() }
         Task { await refreshOwnership() }
+    }
+
+    /// One transaction from the listener. One that is over (replaced by an
+    /// upgrade, ended, refunded or revoked) says nothing about the subscription
+    /// that runs now, so the server is not told. It is finished, or StoreKit
+    /// would bring it back at every launch. After a refund the plan is fetched
+    /// again: the server hears of the refund from Apple, the screen from the
+    /// server.
+    private func receive(_ update: VerificationResult<Transaction>) async {
+        if case .verified(let transaction) = update,
+           !StoreUpdateRule.stillCounts(isUpgraded: transaction.isUpgraded,
+                                        expirationDate: transaction.expirationDate,
+                                        revocationDate: transaction.revocationDate,
+                                        now: Date()) {
+            await transaction.finish()
+            if transaction.revocationDate != nil { onEntitlementChanged() }
+            return
+        }
+        await ingest(update, announce: false)
     }
 
     /// Re-read whether this Apple ID owns a current Birdo subscription.
@@ -441,7 +461,8 @@ final class StoreKitService: ObservableObject {
 
     // MARK: - The one path every transaction takes
 
-    /// Verify -> link -> finish. The ONLY place a transaction is finished.
+    /// Verify -> link -> finish. The ONLY place a transaction that still counts
+    /// is finished; `receive` finishes the ones that are over.
     ///
     /// - Parameter announce: show the result as a notice. True only for the
     ///   user's own purchase; the listener and the sweeps stay silent, and the
