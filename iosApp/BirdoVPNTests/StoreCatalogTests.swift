@@ -197,6 +197,42 @@ final class StoreCatalogTests: XCTestCase {
         }
     }
 
+    /// After a payment every refusal says what happened to the money.
+    func testEveryRefusalAfterAPaymentSpeaksOfTheMoney() {
+        for refusal in Self.allRefusals {
+            let text = refusal.messageAfterPayment
+            XCTAssertTrue(text.contains("Apple charges") || text.contains("Your purchase is safe"),
+                          "\(refusal): \(text)")
+        }
+        // The one who shares the subscription paid, not the one who reads this.
+        let shared = StoreLinkRefusal.notThePurchaser.messageAfterPayment
+        XCTAssertTrue(shared.contains("That person can ask Apple for a refund"), shared)
+    }
+
+    /// The subscription belongs to another Birdo account: where the plan is,
+    /// how to use it, how to stop it, whom to ask for a refund. No refund and
+    /// no transfer is promised.
+    func testAPurchaseThatWentToAnotherAccountNamesEveryWayOut() {
+        let text = StoreLinkRefusal.alreadyLinkedToAnotherAccount.messageAfterPayment
+        for part in ["Your purchase went through", "Apple charges you", "this account did not get the plan",
+                     "a different Birdo account", "Sign in to that account",
+                     "cancel the subscription with Manage subscription",
+                     "reportaproblem.apple.com; Apple decides", "contact support"] {
+            XCTAssertTrue(text.contains(part), "\(part) is not in: \(text)")
+        }
+        XCTAssertFalse(text.contains("transfer"), text)
+    }
+
+    /// The payment sheet said yes and StoreKit could not verify it: the money,
+    /// the plan and what to do have their words too.
+    func testAPurchaseThatCouldNotBeVerifiedSpeaksOfTheMoneyToo() {
+        let text = PurchaseAnswer.unverified
+        for part in ["Apple may have charged you", "Birdo has not changed your plan", "Tap Restore Purchases",
+                     "contact support", "reportaproblem.apple.com; Apple decides"] {
+            XCTAssertTrue(text.contains(part), "\(part) is not in: \(text)")
+        }
+    }
+
     // MARK: - StorefrontState.decide
 
     /// Nothing asked yet is LOADING, not "unavailable" — the screen must not

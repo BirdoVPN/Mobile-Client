@@ -69,6 +69,13 @@ final class StoreKitService: ObservableObject {
         set { account.notice = newValue }
     }
 
+    /// Why the user's own purchase brought no plan. `PurchaseAnswerAlert` shows
+    /// it over every screen; nil once it is dismissed.
+    var purchaseAnswer: PurchaseAnswer? {
+        get { account.purchaseAnswer }
+        set { account.purchaseAnswer = newValue }
+    }
+
     /// Set when the server reports the account is ALSO paying on another rail.
     /// Must be rendered — it tells the user they are being billed twice and
     /// where to cancel. Sticky until dismissed or signed out: it is about money.
@@ -230,7 +237,12 @@ final class StoreKitService: ObservableObject {
                 break
             }
         }
-        guard !alreadyOwned else { return }
+        guard !alreadyOwned else {
+            // Nothing to buy. When the server keeps that subscription with a
+            // different Birdo account, the user is told why no plan came.
+            _ = await paymentMayStart()
+            return
+        }
 
         let stats = await fetchPlanNow()
         await refreshOwnership()
@@ -273,6 +285,7 @@ final class StoreKitService: ObservableObject {
     /// that just left; the next one must not see or inherit them.
     func forgetAccount() {
         account.signedOut()
+        OpenPurchase.end()
     }
 
     /// Exposed for [resumePendingPurchase] and its tests.
@@ -345,6 +358,8 @@ final class StoreKitService: ObservableObject {
     /// appAccountToken cannot be attributed to an anonymous account at all —
     /// Apple sends no Apple ID, no email and no stable user id, and an
     /// anonymous Birdo account has no email to match on either.
+    ///
+    /// The payment sheet opens only after `paymentMayStart()`.
     func purchase(_ product: Product) async {
         guard purchasingProductId == nil else { return }
         guard isSignedIn() else {
@@ -369,6 +384,11 @@ final class StoreKitService: ObservableObject {
             return
         }
 
+        guard await paymentMayStart() else { return }
+
+        // Stays open when the sheet ends in an error: the payment may have been
+        // taken all the same.
+        let openBefore = OpenPurchase.begin(product.id)
         do {
             let result = try await product.purchase(options: [.appAccountToken(appAccountToken)])
             switch result {
@@ -377,7 +397,7 @@ final class StoreKitService: ObservableObject {
                 await refreshOwnership()
             case .userCancelled:
                 // The user said no. Saying anything at all here is noise.
-                break
+                OpenPurchase.cancelled(product.id, before: openBefore)
             case .pending:
                 // Ask to Buy, or a bank confirmation (SCA). The transaction
                 // arrives at `Transaction.updates` if and when it is approved —
@@ -415,29 +435,38 @@ final class StoreKitService: ObservableObject {
         // to try again, and they may have just signed in to the right account.
         account.forgetRefusals()
 
-        var outcome = await sweepCurrentEntitlements()
-
-        if case .nothingToRestore = outcome {
-            // LAST RESORT ONLY. AppStore.sync() forces an App Store sign-in
-            // prompt, so it is wrong to run it on every restore — but it is the
-            // one thing that can rebuild a missing receipt (a restored device
-            // backup, a fresh install that has not yet synced). Reaching it
-            // requires the user to have already asked for a restore AND
-            // currentEntitlements to have come back empty.
-            do {
-                try await AppStore.sync()
-                outcome = await sweepCurrentEntitlements()
-            } catch {
-                // A cancelled password prompt lands here. The honest answer is
-                // still "nothing found", not "something broke".
-                outcome = .nothingToRestore
-            }
-        }
+        // The sync is the LAST RESORT ONLY. AppStore.sync() forces an App Store
+        // sign-in prompt, so it is wrong to run it on every restore — but it is
+        // the one thing that can rebuild a missing receipt (a restored device
+        // backup, a fresh install that has not yet synced). Reaching it
+        // requires the user to have already asked for a restore AND
+        // currentEntitlements to have come back empty.
+        let outcome = await StoreRestoreSteps.run(
+            look: { await sweepCurrentEntitlements() },
+            paymentIsFailing: { await renewalPaymentIsFailing() },
+            sync: { try await AppStore.sync() })
 
         account.restored(outcome.isSuccess ? .success(outcome.message) : .info(outcome.message), asked: startedIn)
         if outcome.isSuccess { onEntitlementChanged() }
         await refreshOwnership()
         return outcome
+    }
+
+    /// Whether Apple is still trying to collect the renewal of a Birdo
+    /// subscription this Apple Account bought (`FailedRenewal`).
+    /// `Transaction.currentEntitlements` leaves such a one out (it holds what is
+    /// subscribed or in the grace period), so the state is read. Every Birdo
+    /// product is in one group, so any product answers for all of them. No
+    /// answer counts as no.
+    private func renewalPaymentIsFailing() async -> Bool {
+        if products.isEmpty { await loadProducts() }
+        guard let subscription = products.first?.subscription,
+              let statuses = try? await subscription.status else { return false }
+        return statuses.contains { status in
+            guard case .verified(let transaction) = status.transaction else { return false }
+            return FailedRenewal.counts(inBillingRetry: status.state == .inBillingRetryPeriod,
+                                        boughtHere: transaction.ownershipType == .purchased)
+        }
     }
 
     private func sweepCurrentEntitlements() async -> StoreRestoreOutcome {
@@ -464,13 +493,15 @@ final class StoreKitService: ObservableObject {
     /// Verify -> link -> finish. The ONLY place a transaction that still counts
     /// is finished; `receive` finishes the ones that are over.
     ///
-    /// - Parameter announce: show the result as a notice. True only for the
+    /// - Parameter isThePurchase: show the result as a notice. True only for the
     ///   user's own purchase; the listener and the sweeps stay silent, and the
     ///   transaction comes back on the next launch or with Restore Purchases.
+    ///   What they bring of a purchase that is still open (`OpenPurchase`) is
+    ///   the user's own too.
     /// - Returns: true when the server accepted the entitlement.
     @discardableResult
     private func ingest(_ verification: VerificationResult<Transaction>,
-                        announce: Bool) async -> Bool {
+                        announce isThePurchase: Bool) async -> Bool {
         switch verification {
         case .unverified(let transaction, let error):
             // NEVER sent to the server, NEVER trusted, NEVER finished.
@@ -478,16 +509,19 @@ final class StoreKitService: ObservableObject {
             // signature did not check out; leaving it unfinished means it comes
             // back, and a genuine transaction that failed verification for a
             // transient reason (clock skew, a certificate fetch) gets another
-            // chance on the next launch.
+            // chance on the next launch. Its product only decides whether the
+            // user is told.
+            let announce = OpenPurchase.isTheUsersOwn(transaction.productID, announce: isThePurchase)
             let text = "The App Store could not verify this purchase "
                 + "(\(String(describing: error))). Birdo has not changed your plan. "
                 + "Tap Restore Purchases to try again."
-            account.notSent(.error(text), announce: announce)
+            account.notSent(.error(announce ? PurchaseAnswer.unverified : text), announce: announce)
             Self.log("unverified transaction \(transaction.id) — not linked, not finished")
             return false
 
         case .verified(let transaction):
-            if account.isRefused(transaction.originalID) {
+            let announce = OpenPurchase.isTheUsersOwn(transaction.productID, announce: isThePurchase)
+            guard account.mayAsk(transaction.originalID, announce: announce) else {
                 // Already refused in this session for a reason that cannot
                 // change by asking again. No request, no loop.
                 return false
@@ -506,6 +540,7 @@ final class StoreKitService: ObservableObject {
                 // ONLY NOW. The server owns the entitlement; finishing tells
                 // Apple we are done with this transaction.
                 await transaction.finish()
+                if announce { OpenPurchase.end() }
                 account.linked(duplicate: result.duplicateBilling,
                                success: announce ? .success(Self.purchasedMessage(plan: result.plan)) : nil,
                                asked: asked)
@@ -515,7 +550,11 @@ final class StoreKitService: ObservableObject {
             case .refused(let refusal, let message):
                 // Deliberately NOT finished — see shouldFinishTransaction.
                 assert(!refusal.shouldFinishTransaction)
-                account.refused(refusal, originalID: transaction.originalID, message: message,
+                let announce = OpenPurchase.isStillTheUsersOwn(transaction.productID, sentAsOwn: announce,
+                                                               announce: isThePurchase)
+                if announce { OpenPurchase.refused(refusal) }
+                account.refused(refusal, originalID: transaction.originalID,
+                                message: announce ? refusal.messageAfterPayment : message,
                                 announce: announce, asked: asked)
                 Self.log("link refused for originalID \(transaction.originalID): \(refusal)")
                 return false
@@ -556,6 +595,45 @@ final class StoreKitService: ObservableObject {
         } catch {
             return .refused(.transient, StoreLinkRefusal.transient.fallbackMessage)
         }
+    }
+
+    // MARK: - The question before the payment sheet
+
+    /// Whether Apple's payment sheet may open (`PurchaseCheck`). The running
+    /// Birdo subscriptions of this Apple Account are handed to the server, as
+    /// after a sign-in, and its answers decide. It is asked afresh at every
+    /// purchase, as by Restore Purchases.
+    ///
+    /// When the sheet stays closed, the reason is on screen. Only a sign-out or
+    /// a closed window in between, which end the intent, leave nothing to say.
+    private func paymentMayStart() async -> Bool {
+        let asked = account.session
+        account.forgetRefusals()
+        var answers: [StoreLinkRefusal?] = []
+        for await entitlement in Transaction.currentEntitlements {
+            // Read also when StoreKit could not verify it: only to know that
+            // there is something. `ingest` does not send such a one.
+            let transaction = entitlement.unsafePayloadValue
+            guard PurchaseCheck.counts(productID: transaction.productID,
+                                       boughtHere: transaction.ownershipType == .purchased) else { continue }
+            let given = await ingest(entitlement, announce: false)
+            answers.append(PurchaseCheck.answer(given: given,
+                                                refusal: account.refusal(of: transaction.originalID)))
+        }
+        // Nothing runs for this Apple Account: does the plan come from another
+        // one?
+        var planIsFromAppStore = false
+        if answers.isEmpty, let stats = await fetchPlanNow() {
+            planIsFromAppStore = PurchaseCheck.isFromAppStore(plan: stats.plan, source: stats.source,
+                                                              liveSources: stats.liveSources)
+        }
+        // A cancelled task may have left the loop early: "nothing runs" is then
+        // no finding.
+        guard !Task.isCancelled, isSignedIn() else { return false }
+
+        let check = PurchaseCheck.decide(answers, planIsFromAppStore: planIsFromAppStore)
+        Self.log("payment sheet: \(check)")
+        return account.mayStart(check, asked: asked)
     }
 
     // MARK: - Copy

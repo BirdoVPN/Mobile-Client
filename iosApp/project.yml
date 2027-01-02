@@ -253,6 +253,11 @@ targets:
       # functions precisely so they can be asserted here, with no StoreKit, no
       # sandbox Apple ID, no app host and no network.
       - path: iosApp/Services/StoreCatalog.swift
+      # Whether the App Store's payment sheet may open, from the server's
+      # answers about the subscriptions this Apple Account already has.
+      # Foundation-only, pinned by PurchaseCheckTests; it builds on
+      # StoreCatalog above, StoreKitService (StoreKit) asks it.
+      - path: iosApp/Services/PurchaseCheck.swift
       # Mobile-Client #159 live rebuild. Foundation-only by design: the "server
       # does not know `rebuild`" classification, the deferredKeyId check and
       # the decision table that decides whether a live, kill-switched session

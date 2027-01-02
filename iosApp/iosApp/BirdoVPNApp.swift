@@ -33,6 +33,9 @@ struct BirdoVPNApp: App {
             // setting off itself when the device passcode has been removed.
             BiometricGate(enabled: $settingsVM.biometricLockEnabled) {
                 ContentView()
+                    // Here and not on the plans page: a purchase can end while
+                    // another tab is on screen.
+                    .modifier(PurchaseAnswerAlert())
                     .environmentObject(authVM)
                     .environmentObject(vpnVM)
                     .environmentObject(settingsVM)

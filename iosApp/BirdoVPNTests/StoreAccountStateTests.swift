@@ -117,6 +117,56 @@ final class StoreAccountStateTests: XCTestCase {
         XCTAssertEqual(state.notice?.text, "Not verified.")
     }
 
+    // MARK: - The user's own purchase is always sent and always answered
+
+    /// The subscription was refused at sign-in, silently. The purchase the user
+    /// makes on top of it has the same `originalID` and is sent all the same.
+    func testTheUsersOwnPurchaseIsSentAlsoAfterARefusal() {
+        for refusal in Self.refusals {
+            var state = StoreAccountState()
+            XCTAssertTrue(state.mayAsk(7, announce: false), "\(refusal)")
+            state.refused(refusal, originalID: 7, message: refusal.fallbackMessage,
+                          announce: false, asked: state.session)
+            XCTAssertTrue(state.mayAsk(7, announce: true), "\(refusal): a payment without a request")
+            XCTAssertEqual(state.mayAsk(7, announce: false), !refusal.isTerminal, "\(refusal): silent repeats")
+            XCTAssertTrue(state.mayAsk(8, announce: false), "\(refusal): another subscription")
+        }
+    }
+
+    func testARefusedPurchaseOfTheUsersOwnIsAnsweredOverEveryScreen() {
+        for refusal in Self.refusals {
+            var state = StoreAccountState()
+            state.refused(refusal, originalID: 7, message: refusal.fallbackMessage,
+                          announce: false, asked: state.session)
+            XCTAssertNil(state.purchaseAnswer, "\(refusal): nobody had asked")
+
+            state.refused(refusal, originalID: 7, message: refusal.messageAfterPayment,
+                          announce: true, asked: state.session)
+            XCTAssertEqual(state.purchaseAnswer, .afterPayment(refusal.messageAfterPayment), "\(refusal)")
+            XCTAssertEqual(state.notice?.text, refusal.messageAfterPayment, "\(refusal): the banner says the same")
+        }
+    }
+
+    func testAPurchaseThatWasNotSentIsAnsweredToo() {
+        var state = StoreAccountState()
+        state.notSent(.error("Not verified."), announce: false)
+        XCTAssertNil(state.purchaseAnswer)
+        state.notSent(.error("Not verified."), announce: true)
+        XCTAssertEqual(state.purchaseAnswer, .afterPayment("Not verified."))
+    }
+
+    /// The buyer reads it also when the session ended in between; the next
+    /// account does not.
+    func testTheAnswerOutlivesALateRefusalButNotTheSignOut() {
+        var state = StoreAccountState()
+        let asked = state.session
+        state.signedOut()
+        state.refused(.transient, originalID: 7, message: "Not confirmed yet.", announce: true, asked: asked)
+        XCTAssertEqual(state.purchaseAnswer, .afterPayment("Not confirmed yet."))
+        state.signedOut()
+        XCTAssertNil(state.purchaseAnswer)
+    }
+
     // MARK: - What stays as it was
 
     func testAnAcceptedPurchaseShowsItsMessageAndClearsTheLastRefusal() {
@@ -171,7 +221,7 @@ final class StoreAccountStateTests: XCTestCase {
         let service = try source("iosApp/Services/StoreKitService.swift")
         XCTAssertTrue(service.contains("private var account = StoreAccountState()"))
         XCTAssertTrue(service.contains("account.signedOut()"))
-        for own in ["terminallyRefused", "var lastRefusalText"] {
+        for own in ["terminallyRefused", "var refusals", "var lastRefusalText"] {
             XCTAssertFalse(service.contains(own), "\(own) is back in StoreKitService, where a sign-out misses it")
         }
         // The session is read before the request goes out.
@@ -184,6 +234,35 @@ final class StoreAccountStateTests: XCTestCase {
         // One announcing caller: the purchase itself.
         XCTAssertEqual(service.components(separatedBy: "announce: true").count - 1, 1)
         XCTAssertTrue(service.contains("_ = await ingest(verification, announce: true)"))
-        XCTAssertEqual(service.components(separatedBy: "announce: false").count - 1, 3)
+        // The silent ones: the listener, the two sweeps, and the question
+        // before the payment sheet, which shows its own answer.
+        XCTAssertEqual(service.components(separatedBy: "announce: false").count - 1, 4)
+    }
+
+    func testAPurchaseIsSentWhateverWasRefusedBeforeAndAnsweredInTheAppsWords() throws {
+        let service = try source("iosApp/Services/StoreKitService.swift")
+        let asks = try XCTUnwrap(service.range(
+            of: "guard account.mayAsk(transaction.originalID, announce: announce) else {"))
+        let sends = try XCTUnwrap(service.range(of: "await submit(jws: verification.jwsRepresentation)"))
+        XCTAssertLessThan(asks.lowerBound, sends.lowerBound)
+        XCTAssertFalse(service.contains("isRefused("), "a purchase just paid is skipped without a request")
+        XCTAssertTrue(service.contains("message: announce ? refusal.messageAfterPayment : message,"))
+        XCTAssertTrue(service.contains("account.notSent(.error(announce ? PurchaseAnswer.unverified : text),"))
+    }
+
+    func testTheAnswerIsShownByTheAppAndNotByOneScreen() throws {
+        let app = try source("iosApp/BirdoVPNApp.swift")
+        let alert = try XCTUnwrap(app.range(of: ".modifier(PurchaseAnswerAlert())"))
+        // Inside the environment that carries what it reads, or it crashes.
+        for object in [".environmentObject(storeVM)", ".environmentObject(authVM)"] {
+            let carrier = try XCTUnwrap(app.range(of: object), object)
+            XCTAssertLessThan(alert.lowerBound, carrier.lowerBound, object)
+        }
+
+        let view = try source("iosApp/Views/Components/PurchaseAnswerAlert.swift")
+        XCTAssertTrue(view.contains("get: { mayShow && store.purchaseAnswer != nil }"))
+        XCTAssertTrue(view.contains("if !presented { store.purchaseAnswer = nil }"))
+        XCTAssertTrue(view.contains("Text(answer.text)"))
+        XCTAssertTrue(view.contains("Button(\"Manage subscription\") { SystemOpen.manageSubscriptions() }"))
     }
 }
