@@ -341,7 +341,12 @@ struct ContentView: View {
             if loggedIn { authVM.isPresentingSignIn = false }
             // Signing OUT abandons any purchase intent. Keeping it would charge
             // whoever signs in next on this device.
-            if !loggedIn { storeVM.cancelPendingPurchase() }
+            if !loggedIn {
+                storeVM.cancelPendingPurchase()
+                // Nor may the next account see the last one's purchase banners,
+                // or inherit its refusals.
+                storeVM.forgetAccount()
+            }
             // Either direction lands on Connect: a fresh session starts there
             // (Android's navigate-Home-clearing-backstack), and a sign-out
             // should not leave the user staring at a tab that just turned into

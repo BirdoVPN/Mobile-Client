@@ -495,3 +495,132 @@ enum StoreRestoreOutcome: Equatable, Sendable {
         return false
     }
 }
+
+// MARK: - Banner model
+
+/// One transient message for the purchase UI. Explicit init: the memberwise
+/// one would not exist usefully once `id` is defaulted, and the component
+/// structs in this app declare theirs by convention.
+struct StoreNotice: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case success
+        case info
+        case error
+    }
+
+    let id: UUID
+    let kind: Kind
+    let text: String
+
+    init(id: UUID = UUID(), kind: Kind, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+
+    static func success(_ text: String) -> StoreNotice { StoreNotice(kind: .success, text: text) }
+    static func info(_ text: String) -> StoreNotice { StoreNotice(kind: .info, text: text) }
+    static func error(_ text: String) -> StoreNotice { StoreNotice(kind: .error, text: text) }
+}
+
+/// The account is paying for the same service on two rails at once. Returned
+/// by /link rather than emailed, because an anonymous account has no email —
+/// and that is exactly the kind of account this happens to.
+struct AppleDuplicateBilling: Decodable, Sendable, Equatable {
+    /// "WEB" | "APPLE_APP_STORE" | ... — the OTHER rail, not this one.
+    let otherSource: String
+    let otherPlan: String
+    let otherPeriodEnd: String?
+    /// Server-authored, and the only string to show: it already names the
+    /// plan, the renewal date and where to cancel.
+    let message: String
+}
+
+// MARK: - What the app learned for the signed-in account
+
+/// The purchase screen's two banners and the refusals of `/link`, for ONE
+/// Birdo account.
+///
+/// `signedOut()` forgets all of it, so the next account on this device starts
+/// as after a fresh start of the app. Kept, a refusal the last account earned
+/// (a 409 "linked to another account") would make the app skip the next
+/// account's own subscription without asking, and the next account would see
+/// where the last one is billed. Android: `PlayBillingManager.onSignedOut()`.
+///
+/// An answer can arrive after the account that asked has signed out. So each
+/// one names the `session` it was asked in, and one from an earlier session
+/// records nothing.
+///
+/// A refusal is shown only where the caller announces (`announce`): the user's
+/// own purchase. The transaction listener, the sweep at sign-in and Restore,
+/// which shows its own outcome, do not.
+struct StoreAccountState: Equatable, Sendable {
+    /// Counts the sign-outs seen by this process.
+    private(set) var session = 0
+
+    /// One banner at a time; the newest wins.
+    var notice: StoreNotice?
+
+    /// Set when the server reports the account is ALSO paying on another rail.
+    var duplicateBilling: AppleDuplicateBilling?
+
+    /// Text of the most recent refusal, so a sweep can report the first one it
+    /// hit.
+    private(set) var lastRefusalText: String?
+
+    /// `originalID`s the server has refused for a reason that will not change
+    /// by asking again (`StoreLinkRefusal.isTerminal`). Suppresses repeats FOR
+    /// THIS SESSION ONLY: the transaction is deliberately left unfinished, so
+    /// Apple re-presents it on the next launch and a support ownership-transfer
+    /// binds itself with no further action from the user. See
+    /// `StoreLinkRefusal.shouldFinishTransaction`.
+    private var terminallyRefused: Set<UInt64> = []
+
+    /// Whether asking again for this transaction is pointless in this session.
+    func isRefused(_ originalID: UInt64) -> Bool {
+        terminallyRefused.contains(originalID)
+    }
+
+    /// Restore: the user asked to try again, every transaction included.
+    mutating func forgetRefusals() {
+        terminallyRefused.removeAll()
+    }
+
+    /// The session ended: a sign-out, a deleted account, or a session that
+    /// died.
+    mutating func signedOut() {
+        let next = session + 1
+        self = StoreAccountState()
+        session = next
+    }
+
+    /// The server accepted a transaction asked about in session `asked`.
+    mutating func linked(duplicate: AppleDuplicateBilling?, success: StoreNotice?, asked: Int) {
+        guard asked == session else { return }
+        lastRefusalText = nil
+        if let duplicate { duplicateBilling = duplicate }
+        if let success { notice = success }
+    }
+
+    /// The server refused a transaction asked about in session `asked`.
+    mutating func refused(_ refusal: StoreLinkRefusal, originalID: UInt64, message: String,
+                          announce: Bool, asked: Int) {
+        // The buyer still hears what happened to the purchase just made.
+        if announce { notice = refusal.isAlarming ? .error(message) : .info(message) }
+        guard asked == session else { return }
+        if refusal.isTerminal { terminallyRefused.insert(originalID) }
+        lastRefusalText = message
+    }
+
+    /// The outcome of a Restore begun in session `asked`.
+    mutating func restored(_ outcome: StoreNotice, asked: Int) {
+        guard asked == session else { return }
+        notice = outcome
+    }
+
+    /// Not sent to the server at all: unverified, or nobody is signed in.
+    mutating func notSent(_ notice: StoreNotice, announce: Bool) {
+        lastRefusalText = notice.text
+        if announce { self.notice = notice }
+    }
+}

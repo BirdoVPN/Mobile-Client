@@ -58,13 +58,23 @@ final class StoreKitService: ObservableObject {
 
     @Published private(set) var isRestoring = false
 
+    /// What was learned for the signed-in account: the two banners below and
+    /// the refusals (`StoreAccountState`, unit tested).
+    @Published private var account = StoreAccountState()
+
     /// One banner at a time; the newest wins.
-    @Published var notice: StoreNotice?
+    var notice: StoreNotice? {
+        get { account.notice }
+        set { account.notice = newValue }
+    }
 
     /// Set when the server reports the account is ALSO paying on another rail.
     /// Must be rendered — it tells the user they are being billed twice and
-    /// where to cancel. Sticky until dismissed: it is about money.
-    @Published var duplicateBilling: AppleDuplicateBilling?
+    /// where to cancel. Sticky until dismissed or signed out: it is about money.
+    var duplicateBilling: AppleDuplicateBilling? {
+        get { account.duplicateBilling }
+        set { account.duplicateBilling = newValue }
+    }
 
     /// Whether this Apple ID currently owns a Birdo subscription, from the
     /// latest `Transaction.currentEntitlements` sweep. Feeds
@@ -108,13 +118,6 @@ final class StoreKitService: ObservableObject {
     private var lastLoadFailed = false
     private var isLoadingProducts = false
 
-    /// `originalID`s the server has refused for a reason that will not change
-    /// by asking again (the 409s). Suppresses repeats FOR THIS SESSION ONLY —
-    /// the transaction is deliberately left unfinished, so Apple re-presents it
-    /// on the next launch and a support ownership-transfer binds itself with no
-    /// further action from the user. See `StoreLinkRefusal.shouldFinishTransaction`.
-    private var terminallyRefused: Set<UInt64> = []
-
     init(api: APIClient = .shared) {
         self.api = api
     }
@@ -137,7 +140,7 @@ final class StoreKitService: ObservableObject {
             updatesTask = Task { [weak self] in
                 for await update in Transaction.updates {
                     guard let self else { return }
-                    await self.ingest(update, announceSuccess: false)
+                    await self.ingest(update, announce: false)
                 }
             }
         }
@@ -169,7 +172,7 @@ final class StoreKitService: ObservableObject {
         guard isSignedIn() else { return }
         var linked = 0
         for await entitlement in Transaction.currentEntitlements {
-            if await ingest(entitlement, announceSuccess: false) { linked += 1 }
+            if await ingest(entitlement, announce: false) { linked += 1 }
         }
         if linked > 0 { onEntitlementChanged() }
     }
@@ -244,6 +247,12 @@ final class StoreKitService: ObservableObject {
     /// would charge the NEXT account to sign in on this device.
     func cancelPendingPurchase() {
         pendingPurchaseProductId = nil
+    }
+
+    /// The session ended. The banners and the refusals belong to the account
+    /// that just left; the next one must not see or inherit them.
+    func forgetAccount() {
+        account.signedOut()
     }
 
     /// Exposed for [resumePendingPurchase] and its tests.
@@ -344,7 +353,7 @@ final class StoreKitService: ObservableObject {
             let result = try await product.purchase(options: [.appAccountToken(appAccountToken)])
             switch result {
             case .success(let verification):
-                _ = await ingest(verification, announceSuccess: true)
+                _ = await ingest(verification, announce: true)
                 await refreshOwnership()
             case .userCancelled:
                 // The user said no. Saying anything at all here is noise.
@@ -378,12 +387,13 @@ final class StoreKitService: ObservableObject {
         }
 
         isRestoring = true
+        let startedIn = account.session
         notice = nil
         defer { isRestoring = false }
 
         // Clear the session suppression list: the user has explicitly asked us
         // to try again, and they may have just signed in to the right account.
-        terminallyRefused.removeAll()
+        account.forgetRefusals()
 
         var outcome = await sweepCurrentEntitlements()
 
@@ -404,7 +414,7 @@ final class StoreKitService: ObservableObject {
             }
         }
 
-        notice = outcome.isSuccess ? .success(outcome.message) : .info(outcome.message)
+        account.restored(outcome.isSuccess ? .success(outcome.message) : .info(outcome.message), asked: startedIn)
         if outcome.isSuccess { onEntitlementChanged() }
         await refreshOwnership()
         return outcome
@@ -417,9 +427,9 @@ final class StoreKitService: ObservableObject {
 
         for await entitlement in Transaction.currentEntitlements {
             found += 1
-            if await ingest(entitlement, announceSuccess: false) {
+            if await ingest(entitlement, announce: false) {
                 linked += 1
-            } else if refusal == nil, let text = lastRefusalText {
+            } else if refusal == nil, let text = account.lastRefusalText {
                 refusal = text
             }
         }
@@ -431,16 +441,15 @@ final class StoreKitService: ObservableObject {
 
     // MARK: - The one path every transaction takes
 
-    /// Text of the most recent refusal, so a sweep can report the first one it
-    /// hit without `ingest` having to return it.
-    private var lastRefusalText: String?
-
     /// Verify -> link -> finish. The ONLY place a transaction is finished.
     ///
+    /// - Parameter announce: show the result as a notice. True only for the
+    ///   user's own purchase; the listener and the sweeps stay silent, and the
+    ///   transaction comes back on the next launch or with Restore Purchases.
     /// - Returns: true when the server accepted the entitlement.
     @discardableResult
     private func ingest(_ verification: VerificationResult<Transaction>,
-                        announceSuccess: Bool) async -> Bool {
+                        announce: Bool) async -> Bool {
         switch verification {
         case .unverified(let transaction, let error):
             // NEVER sent to the server, NEVER trusted, NEVER finished.
@@ -452,13 +461,12 @@ final class StoreKitService: ObservableObject {
             let text = "The App Store could not verify this purchase "
                 + "(\(String(describing: error))). Birdo has not changed your plan. "
                 + "Tap Restore Purchases to try again."
-            lastRefusalText = text
-            if announceSuccess { notice = .error(text) }
+            account.notSent(.error(text), announce: announce)
             Self.log("unverified transaction \(transaction.id) — not linked, not finished")
             return false
 
         case .verified(let transaction):
-            if terminallyRefused.contains(transaction.originalID) {
+            if account.isRefused(transaction.originalID) {
                 // Already refused in this session for a reason that cannot
                 // change by asking again. No request, no loop.
                 return false
@@ -467,32 +475,27 @@ final class StoreKitService: ObservableObject {
                 // Not finished: the purchase is real and must survive until
                 // there is an account to bind it to. It is re-presented on the
                 // next launch and by linkExistingEntitlementsAfterSignIn().
-                lastRefusalText = StoreLinkRefusal.needsSignIn.fallbackMessage
-                if announceSuccess { notice = .info(lastRefusalText!) }
+                account.notSent(.info(StoreLinkRefusal.needsSignIn.fallbackMessage), announce: announce)
                 return false
             }
 
+            let asked = account.session
             switch await submit(jws: verification.jwsRepresentation) {
             case .accepted(let result):
                 // ONLY NOW. The server owns the entitlement; finishing tells
                 // Apple we are done with this transaction.
                 await transaction.finish()
-                lastRefusalText = nil
-                if let duplicate = result.duplicateBilling {
-                    duplicateBilling = duplicate
-                }
+                account.linked(duplicate: result.duplicateBilling,
+                               success: announce ? .success(Self.purchasedMessage(plan: result.plan)) : nil,
+                               asked: asked)
                 onEntitlementChanged()
-                if announceSuccess {
-                    notice = .success(Self.purchasedMessage(plan: result.plan))
-                }
                 return true
 
             case .refused(let refusal, let message):
-                if refusal.isTerminal { terminallyRefused.insert(transaction.originalID) }
                 // Deliberately NOT finished — see shouldFinishTransaction.
                 assert(!refusal.shouldFinishTransaction)
-                lastRefusalText = message
-                notice = refusal.isAlarming ? .error(message) : .info(message)
+                account.refused(refusal, originalID: transaction.originalID, message: message,
+                                announce: announce, asked: asked)
                 Self.log("link refused for originalID \(transaction.originalID): \(refusal)")
                 return false
             }
@@ -602,31 +605,4 @@ final class StoreKitService: ObservableObject {
         print("[StoreKit] \(message)")
         #endif
     }
-}
-
-// MARK: - Banner model
-
-/// One transient message for the purchase UI. Explicit init: the memberwise
-/// one would not exist usefully once `id` is defaulted, and the component
-/// structs in this app declare theirs by convention.
-struct StoreNotice: Identifiable, Equatable {
-    enum Kind: Equatable {
-        case success
-        case info
-        case error
-    }
-
-    let id: UUID
-    let kind: Kind
-    let text: String
-
-    init(id: UUID = UUID(), kind: Kind, text: String) {
-        self.id = id
-        self.kind = kind
-        self.text = text
-    }
-
-    static func success(_ text: String) -> StoreNotice { StoreNotice(kind: .success, text: text) }
-    static func info(_ text: String) -> StoreNotice { StoreNotice(kind: .info, text: text) }
-    static func error(_ text: String) -> StoreNotice { StoreNotice(kind: .error, text: text) }
 }
