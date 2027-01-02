@@ -44,6 +44,10 @@ final class StoreCatalogTests: XCTestCase {
         XCTAssertEqual(refusal, .alreadyLinkedToAnotherAccount)
         XCTAssertTrue(refusal.isTerminal)
         XCTAssertFalse(refusal.isAlarming)
+        // It names the way to the subscription and offers no transfer.
+        XCTAssertEqual(refusal.fallbackMessage,
+                       "This App Store subscription is already linked to a different Birdo account. "
+                           + "Sign in to that account to use it. If you cannot, contact support.")
     }
 
     /// 409 STORE_TRANSACTION_NOT_PURCHASED: Family Sharing, or an ownership
@@ -169,8 +173,8 @@ final class StoreCatalogTests: XCTestCase {
 
     /// No refusal, ever, finishes the transaction. A transaction is finished
     /// ONLY after the server accepts it — an unfinished one is re-presented by
-    /// Apple on the next launch, which is what lets a support ownership
-    /// transfer bind itself with no further action from the user.
+    /// Apple on the next launch, which is what lets a purchase that the server
+    /// accepts later bind itself with no further action from the user.
     func testNoRefusalFinishesTheTransaction() {
         for refusal in Self.allRefusals {
             XCTAssertFalse(refusal.shouldFinishTransaction, "\(refusal) must not finish")

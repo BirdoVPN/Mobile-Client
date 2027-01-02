@@ -589,7 +589,7 @@ final class StoreKitService: ObservableObject {
             let refusal = StoreLinkRefusal.classify(status: status, code: code)
             // Prefer the SERVER'S words when it wrote any: the account-sharing
             // and Family Sharing strings were written for exactly these cases
-            // and name the way out, including the support transfer.
+            // and name the way out.
             let message = (serverText?.isEmpty == false) ? serverText! : refusal.fallbackMessage
             return .refused(refusal, message)
         } catch {

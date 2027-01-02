@@ -407,8 +407,8 @@ enum StoreLinkRefusal: Equatable, Sendable {
     ///
     /// ALWAYS FALSE. A transaction is finished only once the server has
     /// ACCEPTED it. Leaving a refused one unfinished means Apple re-presents
-    /// it on the next launch, so the day a support ownership-transfer happens
-    /// the entitlement binds itself with no further action from the user —
+    /// it on the next launch, so a purchase that the server accepts later
+    /// binds itself with no further action from the user —
     /// and, because it is exactly one re-presentation per launch rather than a
     /// loop, it costs one request, not a rate-limit ban. Suppressing repeats
     /// WITHIN a session is `isTerminal`'s job, not `finish()`'s.
@@ -417,12 +417,12 @@ enum StoreLinkRefusal: Equatable, Sendable {
     /// Fallback copy, used only when the server did not explain itself. When
     /// it did, show ITS message — those strings were written for these exact
     /// cases (the "you bought this on a different Birdo account" one in
-    /// particular names the way out, including the support transfer).
+    /// particular names the way out).
     var fallbackMessage: String {
         switch self {
         case .alreadyLinkedToAnotherAccount:
             return "This App Store subscription is already linked to a different Birdo account. "
-                + "Sign in to that account to use it, or contact support and we can transfer it."
+                + "Sign in to that account to use it. If you cannot, contact support."
         case .notThePurchaser:
             return "Birdo can only activate an App Store subscription for the person who bought "
                 + "it, so this one has not been added to your account."
@@ -685,8 +685,9 @@ struct StoreAccountState: Equatable, Sendable {
     /// The server's last refusal for each `originalID`. One that will not
     /// change by asking again (`StoreLinkRefusal.isTerminal`) suppresses
     /// repeats FOR THIS SESSION ONLY: the transaction is deliberately left
-    /// unfinished, so Apple re-presents it on the next launch and a support
-    /// ownership-transfer binds itself with no further action from the user.
+    /// unfinished, so Apple re-presents it on the next launch and a
+    /// purchase that the server accepts later binds itself with no further
+    /// action from the user.
     /// See `StoreLinkRefusal.shouldFinishTransaction`.
     private var refusals: [UInt64: StoreLinkRefusal] = [:]
 
